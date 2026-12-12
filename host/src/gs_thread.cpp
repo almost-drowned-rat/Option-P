@@ -319,14 +319,19 @@ struct Feed {
             Rethrow();
             std::this_thread::yield();
         }
-        NoteWait(began);
+        NoteWait(began, "wait GS: ring full");
     }
     // A wait for the GS thread, by whose: the EE's (its busy line) or VIF1's stage 2 (its busy time holds it - the
     // ring full or a sync: GS-bound, not VU1-bound; P1's 16:9 baseline 2026-12-06, stage 2 at 94-101 %, GS 61-91 %).
-    static void NoteWait(std::chrono::steady_clock::time_point began) {
+    static void NoteWait(std::chrono::steady_clock::time_point began, const char* why) {
         const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
                                                                                 began).count());
         (OnVif1Worker() ? g_gs_vif1_wait_ns : g_gs_ee_wait_ns).fetch_add(ns, std::memory_order_relaxed);
+        // PS2HOST_PROFILE: the wait as a span on the waiting thread's lane (P1 2026-12-10).
+        if (timeline::On()) {
+            const u64 b = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(began.time_since_epoch()).count());
+            timeline::Span(why, b, b + ns);
+        }
     }
 
     void Publish(u32 words, bool now = false) {
@@ -370,7 +375,7 @@ struct Feed {
             if (spins < 4096) Pause();
             else std::this_thread::yield();
         }
-        NoteWait(began);
+        NoteWait(began, "wait GS: sync");
         Rethrow();
     }
 

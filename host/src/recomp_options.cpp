@@ -62,7 +62,8 @@ int PageOfSetting(const PcSetting& s) {
     if (s.page == "POST PROCESSING") return kPost;
     if (s.page == "PERFORMANCE") return kRate;
     if (s.label == "DISPLAY MODE" || s.label == "RENDER RESOLUTION" || s.label == "ASPECT RATIO" ||
-        s.label == "STRETCH CUTSCENES" || s.label == "FIELD OF VIEW")
+        s.label == "STRETCH CUTSCENES" || s.label == "CUTSCENE ASPECT RATIO" || s.label == "CUTSCENE ENHANCEMENT" ||
+        s.label == "FIELD OF VIEW")
         return kDisplay;
     if (s.label == "LANGUAGE" || s.label == "DUB") return kLanguage;
     return kTop;

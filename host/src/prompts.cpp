@@ -260,6 +260,7 @@ std::map<std::string, int> g_textures;          // MapTexture's: texture name ->
 struct CellMap {
     u32 x, y, w, h;
     int input;
+    bool over;
 };
 std::map<std::string, std::vector<CellMap>> g_cells;    // MapCell's: texture name -> its cells
 struct TintMap {
@@ -397,17 +398,18 @@ void MapTexture(const std::string& name, int input) {
     g_textures_changed = true;
 }
 
-void MapCell(const std::string& name, u32 x, u32 y, u32 w, u32 h, int input) {
+void MapCell(const std::string& name, u32 x, u32 y, u32 w, u32 h, int input, bool over) {
     if (!w || !h) return;
     std::lock_guard<std::mutex> hold(g_textures_lock);
     std::vector<CellMap>& cells = g_cells[name];
     for (CellMap& cell : cells)
         if (cell.x == x && cell.y == y && cell.w == w && cell.h == h) {
             cell.input = input;
+            cell.over = over;
             g_textures_changed = true;
             return;
         }
-    cells.push_back({x, y, w, h, input});
+    cells.push_back({x, y, w, h, input, over});
     g_textures_changed = true;
 }
 
@@ -876,7 +878,7 @@ void Update() {
     for (const auto& [name, maps] : g_cells) {
         std::vector<texture_pack::Cell> cells;
         for (const CellMap& m : maps)
-            if (const Icon* icon = IconFor(m.input)) cells.push_back({m.x, m.y, m.w, m.h, Scaled(*icon, m.w, m.h)});
+            if (const Icon* icon = IconFor(m.input)) cells.push_back({m.x, m.y, m.w, m.h, Scaled(*icon, m.w, m.h), m.over});
         texture_pack::SetCells(name, std::move(cells));       // (none: the texture as the game has it)
     }
     for (const auto& [name, tint] : g_tints) {

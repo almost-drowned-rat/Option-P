@@ -101,6 +101,15 @@ add_custom_command(OUTPUT ${out}
     DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/gs.frag ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
     COMMENT "glslang gs.frag (single output)")
 list(APPEND PS2GPU_SHADER_HEADERS ${out})
+# SMAA's edges stored as RG8 (where the device can store that format).
+set(out ${PS2GPU_SHADER_DIR}/smaa_edges_rg8.h)
+add_custom_command(OUTPUT ${out}
+    COMMAND ${ps2gpu_glslang} -V --target-env vulkan1.3 -DEDGES_RG8 --vn spirv_smaa_edges_rg8
+            -I${CMAKE_CURRENT_LIST_DIR}/third_party/smaa
+            -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/smaa_edges.comp
+    DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/smaa_edges.comp ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
+    COMMENT "glslang smaa_edges.comp (RG8)")
+list(APPEND PS2GPU_SHADER_HEADERS ${out})
 # PointwiseDepth's pass reading its mapping from a table (zop_table.comp's).
 set(out ${PS2GPU_SHADER_DIR}/zop_frag_table.h)
 add_custom_command(OUTPUT ${out}
@@ -131,6 +140,14 @@ add_custom_command(OUTPUT ${out}
             -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/shuffle16.comp
     DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/shuffle16.comp ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
     COMMENT "glslang shuffle16.comp (from a depth buffer)")
+list(APPEND PS2GPU_SHADER_HEADERS ${out})
+# The 16-bit shuffle through the images' R32_UINT views (their words as they are, no float conversion; P1 2026-12-11).
+set(out ${PS2GPU_SHADER_DIR}/shuffle16_words_comp.h)
+add_custom_command(OUTPUT ${out}
+    COMMAND ${ps2gpu_glslang} -V --target-env vulkan1.3 -DWORDS --vn spirv_shuffle16_words_comp
+            -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/shuffle16.comp
+    DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/shuffle16.comp ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
+    COMMENT "glslang shuffle16.comp (32-bit words)")
 list(APPEND PS2GPU_SHADER_HEADERS ${out})
 # The swizzle straight to and from a colour target (a storage image).
 set(out ${PS2GPU_SHADER_DIR}/swizzle_image_comp.h)

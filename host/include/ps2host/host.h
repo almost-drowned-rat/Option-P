@@ -119,6 +119,10 @@ struct InterruptWait {
     InterruptWait(const InterruptWait&) = delete;
     InterruptWait& operator=(const InterruptWait&) = delete;
 };
+/* A port's post-mortem (diagnosis): called on the guest thread that faulted (a read or write outside guest memory),
+   with its context, before the run stops - guest memory is still as it was. Costs nothing until then. */
+using GuestFaultHook = void (*)(const lifted::Context& c, u32 address, bool write);
+void SetGuestFaultHook(GuestFaultHook hook);
 
 /* The name of the function at `address`, or null. */
 const char* FunctionName(u32 address);

@@ -910,6 +910,22 @@ void DumpRamFrame() {
     if (!env) return;
     static const u64 every = std::max<u64>(1, std::strtoull(env, nullptr, 10));
     if (g_frame % every) return;
+    // PS2HOST_DUMP_RAM_FROM / _TO: only frames in [FROM, TO] (P1 2026-12-13: a replayed input's few seconds).
+    static const char* from_env = std::getenv("PS2HOST_DUMP_RAM_FROM");
+    static const char* to_env = std::getenv("PS2HOST_DUMP_RAM_TO");
+    if (from_env && g_frame < std::strtoull(from_env, nullptr, 10)) return;
+    if (to_env && g_frame > std::strtoull(to_env, nullptr, 10)) return;
+    // PS2HOST_DUMP_RAM_HELD=MASK (hex, the held bits as BoundButtonsNow, e.g. 4800 = R1 + Cross; needs
+    // --record-input, its last report): only while all of MASK are held, and 60 frames after (P1 2026-12-13: his
+    // live push-block kicks - a meter filled while held).
+    static const char* held_env = std::getenv("PS2HOST_DUMP_RAM_HELD");
+    if (held_env) {
+        static const u32 mask = u32(std::strtoul(held_env, nullptr, 16));
+        static u64 last_held = 0;
+        const u32 held = ~(u32(g_recorded[0]) | u32(g_recorded[1]) << 8) & 0xFFFF;
+        if (g_recorded_any && (held & mask) == mask) last_held = g_frame;
+        if (!last_held || g_frame > last_held + 60) return;
+    }
     static const std::string dir = [] {
         const char* comma = std::strchr(env, ',');
         return std::string(comma ? comma + 1 : ".");

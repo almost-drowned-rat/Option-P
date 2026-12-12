@@ -18,6 +18,7 @@ namespace {
 std::mutex g_lock;
 std::map<std::string, std::string> g_values;
 std::map<std::string, std::string> g_session;     // SessionSetting: over g_values, never written
+std::map<std::string, std::string> g_defaults;    // SetSettingDefault: under g_values, over a getter's fallback
 std::string g_path;
 
 std::string Trim(const std::string& text) {
@@ -65,7 +66,20 @@ std::string Setting(const std::string& key, const std::string& fallback) {
     const auto session = g_session.find(key);
     if (session != g_session.end()) return session->second;
     const auto found = g_values.find(key);
-    return found == g_values.end() ? fallback : found->second;
+    if (found != g_values.end()) return found->second;
+    const auto port = g_defaults.find(key);
+    return port == g_defaults.end() ? fallback : port->second;
+}
+
+void SetSettingDefault(const std::string& key, const std::string& value) {
+    std::lock_guard<std::mutex> hold(g_lock);
+    g_defaults[key] = value;
+}
+
+std::string SettingDefault(const std::string& key, const std::string& fallback) {
+    std::lock_guard<std::mutex> hold(g_lock);
+    const auto port = g_defaults.find(key);
+    return port == g_defaults.end() ? fallback : port->second;
 }
 
 bool SettingOn(const std::string& key, bool fallback) {

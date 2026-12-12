@@ -4,7 +4,13 @@
 #include "smaa_common.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D colorTex;
+// The edges two channels (SMAA's own RG8: half the bytes written here and read by the weights' searches) where the
+// device can store RG8 (EDGES_RG8, smaa_edges_rg8.h); RGBA8 otherwise.
+#ifdef EDGES_RG8
+layout(set = 0, binding = 3, rg8) uniform writeonly image2D edges;
+#else
 layout(set = 0, binding = 3, rgba8) uniform writeonly image2D edges;
+#endif
 
 void main() {
     const ivec2 p = Pixel();

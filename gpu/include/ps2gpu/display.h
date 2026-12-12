@@ -101,6 +101,11 @@ public:
     /* The shape the picture is shown at inside the window, where it differs from SetAspect's (the window's): a
        game in 16:9 showing a 4:3 screen (a menu, a movie) as 4:3 between bars. 0: SetAspect's. */
     virtual void SetPictureAspect(float aspect) { (void)aspect; }
+    /* CUTSCENE ASPECT RATIO (the maintainer 2026-12-12): only the picture's centre, `aspect` wide over its height,
+       shown - unscaled, in its place, black at the sides - while it is narrower than the shown shape (an in-engine
+       scene staged for 4:3 in a Hor+ wide picture). 0: all of it. `stretch` (its STRETCH, 2026-12-12): that
+       centre scaled across the whole shown width instead - no bars, widened. */
+    virtual void SetCutsceneAspect(float aspect, bool stretch = false) { (void)aspect, (void)stretch; }
     /* The screen's own shape (its desktop mode), 0 when not known: ASPECT RATIO 21:9 takes an ultrawide
        screen's exact one. */
     virtual float ScreenAspect() const { return 0.0f; }

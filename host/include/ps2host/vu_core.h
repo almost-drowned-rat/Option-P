@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "ps2host/vu.h"
@@ -966,6 +967,133 @@ struct VuCoreT {
        ends with End) whose lower is not one of macro mode's COP2 operations
        - nothing else writes VI0 (SetVi leaves it out, Mtir copies it). */
     static PS2HOST_VU_INLINE void Next(u64& cycle) { ++cycle; }
+
+#if PS2RT_VU_SSE && !PS2RT_VU_SSE2NEON
+    // ------------------------------------------------------------ steady loops
+    /* A loop's passes after the first as one (vurecomp.py's steady_loops; VU FLOAT fast only): the pass found
+       stall-free at generation, its VF registers, ACC, Q and I in locals, its VI ones where they are. These are
+       what that code uses: the same lane arithmetic as the blocks' (Fmac's relaxed path, Itof, Ftoi, Div...),
+       on values, and the pipeline state read at the start and written as the last pass leaves it.
+       PS2HOST_VU_STEADY=0: off (the blocks run every pass, as before). */
+    static bool SteadyOn() {
+        static const bool on = [] {
+            const char* e = std::getenv("PS2HOST_VU_STEADY");
+            return !(e && *e == '0');
+        }();
+        return on;
+    }
+    static PS2HOST_VU_INLINE __m128i Reg(const Vu& v, int r) {
+        return _mm_loadu_si128(reinterpret_cast<const __m128i*>(v.regs.vf[r]));
+    }
+    static PS2HOST_VU_INLINE void Put(Vu& v, int r, __m128i x) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(v.regs.vf[r]), x);
+    }
+    static PS2HOST_VU_INLINE __m128i AccReg(const Vu& v) {
+        return _mm_loadu_si128(reinterpret_cast<const __m128i*>(v.regs.vacc));
+    }
+    static PS2HOST_VU_INLINE void PutAcc(Vu& v, __m128i x) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(v.regs.vacc), x);
+    }
+    template <int Lane>
+    static PS2HOST_VU_INLINE __m128i Bc(__m128i x) { return _mm_shuffle_epi32(x, Lane * 0x55); }
+    template <int Op>
+    static PS2HOST_VU_INLINE __m128i FmacV(__m128i a, __m128i b, __m128i acc) {
+        return lifted::LanesSse<Op, 7, true, false, Relaxed>(a, b, acc);
+    }
+    template <int Shift>
+    static PS2HOST_VU_INLINE __m128i ItofV(__m128i x) {
+        static constexpr float kInverse[4] = {1.0f, 1.0f / 16.0f, 1.0f / 4096.0f, 1.0f / 32768.0f};
+        return _mm_castps_si128(_mm_mul_ps(_mm_cvtepi32_ps(x), _mm_set1_ps(kInverse[Shift])));
+    }
+    template <int Shift>
+    static PS2HOST_VU_INLINE __m128i FtoiV(__m128i x) {
+        static constexpr float kScaleF[4] = {1.0f, 16.0f, 4096.0f, 32768.0f};
+        const __m128 y = _mm_mul_ps(_mm_castsi128_ps(lifted::CleanLanes(x)), _mm_set1_ps(kScaleF[Shift]));
+        const __m128i over = _mm_castps_si128(_mm_cmpge_ps(y, _mm_set1_ps(2147483648.0f)));
+        return _mm_xor_si128(_mm_cvttps_epi32(y), over);
+    }
+    static PS2HOST_VU_INLINE u32 Field(__m128i x, int lane) {
+        alignas(16) u32 f[4];
+        _mm_store_si128(reinterpret_cast<__m128i*>(f), x);
+        return f[lane];
+    }
+    static PS2HOST_VU_INLINE u32 DivBits(u32 num, u32 den) {
+        if ((den & 0x7F800000u) == 0) return ((num ^ den) & lifted::kSign) | lifted::kMax;
+        const __m128 q = _mm_div_ss(_mm_castsi128_ps(_mm_cvtsi32_si128(int(Clamp(num)))),
+                                    _mm_castsi128_ps(_mm_cvtsi32_si128(int(Clamp(den)))));
+        return lifted::Clean(u32(_mm_cvtsi128_si32(_mm_castps_si128(q))));
+    }
+    static PS2HOST_VU_INLINE u32 SqrtBits(u32 bits) {
+        const u32 x = Clamp(bits) & ~lifted::kSign;
+        const __m128 root = _mm_sqrt_ss(_mm_castsi128_ps(_mm_cvtsi32_si128(int(x))));
+        return lifted::Clean(u32(_mm_cvtsi128_si32(_mm_castps_si128(root))));
+    }
+    static PS2HOST_VU_INLINE u32 RsqrtBits(u32 num, u32 bits) {
+        const double root = std::sqrt(std::fabs(lifted::Value(bits)));
+        return root == 0.0 ? (num & lifted::kSign) | lifted::kMax : lifted::Result(lifted::Value(num) / root);
+    }
+    static PS2HOST_VU_INLINE __m128i* QuadV(Vu& v, u32 address) { return reinterpret_cast<__m128i*>(Quad(v, address)); }
+    static PS2HOST_VU_INLINE u32 IWord(const Vu& v, u32 at) {
+        u32 word;
+        std::memcpy(&word, v.micro.data() + at, 4);
+        return word;
+    }
+    /* The state a steady loop starts from: nothing in flight it cannot follow (P, the flags it lands - older
+       than anything the loop's passes would set, in a program that never reads them). */
+    static PS2HOST_VU_INLINE bool SteadyEnter(Vu& v) {
+        if (v.p_busy_) return false;
+        if (v.flag_count_) LandFlags(v, ~u64(0));
+        return true;
+    }
+    static PS2HOST_VU_INLINE u64 Ready(const Vu& v, int r, int lane) { return v.vf_ready_[r][lane]; }
+    static PS2HOST_VU_INLINE bool QBusy(const Vu& v) { return v.q_busy_; }
+    static PS2HOST_VU_INLINE u64 QReady(const Vu& v) { return v.q_ready_; }
+    static PS2HOST_VU_INLINE u32 QNext(const Vu& v) { return v.q_next_; }
+    static PS2HOST_VU_INLINE void SetReady(Vu& v, int r, u32 dest, u64 at) {
+        for (int lane = 0; lane < 4; ++lane)
+            if (dest & (8u >> lane)) v.vf_ready_[r][lane] = at;
+    }
+    /* The flags as FlagsOf / MacFlagsOf work them out, on values: an FMAC's MAC, and STATUS's running value
+       after it (zero and sign, and their sticky bits). */
+    template <u32 Dest>
+    static PS2HOST_VU_INLINE u32 MacOf(__m128i bits) {
+        bits = _mm_shuffle_epi32(bits, _MM_SHUFFLE(0, 1, 2, 3));
+        const __m128i magnitude = _mm_and_si128(bits, _mm_set1_epi32(0x7FFFFFFF));
+        const u32 zero = u32(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(magnitude, _mm_setzero_si128()))));
+        const u32 sign = u32(_mm_movemask_ps(_mm_castsi128_ps(bits)));
+        return (zero & Dest) | (sign & Dest) << 4;
+    }
+    static PS2HOST_VU_INLINE u32 StatusOf(u32 status_latest, u32 mac) {
+        const u32 low = ((mac & 0xF) ? 1u : 0u) | ((mac & 0xF0) ? 2u : 0u);
+        return (status_latest & ~0x3u) | low | low << 6;
+    }
+    /* MAC as a reader at `cycle` would find it landed (the queue as it stands, nothing changed). */
+    static PS2HOST_VU_INLINE u32 MacAt(const Vu& v, u64 cycle) {
+        u32 mac = v.mac;
+        for (u32 k = 0; k < v.flag_count_; ++k) {
+            const Vu::FlagWrite& f = v.flag_queue_[(v.flag_head_ + k) & 7];
+            if (f.ready > cycle) break;
+            if (f.sets_mac) mac = f.mac;
+        }
+        return mac;
+    }
+    static PS2HOST_VU_INLINE u32 StatusLatestNow(const Vu& v) { return v.status_latest_; }
+    /* The latest flags worked out as the last pass leaves them (the pairs' own are queued: QueueFlags). */
+    static PS2HOST_VU_INLINE void SteadyLatest(Vu& v, u32 mac, u32 status, bool with_status) {
+        v.mac_latest_ = mac;
+        if (with_status) v.status_latest_ = status;
+    }
+    /* As the last pass leaves them: Q landed or (busy) its DIV in flight to `q_ready`, the cycle at its last
+       pair's issue. */
+    static PS2HOST_VU_INLINE void SteadyLeave(Vu& v, u32 q, u32 q_next, bool busy, u64 q_ready, u64 last_issue) {
+        v.regs.vc[lifted::kRegQ] = q;
+        v.q_next_ = q_next;
+        v.q_busy_ = busy;
+        v.q_ready_ = q_ready;
+        v.qp_due_ = busy ? q_ready : ~u64(0);
+        v.cycle_ = last_issue;
+    }
+#endif
 };
 using VuCore = VuCoreT<PS2_VU_RELAXED ? 1 : 0>;
 

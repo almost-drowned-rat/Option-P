@@ -16,6 +16,17 @@
 namespace ps2gpu {
 
 void SetGpuWaitObserver(GpuWaitObserver observer) { g_wait_observer = observer; }
+void GpuChunkCounters(std::uint64_t* fence_ns, std::uint64_t* submit_ns, std::uint64_t* flushes,
+                      std::uint64_t syncs[16]) {
+    *fence_ns = g_gpu_wait_ns.load(std::memory_order_relaxed);
+    *submit_ns = g_submit_ns.load(std::memory_order_relaxed);
+    *flushes = g_flushes.load(std::memory_order_relaxed);
+    for (int i = 0; i < kSyncWhys; ++i) syncs[i] = g_sync_count[i].load(std::memory_order_relaxed);
+}
+const char* GpuSyncWhy(int i) { return i >= 0 && i < kSyncWhys && g_sync_why[i] ? g_sync_why[i] : nullptr; }
+void NoteGpuWait(const char* why, std::uint64_t from_ns, std::uint64_t to_ns) {
+    if (g_wait_observer) g_wait_observer(why, from_ns, to_ns);
+}
 void SetGpuBlending(GpuBlending mode) { g_gpu_blending.store(int(mode)); }
 
 namespace {

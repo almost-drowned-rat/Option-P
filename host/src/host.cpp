@@ -84,7 +84,10 @@ int MpegDecode(const std::string& file, const std::string& out) {
     // output): a whole movie compared with an outside decoder, plane by plane.
     std::FILE* yuv = std::getenv("PS2HOST_MPEG_DECODE_YUV") ? std::fopen(std::getenv("PS2HOST_MPEG_DECODE_YUV"), "wb")
                                                             : nullptr;
+    // PS2HOST_MPEG_DECODE_SMOOTH=1: each picture through CUTSCENE ENHANCEMENT first (movie_smooth.cpp; its check).
+    const bool smooth = std::getenv("PS2HOST_MPEG_DECODE_SMOOTH") != nullptr;
     while (decoder.Next(&picture, true)) {
+        if (smooth) mpeg::SmoothEdges(&picture);
         ++types[picture.type & 3];
         if (yuv) {
             const int w = picture.shown_width, h = picture.shown_height;
@@ -1127,6 +1130,7 @@ int Run(const Options& options) {
 #if PS2HOST_VULKAN
     if (const std::uint64_t ns = ps2gpu::RendererBusyNanoseconds())
         std::fprintf(stderr, "[gpu] renderer thread: %.3f ms busy\n", ns / 1e6);
+    ps2gpu::DumpChunkStats();       // (PS2HOST_GPU_CHUNK_STATS only)
 #endif
     timeline::Finish();
     Report(options, outcome);

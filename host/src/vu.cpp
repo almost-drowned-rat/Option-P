@@ -446,6 +446,10 @@ const std::map<Vu::u32, Vu::u64>& Vu::starts() const {
 
 void Vu::Kick(u32 address) {
     ++kicks_;
+    // whole_kicks (a port's PATH1 filter set): the whole XGKICK - its packets up to the one with EOP - in one block,
+    // so the filter sees a primitive whose vertices go on across GIF tags whole. Else run by run, as always.
+    thread_local std::vector<u32> kicked;
+    kicked.clear();
     for (int packets = 0; packets < 4096; ++packets) {
         const u32* tag = Quad(address);
         const u64 low = u64(tag[0]) | u64(tag[1]) << 32, high = u64(tag[2]) | u64(tag[3]) << 32;
@@ -456,11 +460,12 @@ void Vu::Kick(u32 address) {
             // The tag and its data, in runs up to where data memory wraps.
             for (u32 left = 1 + qwords; left;) {
                 const u32 run = std::min(left, data_mask_ + 1 - address);
-                on_kick_block(Quad(address), run * 4);
+                if (whole_kicks) kicked.insert(kicked.end(), Quad(address), Quad(address) + run * 4);
+                else on_kick_block(Quad(address), run * 4);
                 address = (address + run) & data_mask_;
                 left -= run;
             }
-            if (eop) return;
+            if (eop) break;
             continue;
         }
         if (on_kick) on_kick(low, high);
@@ -472,6 +477,7 @@ void Vu::Kick(u32 address) {
         }
         if (eop) return;
     }
+    if (on_kick_block && !kicked.empty()) on_kick_block(kicked.data(), u32(kicked.size()));
 }
 
 // The upper instruction, run on the registers; says which vector register and
@@ -1122,6 +1128,7 @@ Vu::u64 Vu::Run(u32 pc, u64 limit) {
     const int unit = data_mask_ == 0x3FF ? 1 : 0;
     pc &= u32(micro.size() - 1) & ~7u;
     ++start_counts_[pc / 8];
+    last_start = pc;
     if (g_record) RecordProgram(micro, unit, pc, micro_generation_);
     if (unit == 1 && g_snapshotting.load(std::memory_order_relaxed) && g_snapshots_left) {
         Snapshot s{};

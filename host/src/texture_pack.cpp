@@ -754,8 +754,22 @@ bool CellsFor(const Name& name, std::vector<Cell>* out) {
 void PaintCells(const std::vector<Cell>& cells, std::vector<u32>* pixels, u32 width, u32 height) {
     for (const Cell& cell : cells)
         for (u32 y = 0; y < cell.h && cell.y + y < height; ++y)
-            for (u32 x = 0; x < cell.w && cell.x + x < width; ++x)
-                (*pixels)[std::size_t(cell.y + y) * width + cell.x + x] = cell.rgba[std::size_t(y) * cell.w + x];
+            for (u32 x = 0; x < cell.w && cell.x + x < width; ++x) {
+                u32& dst = (*pixels)[std::size_t(cell.y + y) * width + cell.x + x];
+                const u32 src = cell.rgba[std::size_t(y) * cell.w + x];
+                if (!cell.over) {
+                    dst = src;
+                    continue;
+                }
+                // (alpha as the GS's: 0x80 opaque) src over dst; the result's alpha the larger
+                const u32 sa = std::min<u32>(src >> 24, 0x80u), da = dst >> 24;
+                u32 out = 0;
+                for (int k = 0; k < 24; k += 8) {
+                    const u32 s = (src >> k) & 0xFFu, d = (dst >> k) & 0xFFu;
+                    out |= ((s * sa + d * (0x80u - sa) + 0x40u) / 0x80u) << k;
+                }
+                dst = out | (std::max(sa, da) << 24);
+            }
 }
 
 

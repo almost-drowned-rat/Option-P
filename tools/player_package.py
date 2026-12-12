@@ -100,7 +100,13 @@ def vu_refs(game, manifest: str, target: str) -> int:
     for rel in disc_files(game):
         with open(game.path(rel), "rb") as handle:
             blobs[rel] = handle.read()
-    lines, missing = [], []
+    # A game's named exceptions (game.json "vu_not_on_disc": {"vu1 1F78": "why"}): programs the game itself changes
+    # in memory before it uploads them (God of War II writes a LOI constant into one), so no disc file holds them.
+    # Left out of the package by name - the player's build has no compiled form of them, as before they were
+    # recorded; any other program not on the disc still refuses the package.
+    with open(game.path("game.json"), encoding="utf-8") as handle:
+        excepted = json.load(handle).get("vu_not_on_disc", {})
+    lines, missing, left_out = [], [], []
     with open(manifest, encoding="utf-8") as handle:
         for line in handle:
             parts = line.split()
@@ -112,13 +118,18 @@ def vu_refs(game, manifest: str, target: str) -> int:
                 words = [int(w, 16) for w in words.split(",")]
                 pieces = _find_pieces(struct.pack("<%dI" % len(words), *words), blobs)
                 if pieces is None:
-                    missing.append("%s %s at %s" % (parts[0], parts[1], base))
+                    if "%s %s" % (parts[0], parts[1]) in excepted:
+                        left_out.append("%s %s" % (parts[0], parts[1]))
+                    else:
+                        missing.append("%s %s at %s" % (parts[0], parts[1], base))
                     break
                 runs.append(base + ":" + ",".join("%s+%X*%d" % p for p in pieces))
             else:
                 lines.append("%s %s %s" % (parts[0], parts[1], ";".join(runs)))
     if missing:
         raise SystemExit("microprograms on no disc file (they would have to ship as code): " + ", ".join(missing[:8]))
+    for name in left_out:
+        print("left out (game.json vu_not_on_disc): %s - %s" % (name, excepted[name]))
     with open(target, "w", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(lines) + "\n")
     return len(lines)

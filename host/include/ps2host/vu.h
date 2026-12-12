@@ -70,6 +70,8 @@ public:
     u32 mac = 0, status = 0, clip = 0, p = 0;
     u32 top = 0, itop = 0;          /* what XTOP and XITOP read (VU1) */
     u32 resume = 0;                 /* where the last run ended: MSCNT continues there */
+    u32 last_start = 0;             /* where the last run started (Run's pc): a port's kick filter tells programs apart */
+    bool whole_kicks = false;       /* on_kick_block gets each XGKICK whole (a PATH1 filter is set), else run by run */
 
     /* XGKICK: each quadword of the GIF packet, as PATH1 delivers it. */
     std::function<void(u64 low, u64 high)> on_kick;

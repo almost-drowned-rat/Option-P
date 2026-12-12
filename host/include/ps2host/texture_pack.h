@@ -105,6 +105,9 @@ void ClearOverrides();
 struct Cell {
     std::uint32_t x = 0, y = 0, w = 0, h = 0;
     std::vector<std::uint32_t> rgba;
+    // Painted OVER the game's texels by the cell's alpha (the game's shows through where the cell's is clear), not
+    // in their place (God of War II's 3D Circle sign: the icon on the game's metal disc, P1 2026-12-13).
+    bool over = false;
 };
 bool SetCells(const std::string& name, std::vector<Cell> cells);
 /* The cells for `name` (the bridge's, after a decode); false for none. */

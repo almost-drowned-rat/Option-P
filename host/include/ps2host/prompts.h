@@ -75,8 +75,10 @@ std::uint64_t Generation();
 void MapTexture(const std::string& name, int input);
 /* A button symbol that is a cell of a texture (an atlas: God of War II's shell texture): the rectangle x, y, w, h
    (texels) of the texture `name` stands for `input`. In a template other than the game's IconFor(input) is drawn
-   there instead, scaled to the cell (texture_pack::SetCells); the rest of the texture stays the game's. */
-void MapCell(const std::string& name, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, int input);
+   there instead, scaled to the cell (texture_pack::SetCells); the rest of the texture stays the game's. `over`:
+   painted over the game's texels by the icon's alpha (they show through), not in their place. */
+void MapCell(const std::string& name, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, int input,
+             bool over = false);
 /* A part of a prompt drawn in the game's colour by its vertices alone (God of War II's orange ring around its 3D
    Circle sign, P1 2026-12-11): in a template other than the game's, while it has an icon for `input`, the draws of
    the texture `name` take that icon's colour (TintOf) - each vertex's brightness (its largest channel, `reference`

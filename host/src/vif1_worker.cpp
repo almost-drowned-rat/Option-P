@@ -251,6 +251,12 @@ struct Stage2 {
                                                                                     began).count());
             busy_ns.fetch_add(ns, std::memory_order_relaxed);
             busy_us.store(busy_ns.load(std::memory_order_relaxed) / 1000, std::memory_order_relaxed);
+            // PS2HOST_PROFILE: stage 2's busy spans on its own lane ("VIF1 stage 2"), as the worker's - its idle gaps
+            // between batches per frame (P1 2026-12-10, stage 2 fed/scheduled: log first).
+            if (timeline::On()) {
+                const u64 b = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(began.time_since_epoch()).count());
+                timeline::Span("busy", b, b + ns);
+            }
         }
     }
 

@@ -26,6 +26,7 @@
 #include "fsr_rcas_comp.h"
 #include "smaa_blend_comp.h"
 #include "smaa_edges_comp.h"
+#include "smaa_edges_rg8.h"
 #include "smaa_weights_comp.h"
 #include "ps2platform/platform.h"
 
@@ -217,6 +218,10 @@ public:
         return float(w) / float(h);
     }
     void SetPictureAspect(float aspect) override { picture_aspect_.store(aspect > 0.0f ? aspect : 0.0f); }
+    void SetCutsceneAspect(float aspect, bool stretch) override {
+        cutscene_stretch_.store(stretch);
+        cutscene_aspect_.store(aspect > 0.0f ? aspect : 0.0f);
+    }
     float ScreenAspect() const override {
         const SDL_DisplayID id = window_ ? SDL_GetDisplayForWindow(window_) : SDL_GetPrimaryDisplay();
         const SDL_DisplayMode* mode = id ? SDL_GetDesktopDisplayMode(id) : nullptr;
@@ -225,6 +230,8 @@ public:
     }
     std::atomic<float> aspect_{4.0f / 3.0f};
     std::atomic<float> picture_aspect_{0.0f};   // SetPictureAspect's; 0: aspect_'s
+    std::atomic<float> cutscene_aspect_{0.0f};  // SetCutsceneAspect's; 0: the whole picture
+    std::atomic<bool> cutscene_stretch_{false}; // SetCutsceneAspect's stretch: the centre across the whole width
     float window_aspect_ = -1.0f;      // the aspect the window is held to (Pump, the window's thread); -1: not yet
     std::uint32_t PixelHeight() const override {
         int w = 0, h = 0;
@@ -564,6 +571,7 @@ private:
     VkBuffer smaa_staging_ = VK_NULL_HANDLE;
     VkDeviceMemory smaa_staging_memory_ = VK_NULL_HANDLE;
     bool smaa_tables_sent_ = false, smaa_failed_ = false;
+    bool smaa_rg8_ = false;                         // the edges stored as RG8 (the device can)
     std::uint32_t smaa_width_ = 0, smaa_height_ = 0;
     VkImageView smaa_for_in_ = VK_NULL_HANDLE;      // post_in_'s view its sets were written with
     bool MakeSmaaImage(int which, VkFormat format, std::uint32_t width, std::uint32_t height, VkImageUsageFlags usage);
@@ -1002,6 +1010,16 @@ bool SDLCALL VulkanDisplay::LifeCycle(void* self, SDL_Event* e) {
     return true;
 }
 
+// A present's wait on the profiler's timeline (NoteGpuWait, over 20 us; P1 2026-12-11).
+static void NotePresentWait(const char* why, std::chrono::steady_clock::time_point from,
+                            std::chrono::steady_clock::time_point to) {
+    if (to - from < std::chrono::microseconds(20)) return;
+    const auto ns = [](std::chrono::steady_clock::time_point t) {
+        return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+    };
+    NoteGpuWait(why, ns(from), ns(to));
+}
+
 bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
     *ok = true;
     if (closed_) {
@@ -1037,9 +1055,18 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
     cmd_ = cmds_[slot_];
     acquired_ = acquireds_[slot_];
     fence_ = fences_[slot_];
+    // (Its waits on the profiler's timeline - NoteGpuWait, P1 2026-12-11: the present's part of the chain.)
+    const auto steady_ns = [] {
+        return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    const std::uint64_t slot_from = steady_ns();
     vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+    const std::uint64_t slot_to = steady_ns();
+    if (slot_to - slot_from > 20000) NoteGpuWait("present: its slot's last use (fence)", slot_from, slot_to);
     VkFence acquire_fence = acquire_fences_[slot_];
     vkResetFences(device_, 1, &acquire_fence);
+    const std::uint64_t acquire_from = steady_ns();
     VkResult r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, acquired_, acquire_fence, index);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         stale_ = true;
@@ -1050,6 +1077,8 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
         return false;
     }
     vkWaitForFences(device_, 1, &acquire_fence, VK_TRUE, UINT64_MAX);
+    const std::uint64_t acquire_to = steady_ns();
+    if (acquire_to - acquire_from > 20000) NoteGpuWait("present: acquire", acquire_from, acquire_to);
     vkResetFences(device_, 1, &fence_);
     vkResetCommandBuffer(cmd_, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -2184,8 +2213,16 @@ bool VulkanDisplay::EnsureSmaa(std::uint32_t width, std::uint32_t height) {
         pli.pushConstantRangeCount = 1;
         pli.pPushConstantRanges = &metrics;
         if (!Check(vkCreatePipelineLayout(device_, &pli, nullptr, &smaa_layout_), "SMAA pipeline layout")) return false;
-        const struct { const std::uint32_t* code; std::size_t bytes; } shaders[3] = {
-            {spirv_smaa_edges_comp, sizeof spirv_smaa_edges_comp},
+        // The edges as SMAA's own RG8 where the device can store that format (half the bytes), RGBA8 otherwise.
+        VkFormatProperties rg8{};
+        vkGetPhysicalDeviceFormatProperties(gpu_, VK_FORMAT_R8G8_UNORM, &rg8);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        smaa_rg8_ = (rg8.optimalTilingFeatures & need) == need;
+        struct Code { const std::uint32_t* code; std::size_t bytes; };
+        const Code shaders[3] = {
+            smaa_rg8_ ? Code{spirv_smaa_edges_rg8, sizeof spirv_smaa_edges_rg8}
+                      : Code{spirv_smaa_edges_comp, sizeof spirv_smaa_edges_comp},
             {spirv_smaa_weights_comp, sizeof spirv_smaa_weights_comp},
             {spirv_smaa_blend_comp, sizeof spirv_smaa_blend_comp},
         };
@@ -2241,7 +2278,8 @@ bool VulkanDisplay::EnsureSmaa(std::uint32_t width, std::uint32_t height) {
         smaa_view_[which] = VK_NULL_HANDLE;
         smaa_image_[which] = VK_NULL_HANDLE;
         smaa_memory_[which] = VK_NULL_HANDLE;
-        if (!MakeSmaaImage(which, VK_FORMAT_R8G8B8A8_UNORM, width, height,
+        const VkFormat format = which == kSmaaEdges && smaa_rg8_ ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+        if (!MakeSmaaImage(which, format, width, height,
                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
             return false;
     }
@@ -2321,6 +2359,7 @@ void VulkanDisplay::RecordSmaa(VkImage source, std::uint32_t width, std::uint32_
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, smaa_layout_, 0, 1, &smaa_sets_[pass], 0, nullptr);
         vkCmdPushConstants(cmd_, smaa_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof metrics, metrics);
         vkCmdDispatch(cmd_, (width + 7) / 8, (height + 7) / 8, 1);
+        if (pass < 2) PostMark(1 + (pass == 0 ? kPostAaEdges : kPostAaWeights));
         if (pass < 2)                       // read by the next pass
             Barrier(cmd_, outputs[pass], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -2366,6 +2405,7 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     shown_h_.store(std::max(dh, 1));
     // Anti-aliasing: FXAA or SMAA at the picture's size.
     PostMark(0);
+    bool smaa_marked = false;
     const AntiAliasing mode = AntiAliasing(anti_aliasing_.load());
     if (mode == AntiAliasing::kFxaa && EnsurePost(width, height, width, height)) {
         RecordPost(source, width, height, fxaa_pipeline_);
@@ -2373,6 +2413,11 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     } else if (mode == AntiAliasing::kSmaa && EnsurePost(width, height, width, height) && EnsureSmaa(width, height)) {
         RecordSmaa(source, width, height);
         source = post_out_;
+        smaa_marked = true;
+    }
+    if (!smaa_marked) {                 // (SMAA's own two marks: none without it, the steps then of no length)
+        PostMark(1 + kPostAaEdges);
+        PostMark(1 + kPostAaWeights);
     }
     PostMark(1 + kPostAa);
     // BLOOM: the bright parts' glow added, after the anti-aliasing, at the picture's size (before it is scaled).
@@ -2413,6 +2458,25 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[0] = {x0, y0, 0};
     blit.dstOffsets[1] = {x0 + dw, y0 + dh, 1};
+    // CUTSCENE ASPECT RATIO (SetCutsceneAspect): a narrower shape's centre alone - the same columns of the picture
+    // at the same place, the sides left black (the target was cleared). Its height unchanged: nothing is scaled.
+    // STRETCH: the same centre across the whole shown width - widened, no bars.
+    const float cutscene = cutscene_aspect_.load();
+    const bool stretch = cutscene_stretch_.load();
+    if (cutscene > 0.0f && aspect > 0.0f && cutscene < aspect - 0.01f) {
+        const float keep = cutscene / aspect;           // the part of the width kept, centred
+        const std::int32_t sw = std::int32_t(width);
+        const std::int32_t sx = std::int32_t(float(sw) * (1.0f - keep) * 0.5f + 0.5f);
+        const std::int32_t dx = std::int32_t(float(dw) * (1.0f - keep) * 0.5f + 0.5f);
+        if (sx > 0 && sx * 2 < sw && dx > 0 && dx * 2 < dw) {
+            blit.srcOffsets[0].x = sx;
+            blit.srcOffsets[1].x = sw - sx;
+            if (!stretch) {
+                blit.dstOffsets[0].x = x0 + dx;
+                blit.dstOffsets[1].x = x0 + dw - dx;
+            }
+        }
+    }
     vkCmdBlitImage(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     DrawOverlay(target);
@@ -2570,7 +2634,9 @@ bool VulkanDisplay::PresentImageAt(std::uint64_t image, int layout, std::uint32_
     // by the queue's order and the copy's barrier.
     int slot = -1;
     {
+        const auto locking = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> hold(paced_lock_);
+        NotePresentWait("paced: its lock", locking, std::chrono::steady_clock::now());
         // The free one copied into longest ago - not the first free: with one shown and none waiting that was
         // picture 0 or 1 in turn, each copied into again two pictures on, and its last blit not yet run on the GPU
         // there (God of War II's slow fight pictures: the renderer's thread waited on that fence ~2.9 ms in every
@@ -2592,7 +2658,9 @@ bool VulkanDisplay::PresentImageAt(std::uint64_t image, int layout, std::uint32_
         paced_used_[slot] = ++paced_count_;
     }
     PacedPicture& p = paced_[slot];
+    const auto fence_from = std::chrono::steady_clock::now();
     vkWaitForFences(device_, 1, &p.copied, VK_TRUE, UINT64_MAX);    // its command buffer, from last time
+    NotePresentWait("paced: the slot's last copy (fence)", fence_from, std::chrono::steady_clock::now());
     vkResetFences(device_, 1, &p.copied);
     vkResetCommandBuffer(p.copy, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -2641,8 +2709,12 @@ bool VulkanDisplay::PresentImageAt(std::uint64_t image, int layout, std::uint32_
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &p.copy;
     {
+        const auto locking = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> hold(g_queue_lock);
+        const auto locked = std::chrono::steady_clock::now();
+        NotePresentWait("paced: the queue's lock", locking, locked);
         if (!Check(vkQueueSubmit(queue_, 1, &submit, p.copied), "vkQueueSubmit (paced)")) return false;
+        NotePresentWait("paced: vkQueueSubmit", locked, std::chrono::steady_clock::now());
     }
     p.width = width;
     p.height = height;
@@ -2829,14 +2901,18 @@ bool VulkanDisplay::Submit(std::uint32_t index) {
             lag_index_ = int(index);
             lag_fence_ = fence_;
             if (behind < 0) return true;                // the first: nothing to show yet
+            const auto behind_from = std::chrono::steady_clock::now();
             vkWaitForFences(device_, 1, &behind_fence, VK_TRUE, UINT64_MAX);
+            NotePresentWait("present: the picture before (fence)", behind_from, std::chrono::steady_clock::now());
             std::uint32_t shown = std::uint32_t(behind);
             present.waitSemaphoreCount = 0;
             present.pImageIndices = &shown;
             const auto locking = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> hold(g_queue_lock);
             const auto locked = std::chrono::steady_clock::now();
+            NotePresentWait("present: queue lock", locking, locked);
             r = vkQueuePresentKHR(queue_, &present);
+            NotePresentWait("present: vkQueuePresentKHR", locked, std::chrono::steady_clock::now());
             if (hitch) {
                 const double held = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - locked).count();
                 if (held > 4.0)
@@ -2858,7 +2934,9 @@ bool VulkanDisplay::Submit(std::uint32_t index) {
         const auto locked = std::chrono::steady_clock::now();
         if (semaphore && !Check(vkQueueSubmit(queue_, 1, &submit, fence_), "vkQueueSubmit")) return false;
         const auto submitted = std::chrono::steady_clock::now();
+        NotePresentWait("present: queue lock", locking, locked);
         r = vkQueuePresentKHR(queue_, &present);
+        NotePresentWait("present: vkQueuePresentKHR", submitted, std::chrono::steady_clock::now());
         if (hitch) {
             const auto done = std::chrono::steady_clock::now();
             const double held = std::chrono::duration<double, std::milli>(done - locked).count();

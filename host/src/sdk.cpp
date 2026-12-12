@@ -11,6 +11,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include "ps2host/ipu.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
+#include "ps2host/settings.h"
 
 namespace ps2host {
 
@@ -288,6 +290,21 @@ void NativeGetPicture(lifted::Context& c) {
         std::vector<u32> rgba;
         unsigned th0 = 0, th1 = 0;
         IpuThresholds(&th0, &th1);                  // the game's SETTH, as the IPU's CSC takes them
+        // CUTSCENE ENHANCEMENT (POST PROCESSING, the maintainer 2026-12-13): a movie's stair steps smoothed first.
+        // Its cost on this thread logged every 250 pictures (10 s of a 25 fps movie).
+        if (picture.shown_width >= 320 && SettingOn("cutscene_enhancement", false)) {
+            static double spent_ms = 0.0;
+            static int smoothed = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            mpeg::SmoothEdges(&picture);
+            spent_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (++smoothed == 250) {
+                std::fprintf(stderr, "[movie] cutscene enhancement: %.2f ms a picture (%dx%d)\n", spent_ms / smoothed,
+                             picture.width, picture.height);
+                spent_ms = 0.0;
+                smoothed = 0;
+            }
+        }
         mpeg::ToRgb32Macroblocks(picture, th0, th1, &rgba);
         const std::size_t bytes = std::min<std::size_t>(rgba.size() * 4, std::size_t(mbcount) * 1024u);
         Memory& m = GuestMemory();

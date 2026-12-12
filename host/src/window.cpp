@@ -124,13 +124,15 @@ ps2gpu::Display::AntiAliasing DisplayAntiAliasing(const std::string& mode) {
 }
 #endif
 
-/* ASPECT RATIO (porting guide 4: 4:3 / 16:9 / 16:10 / 21:9, never stretched): only a game with its own wide
+/* ASPECT RATIO (porting guide 4: 4:3 / 16:9 / 16:10 / 21:9 / 32:9, never stretched): only a game with its own wide
    picture (SetWidescreen - a projection + HUD patch, or the game's own setting) leaves 4:3. */
 std::function<bool()> g_shows_wide;     // SetWidescreen's: the current picture is the wide one
+std::function<bool()> g_engine_cutscene;    // SetEngineCutscene's: an in-engine scene runs
 
-/* The "aspect" setting as the display takes it: "4:3" (the default), "16:9", "16:10", or "21:9" - an ultrawide
+/* The "aspect" setting as the display takes it: "4:3" (the default), "16:9", "16:10", "21:9" - an ultrawide
    screen's exact shape while it lies in 2.30-2.42 (43:18 on 3440x1440, 64:27 on 2560x1080), else 64:27 (as
-   Orta). "auto" (the window's shape, a stretch) and other shapes: 4:3. 4:3 too for a game with no wide picture. */
+   Orta) - or "32:9" (a super ultrawide: 3840x1080, 5120x1440; the screen's own shape in 3.15-3.60, 32:10's
+   3840x1200 too, else 32:9 - the maintainer 2026-12-13). "auto" (the window's shape, a stretch) and other shapes: 4:3. 4:3 too for a game with no wide picture. */
 float SettingAspect() {
     if (!g_shows_wide) return 4.0f / 3.0f;
     const std::string aspect = Setting("aspect", "4:3");
@@ -142,6 +144,13 @@ float SettingAspect() {
         if (screen <= 0.0f && g_display) screen = g_display->ScreenAspect();
 #endif
         return screen >= 2.30f && screen <= 2.42f ? screen : 64.0f / 27.0f;
+    }
+    if (aspect == "32:9") {
+        static float screen = 0.0f;
+#ifdef PS2HOST_VULKAN
+        if (screen <= 0.0f && g_display) screen = g_display->ScreenAspect();
+#endif
+        return screen >= 3.15f && screen <= 3.60f ? screen : 32.0f / 9.0f;
     }
     return 4.0f / 3.0f;
 }
@@ -479,6 +488,11 @@ bool PumpWindow() {
         else if (settle > 0) --settle;
         if (g_shows_wide && settle == 0)
             g_display->SetPictureAspect(SettingAspect() > 4.0f / 3.0f + 0.01f && !g_shows_wide() ? 4.0f / 3.0f : 0.0f);
+        // CUTSCENE ASPECT RATIO: an in-engine scene's centre alone, bars at the sides (SetEngineCutscene).
+        if (settle == 0) {
+            const bool scene = g_engine_cutscene && g_engine_cutscene();
+            g_display->SetCutsceneAspect(scene ? CutsceneAspect() : 0.0f, scene && CutsceneStretch());
+        }
         UpdatePcMenu();                     // F9: the PC settings panel (pc_menu.cpp)
         UpdateSelectMenu();                 // Select: EXIT GAME / EXIT TO MENU (a port's EnableSelectMenu)
         prompts::Update();                  // keyboard & mouse prompts: the device and bindings (prompts.h)
@@ -505,17 +519,18 @@ bool PumpWindow() {
             notice_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         }
         // F8 (the maintainer 2026-11-24, for debugging the HUD on the keyboard): ASPECT RATIO to the next of 4:3,
-        // 16:9, 16:10, 21:9 - as the settings page sets it (saved), said on the screen for two seconds. Developer
+        // 16:9, 16:10, 21:9, 32:9 - as the settings page sets it (saved), said on the screen for two seconds. Developer
         // builds only (with the F9 debug panel): never in a player's release.
 #ifndef PS2HOST_NO_DEBUG_PANEL
         static bool f8_before = false;
         const bool f8 = WindowFocused() && HostKeyDown(ps2platform::key::kF8);
         if (f8 && !f8_before && !PcMenuOpen() && !SelectMenuOpen()) {
-            static const char* const kAspects[] = {"4:3", "16:9", "16:10", "21:9"};
+            static const char* const kAspects[] = {"4:3", "16:9", "16:10", "21:9", "32:9"};
+            constexpr int kCount = int(sizeof kAspects / sizeof kAspects[0]);
             const std::string now_aspect = Setting("aspect", "4:3");
             int next = 0;
-            for (int i = 0; i < 4; ++i)
-                if (now_aspect == kAspects[i]) next = (i + 1) % 4;
+            for (int i = 0; i < kCount; ++i)
+                if (now_aspect == kAspects[i]) next = (i + 1) % kCount;
             SetWindowAspect(kAspects[next]);
             SetWindowOverlay({std::string("ASPECT RATIO ") + kAspects[next] + "  (F8)"});
             notice = true;
@@ -1079,6 +1094,37 @@ void SetWidescreen(std::function<bool()> shows_wide) {
 }
 
 bool WidescreenSupported() { return bool(g_shows_wide); }
+
+void SetEngineCutscene(std::function<bool()> in_scene) { g_engine_cutscene = std::move(in_scene); }
+
+bool EngineCutsceneSupported() { return bool(g_engine_cutscene) && bool(g_shows_wide); }
+
+namespace {
+// CUTSCENE ASPECT RATIO's shapes, width over height (21:9 as ASPECT RATIO's default, 64:27); 0: "screen" or unknown.
+float CutsceneShape(const std::string& v) {
+    if (v == "4:3" || v == "stretch") return 4.0f / 3.0f;     // STRETCH: the 4:3 scene widened to the screen
+    if (v == "16:10") return 16.0f / 10.0f;
+    if (v == "16:9") return 16.0f / 9.0f;
+    if (v == "21:9") return 64.0f / 27.0f;
+    return 0.0f;
+}
+}  // namespace
+
+bool CutsceneAspectAllowed(const std::string& v) {
+    if (v == "screen") return true;
+    const float shape = CutsceneShape(v);
+    // (Not ASPECT RATIO's own name: its 21:9 may be the screen's 43:18, a hair wider than 64:27.)
+    return shape > 0.0f && shape < SettingAspect() - 0.01f && v != Setting("aspect", "4:3");
+}
+
+std::string CutsceneAspectSetting() {
+    const std::string v = Setting("cutscene_aspect", "screen");
+    return CutsceneAspectAllowed(v) ? v : "screen";
+}
+
+float CutsceneAspect() { return CutsceneShape(CutsceneAspectSetting()); }
+
+bool CutsceneStretch() { return CutsceneAspectSetting() == "stretch"; }
 
 float WideAspect() { return SettingAspect(); }
 

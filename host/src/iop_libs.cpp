@@ -1724,16 +1724,23 @@ bool SoundInterrupts(Vm& vm, bool idle) {
     const bool streaming = s.spu.InputActive(0) || s.spu.InputActive(1);
     u64 to = idle || !played || !streaming ? now : std::min(now, played + executed * 1000 / 36864);
     if (to + 50'000 < now) to = now - 50'000;
-    // SPEECH's volume (where a port names speech files): pc_settings.ini voice_volume, 0-10, 5 the original (P1's
-    // interface, his OK 2026-12-10: gain = value / 5) - read live, every 100 ms of the clock, a menu's bar heard
-    // at once.
+    // SPEECH's volume (where a port names speech files): pc_settings.ini voice_volume, 0-10 = 0-400 % (P1's
+    // interface, the maintainer 2026-12-13) - read live, every 100 ms of the clock, a menu's bar heard at once.
     if (TheSpeech().On()) {
         static u64 next_us = 0;
         if (now >= next_us) {
             next_us = now + 100'000;
-            const std::string v = Setting("voice_volume", "5");
-            const int steps = v.empty() ? 5 : std::max(0, std::min(10, std::atoi(v.c_str())));
-            s.spu.SetSpeechGain(u32(steps * 20));
+            // Unset and no port default: the game's own level (100 %). A port picks its own default with
+            // SetSettingDefault (God of War II: 10, the most - the maintainer 2026-12-13, for that game only).
+            const std::string v = Setting("voice_volume", "");
+            const int steps = v.empty() ? -1 : std::max(0, std::min(10, std::atoi(v.c_str())));
+            // steps * 40 %: 0-10 = speech 0-400 % (400 % the most the limiter in Spu2 gives without distortion;
+            // 800 % sounded like 400 %). voice_focus 0-5, its own visible bar: music and effects (every voice not
+            // speech) at 100 - 12 * value % (the maintainer 2026-12-13: voices in front, but not invisibly).
+            s.spu.SetSpeechGain(steps < 0 ? 100u : u32(steps * 40));
+            const std::string f = Setting("voice_focus", "0");
+            const int focus = f.empty() ? 0 : std::max(0, std::min(5, std::atoi(f.c_str())));
+            s.spu.SetOtherGain(u32(100 - focus * 12));
         }
     }
     // The SPU2's own interrupt: playback (or a transfer) reached IRQA.

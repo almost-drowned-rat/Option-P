@@ -518,8 +518,22 @@ void ApplyBloomSetting();
    the wide one (3D play), false on its 4:3 screens (menus, movies), which then stand 4:3 between bars. Without
    it ASPECT RATIO and FIELD OF VIEW offer nothing (the picture is 4:3, never stretched).
    WideAspect(): the shape the patch draws for (4:3 when off or unsupported; 21:9 the screen's exact one in
-   2.30-2.42); FieldOfViewExtra(): FIELD OF VIEW's 0 (original) .. 30 degrees, in steps of 5. */
+   2.30-2.42, 32:9 in 3.15-3.60); FieldOfViewExtra(): FIELD OF VIEW's 0 (original) .. 30 degrees, in steps of 5. */
 void SetWidescreen(std::function<bool()> shows_wide);
+/* CUTSCENE ASPECT RATIO (the maintainer 2026-12-12, God of War II): a game whose in-engine scenes are staged for 4:3
+   shows them, in a wide picture (Hor+), with the stage's edge and actors walking in. A port says when such a scene
+   runs (`in_scene`: true meanwhile; any thread); the "cutscene_aspect" setting - "screen" (the default: ASPECT
+   RATIO's own, no bars), "4:3", "16:10", "16:9", "21:9" - then shows only the picture's centre in that shape, black
+   at the sides (nothing re-rendered, no projection change); "stretch" (2026-12-12) the 4:3 centre widened across
+   the whole picture, no bars (CutsceneStretch). Movies are STRETCH CUTSCENES', not this.
+   CutsceneAspect(): the shape the bars leave now, 0 for none (screen, or not narrower than ASPECT RATIO);
+   CutsceneAspectSetting(): the value in effect - a saved one no longer narrower reads "screen". */
+void SetEngineCutscene(std::function<bool()> in_scene);
+bool EngineCutsceneSupported();
+float CutsceneAspect();
+bool CutsceneStretch();
+std::string CutsceneAspectSetting();
+bool CutsceneAspectAllowed(const std::string& value);  // "screen", or narrower than ASPECT RATIO
 /* A line of text in the game's picture - a port's own line in the game's menu (RECOMP OPTIONS in its OPTIONS
    screen): its top left at x, y and `height` tall, all fractions of the picture (0..1), in `colour` (0xRRGGBB),
    blended in before the picture is scaled. An empty text removes it. */
@@ -676,6 +690,10 @@ bool RestartRequested();
    it. A copy - the guest's packets stay as the game wrote them - on the EE
    thread, in order. Widescreen: a port places its HUD in a wider picture. */
 void SetPath2Filter(std::function<void(u32* words, u32 count, u32 from)> filter);
+/* The same for VU1's XGKICKs (PATH1): each run of a GIF packet's words (the first run starts with its tag; a packet
+   wrapping round VU1's data memory comes in two), `program` where the VU1 run that kicked it started. A copy, on
+   the VU1 thread, in order. Without a filter nothing is copied. */
+void SetPath1Filter(std::function<void(u32 program, u32* words, u32 count)> filter);
 /* The window's display, null when there is none (or no Vulkan one). */
 ps2gpu::Display* WindowDisplay();
 /* What the window shows instead of the software GS's picture (BGRA, as

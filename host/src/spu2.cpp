@@ -214,6 +214,7 @@ void Spu2::Decode(Voice& v) {
 }
 
 void Spu2::SetSpeechGain(u32 percent) { speech_gain_ = s32(std::min<u32>(percent, 400) * 65536 / 100); }
+void Spu2::SetOtherGain(u32 percent) { other_gain_ = s32(std::min<u32>(percent, 100) * 65536 / 100); }
 
 void Spu2::TagSpeech(u32 address, u32 size, bool speech) {
     for (u32 at = address & ~((1u << kSpeechShift) - 1); at < address + size; at += 1u << kSpeechShift)
@@ -769,16 +770,22 @@ void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,
                         const s32 sample = ((kGauss[0x0FF - f] * s[0]) >> 15) + ((kGauss[0x1FF - f] * s[1]) >> 15) +
                                            ((kGauss[0x100 + f] * s[2]) >> 15) + ((kGauss[f] * s[3]) >> 15);
                         shaped = (sample * v.level) >> 15;
-                        // SPEECH (SetSpeechGain): its gain; above the original, past 0x6000 a soft knee - twice
-                        // full scale comes out at ~0x7AA0, never clipped hard.
+                        // SPEECH (SetSpeechGain): its gain, then a LIMITER (the maintainer 2026-12-13: "stronger,
+                        // of course without distortion" - the soft knee before bent each loud sample, audible at
+                        // the top). The gained signal's peak is followed (up at once, down by ~1/2400 a sample,
+                        // ~50 ms at 48 kHz); over 0x7000 the whole voice is turned down by 0x7000 / peak - a
+                        // smooth level, not a bent waveform. Never past full scale.
                         if (v.speech && speech_gain_ != 65536) {
                             shaped = s32((std::int64_t(shaped) * speech_gain_) >> 16);
                             const s32 mag = std::abs(shaped);
-                            if (mag > 0x6000) {
-                                const s32 over = mag - 0x6000;
-                                const s32 soft = 0x6000 + s32(std::int64_t(0x1FFF) * over / (over + 0x1FFF));
-                                shaped = shaped < 0 ? -soft : soft;
-                            }
+                            v.limit_peak = mag > v.limit_peak ? mag : v.limit_peak - (v.limit_peak >> 11) - 1;
+                            if (v.limit_peak < 0) v.limit_peak = 0;
+                            if (v.limit_peak > 0x7000)
+                                shaped = s32(std::int64_t(shaped) * 0x7000 / v.limit_peak);
+                            shaped = std::max(-0x7FFF, std::min(0x7FFF, shaped));
+                        } else if (!v.speech && other_gain_ != 65536) {
+                            // The rest (SetOtherGain): music and effects turned down - the voice bar's 6-10.
+                            shaped = s32((std::int64_t(shaped) * other_gain_) >> 16);
                         }
                     }
                     const s32 sent_left = (shaped * v.left.now) >> 15, sent_right = (shaped * v.right.now) >> 15;

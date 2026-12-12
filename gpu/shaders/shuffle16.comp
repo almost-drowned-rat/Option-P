@@ -17,7 +17,18 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// WORDS (shuffle16_words_comp, P1 2026-12-11): the target and the source through their R32_UINT views (MakeImage's
+// `words`, the same memory) - each pixel's word loaded and stored as it is, no float conversion either way (the moves:
+// God of War II's three whole-picture moves a frame, ~1.35 ms a picture at 4.5x against ~0.7 ms of their traffic).
+#ifdef WORDS
+layout(set = 0, binding = 0, r32ui) uniform uimage2D target;
+uint LoadTarget(ivec2 at) { return imageLoad(target, at).r; }
+void StoreTarget(ivec2 at, uint word) { imageStore(target, at, uvec4(word)); }
+#else
 layout(set = 0, binding = 0, rgba8) uniform image2D target;
+uint LoadTarget(ivec2 at) { return packUnorm4x8(imageLoad(target, at)); }
+void StoreTarget(ivec2 at, uint word) { imageStore(target, at, unpackUnorm4x8(word)); }
+#endif
 // DEPTH_SOURCE (shuffle16_depth_comp, src_kind 3): the source a depth buffer itself, a Z16 texture over it - each word
 // as the CT24 / CT32 view at its base would hold it once converted from the depth (zconvert.comp: the same image pixel
 // of the depth for each of the view's), without making that view (God of War II's comb: the view converted at each
@@ -25,6 +36,8 @@ layout(set = 0, binding = 0, rgba8) uniform image2D target;
 #ifdef DEPTH_SOURCE
 layout(set = 1, binding = 0) uniform sampler2D depth_source;         // Z / 2^32
 layout(std430, set = 3, binding = 0) readonly buffer Memory { uint mem[]; };
+#elif defined(WORDS)
+layout(set = 1, binding = 0, r32ui) uniform readonly uimage2D source;
 #else
 layout(set = 1, binding = 0, rgba8) uniform readonly image2D source;
 #endif
@@ -163,6 +176,8 @@ uint SourceWord(ivec2 at, uvec2 s) {
     const float d = texelFetch(depth_source, zat, 0).r;
     const uint z = d >= 1.0 ? 0xFFFFFFFFu : uint(d * 4294967296.0);
     return p.img_psm == PSMZ24 ? (z & 0xFFFFFFu) | (memory & 0xFF000000u) : z;
+#elif defined(WORDS)
+    return imageLoad(source, at).r;
 #else
     return packUnorm4x8(imageLoad(source, at));
 #endif
@@ -279,9 +294,9 @@ void PerTile() {
             const uint packed = sh_s[h][e];
             texel[h] = TexelAt(uvec2(packed & 0xFFFFu, packed >> 16u), (flags >> (2u + h)) & 1u, sub, sq);
         }
-    uint value = packUnorm4x8(imageLoad(target, at));
+    uint value = LoadTarget(at);
     if ((p.flags & 4u) != 0u) {
-        imageStore(target, at, unpackUnorm4x8(From16(Written(To16(value), texel[0]))));
+        StoreTarget(at, From16(Written(To16(value), texel[0])));
         return;
     }
     for (uint h = 0u; h < 2u; ++h) {
@@ -289,7 +304,7 @@ void PerTile() {
         const uint old16 = (value >> (16u * h)) & 0xFFFFu;
         value = (value & ~(0xFFFFu << (16u * h))) | (Written(old16, texel[h]) << (16u * h));
     }
-    imageStore(target, at, unpackUnorm4x8(value));
+    StoreTarget(at, value);
 }
 
 // THE GS PIXELS' TABLE (an upscaled target, the default; PS2HOST_GPU_SHUFFLE_TABLE=0 turns it off). The address
@@ -350,9 +365,9 @@ void main() {
     // flags 32: PS2HOST_GPU_WHATIF_SHUFFLE=copy (diagnosis only, wrong pictures): the target's pixel and the
     // source's at the same place read, the target's written - the traffic without the address arithmetic.
     if ((p.flags & 32u) != 0u) {
-        const uint t = packUnorm4x8(imageLoad(target, at));
+        const uint t = LoadTarget(at);
         const uint s = SourceWord(min(at, SourceSize() - 1), uvec2(0u));
-        imageStore(target, at, unpackUnorm4x8((t & ~p.write16) | (s & p.write16)));
+        StoreTarget(at, (t & ~p.write16) | (s & p.write16));
         return;
     }
     // flags 2048 (PS2HOST_GPU_SHUFFLE_MOVE, P1 2026-12-11): the bridge found (ShuffleMoveOf, the address arithmetic
@@ -362,22 +377,47 @@ void main() {
     // comb (G into A and back, the whole picture, ~7 a frame) without the arithmetic. The same pixels as below.
     if ((p.flags & 2048u) != 0u) {
         const uint h = uint(p.du), sh = uint(p.dv);
-        uint value = packUnorm4x8(imageLoad(target, at));
+        uint value = LoadTarget(at);
 #ifdef DEPTH_SOURCE
         // (A depth source: the texel's CT32-view pixel the GS pixel XOR (qx0, qy0) - the Z formats' block XOR, God of
         // War II's Z16-over-Z24 comb shuffles, 3 of its 10 moves - read as TexelAt reads it, converted from the depth.)
         const uvec2 pixel = ScaleBackFast(uvec2(at), sq), sub = uvec2(at) - ScaleEdge(pixel, sq);
-        const uint v16 = TexelAt(pixel ^ uvec2(uint(p.qx0), uint(p.qy0)), sh, sub, sq);
+        const uvec2 s = pixel ^ uvec2(uint(p.qx0), uint(p.qy0));
+        // flags 4096 (P1 2026-12-11; the bridge: the low half of a Z24 / Z32 buffer's word through its CT32 view XOR
+        // (32, 16) - the Z formats' block XOR, so the depth's own pixel of that word is `pixel` itself): the depth at
+        // this very image pixel, where TexelAt and SourceWord would land on it too - neither GS pixel in row or
+        // column 0 (whose squares hold the image's first pixels), both squares the same size each way, inside the
+        // depth image. The low 16 bits are the depth's alone (no memory). Elsewhere, as below.
+        bool same = (p.flags & 4096u) != 0u && all(greaterThan(pixel, uvec2(0u))) && all(greaterThan(s, uvec2(0u))) &&
+                    all(lessThan(pixel, uvec2(p.img_w, p.img_h)));
+        if (same) {
+            const uvec2 span_p = max(ScaleEdge(pixel + 1u, sq), ScaleMid(pixel, sq) + 1u) - ScaleMid(pixel, sq);
+            const uvec2 span_s = max(ScaleEdge(s + 1u, sq), ScaleMid(s, sq) + 1u) - ScaleMid(s, sq);
+            const ivec2 size = textureSize(depth_source, 0);
+            same = all(equal(span_p, span_s)) && all(lessThan(at, size)) &&
+                   all(lessThan(ivec2(ScaleMid(s, sq) + sub), size));
+        }
+        // (flags 16384, PS2HOST_GPU_WHATIF=movezsame: the same pixel's depth everywhere it lies inside - diagnosis.)
+        if ((p.flags & 16384u) != 0u) same = all(lessThan(at, textureSize(depth_source, 0)));
+        uint v16;
+        if ((p.flags & 8192u) != 0u) {
+            v16 = 0u;     // (PS2HOST_GPU_WHATIF=movezfree: the source not read - diagnosis, WRONG pictures)
+        } else if (same) {
+            const float d = texelFetch(depth_source, at, 0).r;
+            v16 = (d >= 1.0 ? 0xFFFFFFFFu : uint(d * 4294967296.0)) & 0xFFFFu;
+        } else {
+            v16 = TexelAt(s, sh, sub, sq);
+        }
 #else
         const uint v16 = (SourceWord(min(at, SourceSize() - 1), uvec2(0u)) >> (16u * sh)) & 0xFFFFu;
 #endif
         const uint old16 = (value >> (16u * h)) & 0xFFFFu;
         value = (value & ~(0xFFFFu << (16u * h))) | (Written(old16, v16) << (16u * h));
-        imageStore(target, at, unpackUnorm4x8(value));
+        StoreTarget(at, value);
         return;
     }
     const uvec2 pixel = ScaleBackFast(uvec2(at), sq), sub = uvec2(at) - ScaleEdge(pixel, sq);
-    uint value = packUnorm4x8(imageLoad(target, at));
+    uint value = LoadTarget(at);
     // flags 1024 (gs_renderer.cpp's FuseShuffles): a 32-bit target whose word's half the sprites cover takes the other
     // half as its texel, and that other half this one - each half through FRAME's mask and TEXA (Written), both
     // from the word as it was, at this image pixel. (Upscaled, the triplet itself went through a scratch image of
@@ -390,7 +430,7 @@ void main() {
             any = any || Covered(ivec2(Pixel16(word * 2u + h, p.view_bp, p.dst_bw, p.dst_view)));
         if (!any) return;
         const uint lo = value & 0xFFFFu, hi = value >> 16u;
-        imageStore(target, at, unpackUnorm4x8(Written(lo, hi) | (Written(hi, lo) << 16u)));
+        StoreTarget(at, Written(lo, hi) | (Written(hi, lo) << 16u));
         return;
     }
     if ((p.flags & 4u) != 0u) {
@@ -398,7 +438,7 @@ void main() {
         const ivec2 q = ivec2(pixel);
         uint v16;
         if (from_table ? !TableTexel(pixel, 0u, sub, sq, v16) : !Covered(q) || !TexelOf(q, sub, sq, v16)) return;
-        imageStore(target, at, unpackUnorm4x8(From16(Written(To16(value), v16))));
+        StoreTarget(at, From16(Written(To16(value), v16)));
         return;
     }
     // A 32-bit image: its word's two halves in the view. (Both texels read before either half is written - they may
@@ -420,5 +460,5 @@ void main() {
         const uint old16 = (value >> (16u * h)) & 0xFFFFu;
         value = (value & ~(0xFFFFu << (16u * h))) | (Written(old16, texel[h]) << (16u * h));
     }
-    imageStore(target, at, unpackUnorm4x8(value));
+    StoreTarget(at, value);
 }

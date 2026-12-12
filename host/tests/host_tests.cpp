@@ -1413,41 +1413,102 @@ void GpuScaledColourTransfersAsTheGs() {
 void RenderResolutionStepsAsTheXboxPorts() {
     using ps2host::Setting;
     using ps2host::SetSetting;
-    // The shown picture's size as the earlier tests left DISPLAY (640 x 448 where it says less than 64 pixels).
-    u32 w = 0, h = 0;
-    ps2host::gs::TheGs().ShownSize(&w, &h);
-    if (w < 64 || h < 64) {
-        w = 640;
-        h = 448;
-    }
     SetSetting("aspect", "4:3");
     SetSetting("render_size_4:3", "native");
-    Check(ps2host::RenderResolutionText() == "NATIVE " + std::to_string(w) + "X" + std::to_string(h),
-          "RENDER RESOLUTION starts at NATIVE, the game's own size");
+    Check(ps2host::RenderResolutionText() == "NATIVE", "RENDER RESOLUTION starts at NATIVE, shown without its size");
     Check(!ps2host::StepRenderScale(-1), "RENDER RESOLUTION stops at NATIVE");
-    Check(ps2host::StepRenderScale(+1) && Setting("render_size_4:3") == "960x720" &&
-              ps2host::RenderResolutionText() == "960X720",
-          "RENDER RESOLUTION 4:3 steps to 960X720");
-    Check(ps2host::StepRenderScale(+1) && ps2host::StepRenderScale(+1) && ps2host::StepRenderScale(+1) &&
-              ps2host::RenderResolutionText() == "2880X2160" && !ps2host::StepRenderScale(+1),
-          "RENDER RESOLUTION 4:3 ends at 2880X2160");
+    Check(ps2host::StepRenderScale(+1) && Setting("render_size_4:3") == "720x540" &&
+              ps2host::RenderResolutionText() == "720X540",
+          "RENDER RESOLUTION 4:3 steps to 720X540");
+    int steps = 0;      // up to the end, however many sizes the list holds (1024x768, 1600x1200 between, 12-13)
+    while (steps < 32 && ps2host::StepRenderScale(+1)) ++steps;
+    Check(steps >= 3 && ps2host::RenderResolutionText() == "2880X2160", "RENDER RESOLUTION 4:3 ends at 2880X2160");
     // 16:9 only for a game with its own wide picture (SetWidescreen; porting guide 4: never stretched).
     ps2host::SetWidescreen([] { return true; });
     SetSetting("aspect", "16:9");
     SetSetting("render_size_16:9", "native");
+    // NATIVE at 4:3 only (the maintainer 2026-12-12): a wide shape starts at its smallest size and stops there.
+    Check(ps2host::RenderResolutionText() == "960X540" && !ps2host::StepRenderScale(-1),
+          "RENDER RESOLUTION 16:9 starts at 960X540, no NATIVE");
     Check(ps2host::StepRenderScale(+1) && ps2host::RenderResolutionText() == "1280X720",
           "RENDER RESOLUTION 16:9 steps to 1280X720");
     Check(Setting("render_size_4:3") == "2880x2160", "RENDER RESOLUTION's 16:9 choice kept apart from 4:3's");
     SetSetting("aspect", "21:9");
     SetSetting("render_size_21:9", "native");
+    Check(ps2host::RenderResolutionText() == "1280X540" && !ps2host::StepRenderScale(-1),
+          "RENDER RESOLUTION 21:9 (64:27 without a screen) starts at 1280X540, no NATIVE");
     Check(ps2host::StepRenderScale(+1) && ps2host::RenderResolutionText() == "2560X1080",
-          "RENDER RESOLUTION 21:9 (64:27 without a screen) steps to 2560X1080");
+          "RENDER RESOLUTION 21:9 steps to 2560X1080");
+    // 32:9 likewise: a fresh choice is its smallest, 2560x720, and stops there.
+    SetSetting("aspect", "32:9");
+    SetSetting("render_size_32:9", "native");
+    Check(ps2host::RenderResolutionText() == "2560X720" && !ps2host::StepRenderScale(-1),
+          "RENDER RESOLUTION 32:9 starts at 2560X720, no NATIVE");
+    Check(ps2host::StepRenderScale(+1) && ps2host::RenderResolutionText() == "3200X900",
+          "RENDER RESOLUTION 32:9 steps to 3200X900");
     SetSetting("aspect", "4:3");
     SetSetting("render_size_4:3", "native");
     ps2host::SetWidescreen(nullptr);
     SetSetting("aspect", "16:9");
     Check(ps2host::PictureAspect() == 4.0f / 3.0f, "ASPECT RATIO: a game without a wide picture stays 4:3");
     SetSetting("aspect", "4:3");
+}
+
+// A port's own default (SetSettingDefault, the maintainer 2026-12-12): over the getter's fallback, under the file's.
+void PortSettingDefaultsSitUnderTheFile() {
+    using ps2host::SetSetting;
+    using ps2host::Setting;
+    const std::string key = "test_port_default";
+    Check(!ps2host::SettingOn(key, false) && ps2host::SettingDefault(key, "off") == "off",
+          "a setting without a port default: the getter's fallback");
+    ps2host::SetSettingDefault(key, "on");
+    Check(ps2host::SettingOn(key, false) && ps2host::SettingDefault(key, "off") == "on",
+          "a port default over the getter's fallback");
+    SetSetting(key, "off");
+    Check(!ps2host::SettingOn(key, false), "the file's value over a port default");
+}
+
+// CUTSCENE ASPECT RATIO (the maintainer 2026-12-12): ASPECT RATIO's picture by default, a narrower shape's bars on
+// request; a pick no longer narrower than ASPECT RATIO reads as the screen's again.
+void CutsceneAspectFollowsTheAspectRatio() {
+    using ps2host::SetSetting;
+    ps2host::SetWidescreen([] { return true; });
+    ps2host::SetEngineCutscene([] { return true; });
+    SetSetting("aspect", "32:9");
+    SetSetting("cutscene_aspect", "screen");
+    Check(ps2host::EngineCutsceneSupported(), "CUTSCENE ASPECT RATIO offered with a port's SetEngineCutscene");
+    Check(ps2host::CutsceneAspectSetting() == "screen" && ps2host::CutsceneAspect() == 0.0f,
+          "CUTSCENE ASPECT RATIO defaults to the screen's: no bars");
+    SetSetting("cutscene_aspect", "4:3");
+    Check(ps2host::CutsceneAspect() == 4.0f / 3.0f, "CUTSCENE ASPECT RATIO 4:3 at 32:9: bars to a 4:3 centre");
+    SetSetting("cutscene_aspect", "21:9");
+    Check(ps2host::CutsceneAspect() == 64.0f / 27.0f, "CUTSCENE ASPECT RATIO 21:9 at 32:9: 64:27's centre");
+    Check(!ps2host::CutsceneStretch(), "CUTSCENE ASPECT RATIO 21:9 is not STRETCH");
+    SetSetting("cutscene_aspect", "stretch");
+    Check(ps2host::CutsceneStretch() && ps2host::CutsceneAspect() == 4.0f / 3.0f,
+          "CUTSCENE ASPECT RATIO STRETCH: the 4:3 centre widened");
+    SetSetting("cutscene_aspect", "21:9");
+    SetSetting("aspect", "16:9");
+    Check(ps2host::CutsceneAspectSetting() == "screen" && ps2host::CutsceneAspect() == 0.0f,
+          "CUTSCENE ASPECT RATIO 21:9 at 16:9: not narrower, the screen's");
+    Check(!ps2host::CutsceneAspectAllowed("16:9") && ps2host::CutsceneAspectAllowed("16:10") &&
+              ps2host::CutsceneAspectAllowed("4:3"),
+          "CUTSCENE ASPECT RATIO at 16:9 offers 4:3 and 16:10 only");
+    // The row in his order (2026-12-12): STRETCH, then ASPECT RATIO's shapes up to its own, which is the screen's.
+    SetSetting("cutscene_aspect", "screen");
+    bool row_ok = false;
+    for (const ps2host::PcSetting& s : ps2host::PcSettings())
+        if (s.label == "CUTSCENE ASPECT RATIO")
+            row_ok = s.value == "16:9" &&
+                     s.values == std::vector<std::string>{"STRETCH", "4:3", "16:9", "16:10"};
+    Check(row_ok, "CUTSCENE ASPECT RATIO at 16:9: STRETCH 4:3 16:9 16:10, the screen's shown as 16:9");
+    SetSetting("aspect", "4:3");
+    Check(!ps2host::CutsceneAspectAllowed("4:3") && !ps2host::CutsceneAspectAllowed("stretch"),
+          "CUTSCENE ASPECT RATIO at 4:3: nothing narrower, nothing to stretch");
+    ps2host::SetEngineCutscene(nullptr);
+    Check(!ps2host::EngineCutsceneSupported(), "CUTSCENE ASPECT RATIO not offered without SetEngineCutscene");
+    ps2host::SetWidescreen(nullptr);
+    SetSetting("cutscene_aspect", "screen");
 }
 
 // Textures decoded on the GPU from its copy of local memory (--gpu, when the
@@ -3593,6 +3654,8 @@ int main() {
     GpuMemorySwizzlesAsTheGs();
     GpuScaledColourTransfersAsTheGs();
     RenderResolutionStepsAsTheXboxPorts();
+    CutsceneAspectFollowsTheAspectRatio();
+    PortSettingDefaultsSitUnderTheFile();
     GpuDecodesTexturesAsTheGs();
 #endif
     VifRunsMicroprogramsOnAVu();

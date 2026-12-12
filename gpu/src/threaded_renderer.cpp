@@ -33,10 +33,62 @@ namespace ps2gpu {
 namespace {
 std::atomic<RenderThreadStart> g_render_thread_start{nullptr};
 std::atomic<std::uint64_t> g_renderer_busy_ns{0};      // RendererBusyNanoseconds
+
+// PS2HOST_GPU_CHUNK_STATS=<file> (P1 2026-12-11, diagnosis: which chunks are slow in the fight's slow pictures, and
+// of what): every chunk the renderer's thread plays - its start (steady clock, ns), time, the pictures handed to the
+// window so far, and per op its count and time (two clock reads an op) - into a ring of the last kChunkStats, written
+// by DumpChunkStats at the run's end (no file I/O on the renderer's thread).
+constexpr int kStatOps = 32;
+constexpr std::size_t kChunkStats = 1u << 18;
+struct ChunkStat {
+    std::uint64_t from_ns;
+    std::uint32_t ns;
+    std::uint32_t picture;
+    std::uint16_t count[kStatOps];
+    std::uint32_t op_ns[kStatOps];
+    std::uint32_t fence_ns, submit_ns;  // its waits for the GPU (Retire's fences, all) and vkQueueSubmit's time
+    std::uint16_t flushes;              // command buffers handed over
+    std::uint16_t syncs[16];            // sync Submits by why (GpuSyncWhy)
+};
+const char* ChunkStatsPath() {
+    static const char* const path = [] {
+        const char* e = std::getenv("PS2HOST_GPU_CHUNK_STATS");
+        return e && *e ? e : nullptr;
+    }();
+    return path;
+}
+std::vector<ChunkStat> g_chunk_stats;                   // (sized at the renderer's start, when on)
+std::atomic<std::uint64_t> g_chunk_stats_next{0};
 }  // namespace
 
 void SetRenderThreadStart(RenderThreadStart start) { g_render_thread_start = start; }
 std::uint64_t RendererBusyNanoseconds() { return g_renderer_busy_ns.load(std::memory_order_relaxed); }
+
+void DumpChunkStats() {
+    const char* path = ChunkStatsPath();
+    if (!path || g_chunk_stats.empty()) return;
+    std::FILE* f = std::fopen(path, "w");
+    if (!f) return;
+    const std::uint64_t next = g_chunk_stats_next.load();
+    const std::uint64_t first = next > kChunkStats ? next - kChunkStats : 0;
+    std::fprintf(f, "# sync whys:");
+    for (int i = 0; i < 16; ++i)
+        if (const char* why = GpuSyncWhy(i)) std::fprintf(f, " %d=%s;", i, why);
+    std::fprintf(f, "\nfrom_ns,ns,picture,fence_ns,submit_ns,flushes,syncs,ops\n");   // syncs: why:count;  ops: op:count:ns;
+    for (std::uint64_t i = first; i < next; ++i) {
+        const ChunkStat& c = g_chunk_stats[i % kChunkStats];
+        std::fprintf(f, "%llu,%u,%u,%u,%u,%u,", (unsigned long long)c.from_ns, c.ns, c.picture, c.fence_ns, c.submit_ns,
+                     unsigned(c.flushes));
+        for (int w = 0; w < 16; ++w)
+            if (c.syncs[w]) std::fprintf(f, "%d:%u;", w, unsigned(c.syncs[w]));
+        std::fputc(',', f);
+        for (int op = 0; op < kStatOps; ++op)
+            if (c.count[op]) std::fprintf(f, "%d:%u:%u;", op, unsigned(c.count[op]), c.op_ns[op]);
+        std::fputc('\n', f);
+    }
+    std::fclose(f);
+    std::fprintf(stderr, "[gpu thread] chunk stats: %llu chunks -> %s\n", (unsigned long long)(next - first), path);
+}
 
 namespace {
 
@@ -84,6 +136,7 @@ public:
     explicit ThreadedGsRenderer(std::unique_ptr<GsRenderer> inner) : inner_(std::move(inner)) {
         scale_ = inner_->Scale();
         open_.reserve(kChunk + 4096);
+        if (ChunkStatsPath() && g_chunk_stats.empty()) g_chunk_stats.resize(kChunkStats);
         thread_ = std::thread([this] {
             if (RenderThreadStart start = g_render_thread_start.load()) start();
             Run();
@@ -605,8 +658,9 @@ private:
                 ++drains_[kWhys - 1];
                 const auto from = std::chrono::steady_clock::now();
                 drained_.wait(hold, [this] { return full_.size() < kAhead; });
-                waited_ns_[kWhys - 1] += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - from).count());
+                const auto to = std::chrono::steady_clock::now();
+                waited_ns_[kWhys - 1] += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+                NoteWait("wait renderer: queue full", from, to);
             }
             full_.push_back(std::move(open_));
             // PS2HOST_GPU_QUEUE_FIFO=1 (a test, P 2026-12-02): the chunk played longest ago, not the last one -
@@ -638,27 +692,67 @@ private:
         const auto from = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> hold(lock_);
         drained_.wait(hold, [this] { return full_.empty() && !busy_; });
-        waited_ns_[why] += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - from).count());
+        const auto to = std::chrono::steady_clock::now();
+        waited_ns_[why] += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+        NoteWait(kDrainSpans[why], from, to);
+    }
+    // The caller's wait on the profiler's timeline (NoteGpuWait: only with an observer - PS2HOST_PROFILE's), over 20 us.
+    static void NoteWait(const char* why, std::chrono::steady_clock::time_point from,
+                         std::chrono::steady_clock::time_point to) {
+        if (to - from < std::chrono::microseconds(20)) return;
+        const auto ns = [](std::chrono::steady_clock::time_point t) {
+            return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+        };
+        NoteGpuWait(why, ns(from), ns(to));
     }
 
     void Run() {
         std::unique_lock<std::mutex> hold(lock_);
+        const auto ns = [](std::chrono::steady_clock::time_point t) {
+            return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+        };
         for (;;) {
+            // (The hand-over's parts on the timeline, every one: the wait for a chunk, and below the lock taken back
+            // after playing - P1 2026-12-11, the gaps between chunks.)
+            const auto waiting = std::chrono::steady_clock::now();
             wake_.wait(hold, [this] { return stop_ || !full_.empty(); });
+            NoteGpuWait("renderer: waiting for a chunk", ns(waiting), ns(std::chrono::steady_clock::now()));
             if (full_.empty()) return;
             Bytes chunk = std::move(full_.front());
             full_.pop_front();
             busy_ = true;
             hold.unlock();
+            std::uint64_t c0[3] = {}, s0[16] = {};
+            if (!g_chunk_stats.empty()) GpuChunkCounters(&c0[0], &c0[1], &c0[2], s0);
             const auto from = std::chrono::steady_clock::now();
             Play(chunk);
-            const std::uint64_t played = std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - from).count());
+            const auto to = std::chrono::steady_clock::now();
+            const std::uint64_t played = std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+            // (A busy span, not a wait: the same timeline hook; every chunk, so the lane's gaps are its idle time.)
+            NoteGpuWait("renderer: playing a chunk",
+                        std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(from.time_since_epoch()).count()),
+                        std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(to.time_since_epoch()).count()));
             played_ns_.fetch_add(played, std::memory_order_relaxed);
             g_renderer_busy_ns.fetch_add(played, std::memory_order_relaxed);
+            if (!g_chunk_stats.empty()) {
+                stat_.from_ns = std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(from.time_since_epoch()).count());
+                stat_.ns = std::uint32_t(std::min<std::uint64_t>(played, 0xFFFFFFFFu));
+                stat_.picture = stat_pictures_;
+                std::uint64_t c1[3] = {}, s1[16] = {};
+                GpuChunkCounters(&c1[0], &c1[1], &c1[2], s1);
+                stat_.fence_ns = std::uint32_t(c1[0] - c0[0]);
+                stat_.submit_ns = std::uint32_t(c1[1] - c0[1]);
+                stat_.flushes = std::uint16_t(std::min<std::uint64_t>(c1[2] - c0[2], 0xFFFF));
+                for (int w = 0; w < 16; ++w) stat_.syncs[w] = std::uint16_t(std::min<std::uint64_t>(s1[w] - s0[w], 0xFFFF));
+                g_chunk_stats[g_chunk_stats_next.load(std::memory_order_relaxed) % kChunkStats] = stat_;
+                g_chunk_stats_next.fetch_add(1, std::memory_order_release);
+            }
             chunk.clear();
+            const auto locking = std::chrono::steady_clock::now();
             hold.lock();
+            // (At least 1 ns: always recorded, so the timeline never merges two chunks' spans into one.)
+            NoteGpuWait("renderer: the queue's lock", ns(locking),
+                        std::max(ns(locking) + 1, ns(std::chrono::steady_clock::now())));
             spare_.push_back(std::move(chunk));
             if (full_.empty()) busy_ = false;
             drained_.notify_all();      // (Drain, and a caller held back by kAhead)
@@ -682,10 +776,26 @@ private:
         // (Its own switch, PS2HOST_GPU_SLOW_OPS: two clock reads an op cost the renderer a third of its time on the
         // Odin 2, whose clock_gettime is ~1.5 us - the thread log must not measure itself, 2026-11-22.)
         static const bool slow_log = std::getenv("PS2HOST_GPU_SLOW_OPS") != nullptr;
+        // PS2HOST_GPU_CHUNK_STATS: each op's count and time into stat_ (Run puts it into the ring).
+        const bool stats = ChunkStatsPath() != nullptr;
+        std::uint32_t stat_op = kStatOps;
+        std::chrono::steady_clock::time_point stat_at{};
+        const auto stat_close = [&](std::chrono::steady_clock::time_point now) {
+            if (stat_op < kStatOps)
+                stat_.op_ns[stat_op] += std::uint32_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now - stat_at).count());
+        };
+        if (stats) stat_ = ChunkStat{};
         while (at < end) {
             const std::uint32_t op = Take<std::uint32_t>(at);
             const std::uint32_t size = Take<std::uint32_t>(at);
             const std::uint8_t* const next = at + size;
+            if (stats) {
+                const auto now = std::chrono::steady_clock::now();
+                stat_close(now);
+                stat_op = op < kStatOps ? op : kStatOps - 1;
+                stat_at = now;
+                if (stat_.count[stat_op] < 0xFFFF) ++stat_.count[stat_op];
+            }
             const auto op_from = slow_log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             struct SlowOp {
                 bool on;
@@ -781,6 +891,7 @@ private:
                 case kFlush: r.Flush(); break;
                 case kKick: r.Kick(); break;
                 case kDisplayThen: {
+                    ++stat_pictures_;
                     const auto display_from = std::chrono::steady_clock::now();   // (a picture's: a clock read a frame)
                     struct DisplayTimed {
                         std::chrono::steady_clock::time_point from;
@@ -796,7 +907,11 @@ private:
                     int layout = 0;
                     std::uint32_t w = 0, h = 0;
                     const bool ok = r.DisplayTarget(fbp, fbw, psm, &image, &layout, &w, &h);
+                    const auto then_from = std::chrono::steady_clock::now();
                     (*then)(ok, image, layout, w, h);
+                    // (Its two parts on the timeline, P1 2026-12-11: the slow pictures' 3 ms here.)
+                    NoteWait("display: DisplayTarget", display_from, then_from);
+                    NoteWait("display: the picture handed over (then)", then_from, std::chrono::steady_clock::now());
                     break;
                 }
                 case kUploadTexture: {
@@ -931,7 +1046,10 @@ private:
             }
             at = next;
         }
+        if (stats) stat_close(std::chrono::steady_clock::now());
     }
+    ChunkStat stat_{};                                  // PS2HOST_GPU_CHUNK_STATS: the chunk Play is on
+    std::uint32_t stat_pictures_ = 0;                   // kDisplayThen played so far
 
     std::unique_ptr<GsRenderer> inner_;
     GsScale scale_;
@@ -946,6 +1064,12 @@ private:
         "SetScale", "UploadReplacement", "HasReplacement", "BlockCompression", "HasTarget", "MemoryRead",
         "TargetToMemory", "DepthToMemory", "ReadDepth", "ReadTexture", "DisplayTarget", "ReadTarget",
         "ReadTargetFull", "ReadClut", "queue full"};
+    static constexpr const char* kDrainSpans[kWhys] = {
+        "wait renderer: SetScale", "wait renderer: UploadReplacement", "wait renderer: HasReplacement",
+        "wait renderer: BlockCompression", "wait renderer: HasTarget", "wait renderer: MemoryRead",
+        "wait renderer: TargetToMemory", "wait renderer: DepthToMemory", "wait renderer: ReadDepth",
+        "wait renderer: ReadTexture", "wait renderer: DisplayTarget", "wait renderer: ReadTarget",
+        "wait renderer: ReadTargetFull", "wait renderer: ReadClut", "wait renderer: drained"};
     mutable unsigned drains_[kWhys] = {};
     mutable std::uint64_t waited_ns_[kWhys] = {};       // the caller's time in those waits
     std::atomic<std::uint64_t> played_ns_{0};

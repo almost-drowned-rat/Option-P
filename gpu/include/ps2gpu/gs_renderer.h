@@ -76,6 +76,9 @@ inline std::uint32_t ScaleBack(std::uint32_t pixel, std::uint32_t q) {
    host's profiler (PS2HOST_PROFILE). On the waiting thread. */
 using GpuWaitObserver = void (*)(const char* why, std::uint64_t from_ns, std::uint64_t to_ns);
 void SetGpuWaitObserver(GpuWaitObserver observer);
+/* A wait to the observer (steady clock, ns since its epoch), if one is set: the threaded renderer's callers'
+   waits for its queue, the display's for a present (P1 2026-12-11: the timeline's chain from the GPU to VIF1). */
+void NoteGpuWait(const char* why, std::uint64_t from_ns, std::uint64_t to_ns);
 
 /* GPU BLENDING (the "gpu_blending" setting, the maintainer 2026-12-07): whether the renderer's colour blending is
    dynamic state (VK_EXT_extended_dynamic_state3) - AUTO by the driver (off on AMD's proprietary one), FAST on where
@@ -557,6 +560,14 @@ std::uint64_t GpuWaitNanoseconds();
 /* The renderer's thread at work so far (ns, all its chunks played; 0 without the threaded renderer) - the
    fixed-work gate's second number (P/P1 2026-12-06). */
 std::uint64_t RendererBusyNanoseconds();
+/* PS2HOST_GPU_CHUNK_STATS=<file>: the renderer's thread's last chunks (each one's time and ops) written there -
+   the run's end (P1 2026-12-11, diagnosis). Nothing without the variable. */
+void DumpChunkStats();
+/* Its counters so far: the renderer's fence waits (ns, all), vkQueueSubmit's time (ns), Flushes, sync Submits by why
+   (16; GpuSyncWhy names them). */
+void GpuChunkCounters(std::uint64_t* fence_ns, std::uint64_t* submit_ns, std::uint64_t* flushes,
+                      std::uint64_t syncs[16]);
+const char* GpuSyncWhy(int i);
 std::uint64_t ShaderStandIns();         /* batches drawn by a stand-in or kept waiting for their pipeline so far */     /* its waits for the GPU (fences) so far */
 void SetPipelineCacheDir(const std::string& dir);
 /* Pipelines a game is known to draw with (keys as gpu_pipelines.txt has

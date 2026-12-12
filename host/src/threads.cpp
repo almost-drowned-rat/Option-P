@@ -244,11 +244,26 @@ void Preempt(Thread& woken) {
     GiveWay();
 }
 
+std::atomic<GuestFaultHook> g_fault_hook{nullptr};      // SetGuestFaultHook
+
 void ThreadMain(void* parameter) {
     Thread& t = *static_cast<Thread*>(parameter);
     try {
         Dispatch(t.context, t.entry);
         EndThread(t);                           // returning from its entry ends a thread
+    } catch (const MemoryFault& fault) {
+        // The faulting thread's registers (P1 2026-12-11, the hisfight Deck crash, a write at 0x02109860): which one
+        // held the store's base - near the fault's address, less a small offset - and ra, where it was called from.
+        std::fprintf(stderr, "[fault] thread %d, a %s at %08X, its registers:", t.id, fault.write ? "write" : "read",
+                     unsigned(fault.address));
+        for (int i = 0; i < 32; ++i)
+            std::fprintf(stderr, "%s r%d=%08X", i % 8 ? "" : "\n[fault]  ", i, unsigned(u32(t.context.r[i])));
+        std::fprintf(stderr, "\n");
+        if (GuestFaultHook hook = g_fault_hook.load()) {
+            try { hook(t.context, fault.address, fault.write); } catch (...) {}
+        }
+        std::fflush(stderr);
+        S().stop = std::current_exception();
     } catch (...) {
         S().stop = std::current_exception();
     }
@@ -958,6 +973,8 @@ void YieldToEveryThread() {
     GiveWay();
     t.priority = priority;
 }
+
+void SetGuestFaultHook(GuestFaultHook hook) { g_fault_hook.store(hook); }
 
 InterruptWait::InterruptWait() { g_interrupt_waits.fetch_add(1, std::memory_order_relaxed); }
 InterruptWait::~InterruptWait() { g_interrupt_waits.fetch_sub(1, std::memory_order_relaxed); }

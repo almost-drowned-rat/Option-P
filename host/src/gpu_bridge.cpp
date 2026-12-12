@@ -2054,7 +2054,12 @@ int SymbolOf(const gs::Gs::DrawCall& call, float* lx, float* ly, float* hx, floa
     }
     if (Bits(c.test, 16, 1) && Bits(c.test, 17, 2) != 1) return -1;        // a depth test: the world's, not a symbol
     // (A symbol is never textured; a base may be - SetSymbolBases' textured ones, by their vertex colour.)
-    int input = textured ? (prompts::SymbolBaseOf(true, v0.r, v0.g, v0.b) ? -3 : -1)
+    // (A textured base never from a 4-bit 256-wide page: that is a font's - God of War II's power-up legend letters,
+    //  grey 525252 at TBP 3500 T4 256x256, within a base's colour tolerance; at 32:9 with the UI centred they sit
+    //  within 3 px of the squeezed disc and the place grew over the text - P1 2026-12-12, his F12 3900. The discs
+    //  are 64x64 T8/T8H.)
+    const bool font_page = textured && Bits(c.tex0, 20, 6) == 0x14 && Bits(c.tex0, 26, 4) >= 8;
+    int input = textured ? (!font_page && prompts::SymbolBaseOf(true, v0.r, v0.g, v0.b) ? -3 : -1)
                          : prompts::SymbolInputOf(v0.r, v0.g, v0.b);
     // A base known by its texture (SetSymbolBaseTextures): -5, dropped where it touches a symbol, never taken in.
     if (textured && input == -1) {
@@ -2119,7 +2124,13 @@ void MergeBases(std::vector<prompts::SymbolPlace>* places, const std::vector<std
             for (const auto& r : bases)
                 if (p.scale == 0)           // (a colour symbol's place only: a plate's is its own box)
                 if (r[0] <= p.x1 + 3 && r[2] >= p.x0 - 3 && r[1] <= p.y1 + 3 && r[3] >= p.y0 - 3 &&
-                    (r[0] < p.x0 || r[1] < p.y0 || r[2] > p.x1 || r[3] > p.y1)) {
+                    (r[0] < p.x0 || r[1] < p.y0 || r[2] > p.x1 || r[3] > p.y1) &&
+                    // A disc's size at most (~45): a place never grows past 48 either way. God of War II's power-up
+                    // screen with the UI centred at 32:9 (P1 2026-12-12, his F12 3900): its legend text (grey
+                    // 525252, a base's colour within tolerance) sits within 3 px of the squeezed disc - the place
+                    // grew letter by letter over both lines, one huge icon for both prompts.
+                    std::max(p.x1, r[2]) - std::min(p.x0, r[0]) <= 48 &&
+                    std::max(p.y1, r[3]) - std::min(p.y0, r[1]) <= 48) {
                     p.x0 = std::min(p.x0, r[0]), p.y0 = std::min(p.y0, r[1]);
                     p.x1 = std::max(p.x1, r[2]), p.y1 = std::max(p.y1, r[3]);
                     grew = true;
@@ -4326,6 +4337,9 @@ bool LeanBatch(Bridge& s, const gs::Gs::DrawCall* calls, std::size_t count) {
 const gs::Gs::DrawCall* g_batch_next = nullptr;
 std::size_t g_batch_left = 0;
 std::size_t g_batch_skip = 0;   // the next draws of the batch already made (PointwiseDepthBatch)
+// PS2HOST_GPU_COVER_LOG=1 (diagnosis, P1 2026-12-11): the batch union's look-ahead - the next draws it took (-1: not
+// tried), for the log line at a depth buffer's Use.
+long g_cover_found = -1;
 
 void OnDrawBatch(const gs::Gs::DrawCall* calls, std::size_t count) {
     Bridge& s = *g_bridge;
@@ -4843,6 +4857,10 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
             const float hy = std::max(call.vertices[0].y, call.vertices[1].y);
             float spans[128][2];
             std::size_t found = 0;
+            struct Note {
+                std::size_t& found;
+                ~Note() { g_cover_found = long(found); }
+            } note{found};
             for (std::size_t j = 0; j < g_batch_left && found < 128; ++j) {
                 const gs::Gs::DrawCall& next = g_batch_next[j];
                 if (next.generation != call.generation || next.prim != call.prim || next.context != call.context ||
@@ -5255,7 +5273,30 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
     if (state.depth) {
         if (s.primary) {
             Cover depth_cover;          // (as the target's: sprite_cover above)
+            g_cover_found = -1;
             sprite_cover(true, state.zbp, state.fbw, zpsm, 512, &depth_cover);
+            // PS2HOST_GPU_COVER_LOG=1 (diagnosis, P1 2026-12-11): a stale depth buffer's asking draw - the batch the
+            // cover could see (g_batch_left), the look-ahead's take, the call's vertex count, its cover.
+            static const bool cover_log = [] {
+                const char* e = std::getenv("PS2HOST_GPU_COVER_LOG");
+                return e && *e == '1';
+            }();
+            static int cover_said = 0;
+            if (cover_log && cover_said < 80) {
+                const u32 zkey = zpsm == gs::PSMZ24 || zpsm == gs::PSMZ32 ? u32(gs::PSMZ32) : u32(zpsm);   // (Use's)
+                const auto zo = s.owned.find(std::make_tuple(state.zbp, state.fbw, zkey, true));
+                if (zo != s.owned.end() && zo->second.stale) {
+                    ++cover_said;
+                    std::fprintf(stderr, "[gpu] depth cover Z %X/%u/%02X: batch_left %zu found %ld count %u gen %llu "
+                                 "prim %X type %d n %zu offs %d/%d no %d cover %.1f,%.1f-%.1f,%.1f width %u stale rows "
+                                 "%u-%u\n", unsigned(state.zbp), unsigned(state.fbw), unsigned(zpsm), g_batch_left,
+                                 g_cover_found, unsigned(call.count), (unsigned long long)call.generation,
+                                 unsigned(call.prim), int(type), n, int(x_offset != 0), int(y_offset != 0),
+                                 depth_cover.no, depth_cover.x0, depth_cover.y0, depth_cover.x1, depth_cover.y1,
+                                 unsigned(zo->second.width), unsigned(zo->second.stale_row0),
+                                 unsigned(zo->second.stale_row1));
+                }
+            }
             depth = &Use(s, state.zbp, state.fbw, zpsm, true, state.width, 512, rows,    // (the renderer's kDepthRows)
                          &depth_cover);
         } else if (s.depth_seeded.insert(state.zbp).second) {
@@ -5439,33 +5480,48 @@ std::atomic<u32> g_unfit{~0u};      // the lowest scale (larger axis, 1/1024ths)
 /* RENDER RESOLUTION as display sizes (porting guide 4, the maintainer 2026-11-18: "nobody has a 1024x896
    display"): NATIVE (the game's own picture) first, then the usual screen sizes of the picture's shape - width and
    height each scaled to that size (PS2 pixels are not square: 512 columns for a 4:3 picture, the same 512 for a
-   wide one). Each shape keeps its own choice (render_size_4:3, _16:9, _16:10, _21:9: "1920x1080" or "native"). Up
-   to about 4K: 8x the columns, 5.4x the lines; a size the device cannot hold is not stepped to. */
+   wide one). Each shape keeps its own choice (render_size_4:3, _16:9, _16:10, _21:9, _32:9: "1920x1080" or "native"). Up
+   to about 4K: 10x the columns (a 32:9 5120x1440, a 21:9 5120x2160), 10x the lines; a size the device cannot hold is
+   not stepped to. The common screen sizes of each shape (the maintainer 2026-12-13: "more resolutions"). */
 struct RenderSize { u32 w = 0, h = 0; };            // 0 x 0: NATIVE
 void Shown(u32* w, u32* h);                         // the shown picture's size (below)
 u32 ShownLinesReal();
 
 const char* ShapeName() {
     const float a = PictureAspect();
-    return a < 1.4f ? "4:3" : a < 1.7f ? "16:10" : a < 2.0f ? "16:9" : "21:9";
+    return a < 1.4f ? "4:3" : a < 1.7f ? "16:10" : a < 2.0f ? "16:9" : a < 3.0f ? "21:9" : "32:9";
 }
 
 std::vector<RenderSize> RenderSizes() {
     std::vector<RenderSize> all;
     const std::string shape = ShapeName();
-    if (shape == "4:3") all = {{960, 720}, {1440, 1080}, {1920, 1440}, {2880, 2160}};
-    else if (shape == "16:10") all = {{1280, 800}, {1920, 1200}, {2560, 1600}, {3840, 2400}};
-    else if (shape == "16:9") all = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
-    else
-        for (u32 lines : {1080u, 1440u, 2160u}) {     // 21:9: the width from the exact shape (2560, 3440, 5120)
+    // The smallest of each shape just above the game's own picture: half its common screen, a clean 2x there (the
+    // maintainer 2026-12-12: 4:3 720x540, 16:9 960x540, 16:10 960x600, 21:9 1280x540; 32:9 2560x720).
+    if (shape == "4:3")
+        all = {{720, 540}, {960, 720}, {1024, 768}, {1440, 1080}, {1600, 1200}, {1920, 1440}, {2880, 2160}};
+    else if (shape == "16:10") all = {{960, 600}, {1280, 800}, {1680, 1050}, {1920, 1200}, {2560, 1600}, {3840, 2400}};
+    else if (shape == "16:9") all = {{960, 540}, {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+    else {
+        // 21:9 / 32:9: the width from the exact shape (21:9: 1280x540, 2560x1080, 3440x1440, 3840x1600, 5120x2160; 32:9:
+        // 2560x720, 3200x900, 3840x1080, 4480x1260, 5120x1440 - the maintainer 2026-12-12: 720/1080/1440 the clean
+        // ones, 900 and 1260 speed steps between; 5120 = 10x the columns, the widest).
+        const bool super = shape == "32:9";
+        for (u32 lines : super ? std::initializer_list<u32>{720u, 900u, 1080u, 1260u, 1440u}
+                               : std::initializer_list<u32>{540u, 1080u, 1440u, 1600u, 2160u}) {
             const u32 w = u32(float(lines) * PictureAspect() + 0.5f);
             all.push_back({w + (w & 1u), lines});
         }
+    }
     u32 sw = 0, sh = 0;
     Shown(&sw, &sh);
-    std::vector<RenderSize> sizes{{0, 0}};
+    // NATIVE first at 4:3 only; every wide shape starts at its smallest size (16:9 960x540, 16:10 960x600, 21:9
+    // 1280x540, 32:9 2560x720) - the maintainer 2026-12-12: "native wird für alle auflösungen außer für 4:3
+    // entfernt" (32:9 first: "der kleinste faktor wird x720"). NATIVE stays only when no size fits.
+    std::vector<RenderSize> sizes;
+    if (shape == "4:3") sizes.push_back({0, 0});
     for (const RenderSize& s : all)
-        if (double(s.w) / sw <= 8.0 && double(s.h) / ShownLinesReal() <= 10.0) sizes.push_back(s);
+        if (double(s.w) / sw <= 10.0 && double(s.h) / ShownLinesReal() <= 10.0) sizes.push_back(s);
+    if (sizes.empty()) sizes.push_back({0, 0});
     return sizes;
 }
 
@@ -5475,11 +5531,12 @@ std::string SizeText(const RenderSize& s) {
     return s.w ? std::to_string(s.w) + "x" + std::to_string(s.h) : std::string("native");
 }
 
-// The saved size's place in RenderSizes (NATIVE where none or another is saved).
+// The saved size's place in RenderSizes (the first - NATIVE at 4:3, else the smallest - where none or another is saved).
 std::size_t RenderSizeIndex(const std::vector<RenderSize>& sizes) {
     const std::string v = Setting(SizeKey(), "native");
     for (std::size_t i = 0; i < sizes.size(); ++i)
         if (SizeText(sizes[i]) == v) return i;
+    if (v == "native") return 0;    // the default where the shape has no NATIVE (all but 4:3): its smallest, unsaid
     // (Said once a value: a size not offered ran NATIVE unseen - P1's "4x" legs at 2048x1792, 2026-12-06.)
     static std::mutex warned_lock;
     static std::string warned;
@@ -5488,8 +5545,8 @@ std::size_t RenderSizeIndex(const std::vector<RenderSize>& sizes) {
         warned = v;
         std::string offered;
         for (const RenderSize& s : sizes) offered += (offered.empty() ? "" : ", ") + SizeText(s);
-        std::fprintf(stderr, "[gpu] %s=%s is not one of the sizes offered (%s): NATIVE\n", SizeKey().c_str(),
-                     v.c_str(), offered.c_str());
+        std::fprintf(stderr, "[gpu] %s=%s is not one of the sizes offered (%s): %s\n", SizeKey().c_str(),
+                     v.c_str(), offered.c_str(), SizeText(sizes[0]).c_str());
     }
     return 0;
 }
@@ -5503,7 +5560,7 @@ u32 ShownLinesReal() {
     return lines >= 64 && lines < sh ? lines : sh;
 }
 
-// The renderer's scale for a size (at most 8x the columns and 10x the lines, the shape kept).
+// The renderer's scale for a size (at most 10x the columns and 10x the lines, the shape kept).
 ps2gpu::GsScale ScaleOfSize(const RenderSize& s) {
     u32 sw = 0, sh = 0;
     Shown(&sw, &sh);
@@ -5512,8 +5569,8 @@ ps2gpu::GsScale ScaleOfSize(const RenderSize& s) {
         x = double(s.w) * kOne / sw;
         y = double(s.h) * kOne / ShownLinesReal();
     }
-    if (x > 8.0 * kOne || y > 10.0 * kOne) {
-        const double down = std::min(8.0 * kOne / x, 10.0 * kOne / y);
+    if (x > 10.0 * kOne || y > 10.0 * kOne) {
+        const double down = std::min(10.0 * kOne / x, 10.0 * kOne / y);
         x *= down;
         y *= down;
     }
@@ -5596,9 +5653,8 @@ std::string RenderResolutionText() {
     const std::vector<RenderSize> sizes = RenderSizes();
     const RenderSize& s = sizes[RenderSizeIndex(sizes)];
     if (s.w) return std::to_string(s.w) + "X" + std::to_string(s.h);
-    u32 w = 0, h = 0;
-    Shown(&w, &h);
-    return "NATIVE " + std::to_string(w) + "X" + std::to_string(h);
+    // NATIVE alone, no pixel size (the maintainer 2026-12-12, for every Option P port).
+    return "NATIVE";
 }
 
 bool StepRenderScale(int step) {
@@ -5926,7 +5982,7 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
                 std::fprintf(stderr, "[gpu] internal resolution %.3fx %.3fx failed to allocate - back to %.3fx %.3fx\n",
                              failed.x / double(kOne), failed.y / double(kOne), g_good.x / double(kOne),
                              g_good.y / double(kOne));
-                // The saved size back to the largest below the failed one (NATIVE at least).
+                // The saved size back to the largest below the failed one (the first at least: NATIVE at 4:3, else the smallest).
                 if (!g_replay_scale.load()) {
                     const std::vector<RenderSize> sizes = RenderSizes();
                     std::size_t keep = 0;

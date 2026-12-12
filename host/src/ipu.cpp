@@ -31,18 +31,23 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <string>
 #include <vector>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
+#include "mpeg2_video.h"
 #include "mpeg_common.h"
+#include "ps2host/settings.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
 
@@ -157,6 +162,11 @@ public:
     u32 command = 0;
     bool busy = false;
     u32 left = 0;                       // CSC and PACK: macroblocks still to do
+    // CUTSCENE ENHANCEMENT (the maintainer 2026-12-13): a movie picture's CSCs from a smoothed copy (PrepareSmoothed):
+    // smooth_first at a picture's first CSC command, then its macroblocks' originals and smoothed copies, the next.
+    bool smooth_first = false;
+    std::vector<u8> smooth_orig, smooth_copy;
+    std::size_t smooth_total = 0, smooth_next = 0;
 
     // The channels.
     Source to;                          // channel 4, while it runs
@@ -183,6 +193,38 @@ public:
     u64 commands = 0;
     bool stalled = false;
     Stalled stall{};
+
+    /* PS2_IPU_TRACE_LAST=1 (diagnosis; God of War II #5, a movie that never ends): the last 64 commands and stalls
+       kept in a ring, printed once when a command has made no progress for 2 s of wall time - the IPU's state at
+       a hang late in a long movie, where PS2_IPU_TRACE's first 4000 lines end long before. */
+    static bool TracingLast() {
+        static const bool on = [] { const char* v = std::getenv("PS2_IPU_TRACE_LAST"); return v && *v == '1'; }();
+        return on;
+    }
+    std::array<std::string, 512> ring_;     // (512 since 12-13: back past the CSCs to the bitstream's last ch4 start)
+    std::size_t ring_next_ = 0;
+    std::chrono::steady_clock::time_point progress_ = std::chrono::steady_clock::now();
+    u64 dumped_at_ = ~u64(0);
+    void Ring(const char* format, ...) {
+        char line[320];
+        va_list args;
+        va_start(args, format);
+        std::vsnprintf(line, sizeof line, format, args);
+        va_end(args);
+        ring_[ring_next_++ % ring_.size()] = line;
+    }
+    void DumpIfStuck() {
+        if (!TracingLast() || dumped_at_ == commands) return;
+        if (std::chrono::steady_clock::now() - progress_ < std::chrono::seconds(2)) return;
+        dumped_at_ = commands;
+        std::fprintf(stderr, "[ipu-last] no progress for 2 s in cmd #%llu 0x%08X: buffer %zu fifo %zu bp %u out %zu to %s "
+                     "last %d madr 0x%08X qwc %u tadr 0x%08X busy %d stalled %d; the last %zu events:\n",
+                     (unsigned long long)commands, command, buffer.size(), fifo.size(), bp, out.size(),
+                     to_running ? "running" : "idle", int(to.last), to.madr, to.qwc, to.tadr, int(busy), int(stalled),
+                     std::min<std::size_t>(ring_next_, ring_.size()));
+        for (std::size_t i = ring_next_ > ring_.size() ? ring_next_ - ring_.size() : 0; i < ring_next_; ++i)
+            std::fprintf(stderr, "[ipu-last]   %s\n", ring_[i % ring_.size()].c_str());
+    }
     Stalled Now(const Source& walked) const {
         return Stalled{commands, ctrl, buffer.size(), fifo.size(), bp, to.madr, to.qwc, to.tadr, to.asp, to_running,
                        to.last, walked.tag_seen, walked.tag_at, walked.tag_read};
@@ -342,7 +384,7 @@ public:
     void SyncToRegisters() {
         if (to.chain) SetReg(kToIpu + kChcr, (Reg(kToIpu + kChcr) & 0xFFFFu) | (to.tag_bits << 16));
         SetReg(kToIpu + kMadr, to.madr);
-        SetReg(kToIpu + kQwc, to.qwc);
+        SetReg(kToIpu + kQwc, to.qwc & 0xFFFF);        // (16 bits: a QWC 0 start's 0x10000 reads back as 0)
         SetReg(kToIpu + kTadr, to.tadr);
     }
     void EndTo() {
@@ -360,6 +402,11 @@ public:
         to.asp = (chcr >> 4) & 3;
         to.chain = ((chcr >> 2) & 3) == 1;
         to.last = !to.chain;
+        /* NORMAL mode started with QWC 0 moves 1 qword, then QWC underflows and 0xFFFF more go (tested on hardware,
+           PCSX2 Dmac.cpp: QWC 0 -> 0x10000). God of War II #5: at a movie's end libmpeg restarts the bitstream with
+           QWC 0 while the sequence end code's last 3 bytes sit in a partial qword it never counted; only this
+           carries them to the IPU, so FDEC finds 000001B7 and the movie ends. */
+        if (!to.chain && to.qwc == 0) to.qwc = 0x10000;
         // Restarted in a block (QWC left): the tag it came from, in CHCR's
         // TAG field, says whether the chain ends after it - refe and end do,
         // and an IRQ tag with TIE. libmpeg stops and restarts the channel
@@ -382,6 +429,10 @@ public:
         if (TraceLine())
             std::fprintf(stderr, "[ipu-trace] ch4 start chcr 0x%08X madr 0x%08X qwc %u tadr 0x%08X last %d (busy %d cmd 0x%08X)\n",
                          chcr, to.madr, to.qwc, to.tadr, int(to.last), int(busy), command);
+        // (The last ring too: where the bitstream's last transfer ended against the video bytes demuxed - #5.)
+        if (TracingLast())
+            Ring("ch4 start chcr 0x%08X madr 0x%08X qwc %u tadr 0x%08X last %d", chcr, to.madr, to.qwc, to.tadr,
+                 int(to.last));
     }
 
     /* Channel 3: the output FIFO to memory, while QWC lasts. */
@@ -426,6 +477,11 @@ public:
             std::fprintf(stderr, "[ipu-trace] cmd #%llu 0x%08X (code %u) buffer %zu fifo %zu bp %u out %zu to %s madr 0x%08X qwc %u tadr 0x%08X\n",
                          (unsigned long long)(commands + 1), word, word >> 28, buffer.size(), fifo.size(), bp, out.size(),
                          to_running ? "running" : "idle", to.madr, to.qwc, to.tadr);
+        if (TracingLast())
+            Ring("cmd #%llu 0x%08X (code %u) buffer %zu fifo %zu bp %u out %zu to %s last %d madr 0x%08X qwc %u tadr 0x%08X",
+                 (unsigned long long)(commands + 1), word, word >> 28, buffer.size(), fifo.size(), bp, out.size(),
+                 to_running ? "running" : "idle", int(to.last), to.madr, to.qwc, to.tadr);
+        progress_ = std::chrono::steady_clock::now();
         ++commands;
         command = word;
         busy = true;
@@ -440,6 +496,20 @@ public:
             return;
         }
         if (code == 7 || code == 8) left = word & 0x7FF;
+        // PS2HOST_IPU_CSC_LOG=1 (P1 2026-12-13, CUTSCENE ENHANCEMENT on tier E): the first 40 CSC commands' counts.
+        if (code == 7) {
+            // A picture's first CSC (1023 macroblocks, libmpeg's most) with the setting on: smoothed (PrepareSmoothed);
+            // any other CSC goes on with a picture under way, or ends it.
+            const u32 count = word & 0x7FF;
+            smooth_first = count == 1023 && !((word >> 27) & 1) && SettingOn("cutscene_enhancement", false);
+            if (smooth_first || smooth_next + count != smooth_total) smooth_total = 0;
+            static const bool csc_log = std::getenv("PS2HOST_IPU_CSC_LOG") != nullptr;
+            static int logged = 0;
+            if (csc_log && logged < 40) {
+                ++logged;
+                std::fprintf(stderr, "[ipu] CSC %u macroblocks (command %08X)\n", unsigned(word & 0x7FF), unsigned(word));
+            }
+        }
         if (code == 9) {                                // SETTH
             th0 = word & 0x1FF;
             th1 = (word >> 16) & 0x1FF;
@@ -456,6 +526,7 @@ public:
 
     /* One step of the command: true if it moved. */
     bool Step() {
+        DumpIfStuck();                                  // (idle or busy: a hang either way)
         if (!busy) return false;
         if (out.size() >= 8) return false;              // the output FIFO is full
         if (StillStalled()) return false;
@@ -513,6 +584,10 @@ public:
             }
             stall = Now(r.source);
             stalled = true;
+            if (TracingLast())
+                Ring("stall in cmd #%llu 0x%08X: buffer %zu fifo %zu bp %u to %s last %d madr 0x%08X qwc %u tadr 0x%08X ran_dry %d",
+                     (unsigned long long)commands, command, buffer.size(), fifo.size(), bp,
+                     to_running ? "running" : "idle", int(to.last), to.madr, to.qwc, to.tadr, int(r.ran_dry));
             if (TraceLine())
                 std::fprintf(stderr, "[ipu-trace] stall in cmd #%llu 0x%08X: buffer %zu fifo %zu bp %u to %s last %d madr 0x%08X qwc %u tadr 0x%08X ran_dry %d\n",
                              (unsigned long long)commands, command, buffer.size(), fifo.size(), bp,
@@ -520,6 +595,12 @@ public:
             return false;
         }
         Take(r);
+        progress_ = std::chrono::steady_clock::now();
+        // (Its result too, for the decode commands that give one - FDEC's 32 bits, VDEC's code: God of War II #5,
+        // what libmpeg saw before it asked for bits that never came.)
+        if (TracingLast() && (command >> 28 == 3 || command >> 28 == 4))
+            Ring("  done #%llu data 0x%08X bp %u buffer %zu fifo %zu", (unsigned long long)commands, cmd_data, bp,
+                 buffer.size(), fifo.size());
         return true;
     }
 
@@ -732,6 +813,127 @@ public:
             raw[i + 2] = u8(v >> 8);
             raw[i + 3] = u8(v);
         }
+        // CUTSCENE ENHANCEMENT: the picture's macroblocks from the smoothed copy (PrepareSmoothed).
+        if (smooth_first && left == 1023 && smooth_total == 0) PrepareSmoothed(raw);
+        if (smooth_total) {
+            if (std::memcmp(raw, &smooth_orig[smooth_next * 384], 384) == 0) {
+                CscOne(&smooth_copy[smooth_next * 384]);
+            } else {                                    // not the picture read: this one as it came, the rest too
+                CscOne(raw);
+                smooth_total = 0;
+            }
+            if (smooth_total && ++smooth_next == smooth_total) smooth_total = 0;
+            if (--left == 0) busy = false;
+            return;
+        }
+        CscOne(raw);
+        if (--left == 0) busy = false;
+    }
+
+    /* CUTSCENE ENHANCEMENT for a movie picture's CSC, split by libmpeg into 1023 macroblocks + the rest (God of
+       War II: 1023 + 97 = 1120, 640 x 448). The whole picture's RAW8 already lies in memory at the first command
+       (libmpeg's decoded picture; channel 4 reads it in order): read from there once - the first macroblock, just
+       taken from the FIFO, must match - and smoothed as a private copy (mpeg::SmoothEdges); the CSCs then convert
+       the copy's macroblocks while their own input still runs through. The game's memory stays untouched (libmpeg
+       may predict the next pictures from it). Only 640 x 448 (1120 macroblocks, a column of 28 after another). */
+    void PrepareSmoothed(const u8* first) {
+        smooth_first = false;
+        constexpr int kMbw = 40, kMbh = 28, kMbs = kMbw * kMbh;
+        if (!to_running || bp != 0) return;           // (a chained transfer too: the search below checks the place)
+        const u32 guess = to.madr - 16u * u32(buffer.size() + fifo.size()) - 384u;
+        // The first macroblock searched around that guess (+-16 KB, quadword steps), as stored or with each word's
+        // bytes the other way round (the Reader's word order); found once, the place relative to the guess is kept.
+        static int delta = 0x7FFFFFFF;
+        static bool swapped = false;
+        constexpr int kWindow = 16384;
+        std::vector<u8> window(std::size_t(2 * kWindow) + 384);
+        try {
+            GuestMemory().ReadBytes(guess - kWindow, window.data(), window.size());
+        } catch (...) {
+            return;
+        }
+        auto matches = [&](int d, bool sw) {
+            const u8* m = &window[std::size_t(kWindow + d)];
+            for (int i = 0; i < 384; ++i)
+                if (first[i] != m[sw ? (i & ~3) + 3 - (i & 3) : i]) return false;
+            return true;
+        };
+        if (!(delta != 0x7FFFFFFF && matches(delta, swapped))) {
+            delta = 0x7FFFFFFF;
+            for (int d = -kWindow; d <= kWindow && delta == 0x7FFFFFFF; d += 16)
+                for (int sw = 0; sw < 2; ++sw)
+                    if (matches(d, sw != 0)) {
+                        delta = d;
+                        swapped = sw != 0;
+                        break;
+                    }
+            static int told = 0;
+            if (told < 3) {
+                ++told;
+                if (delta == 0x7FFFFFFF)
+                    std::fprintf(stderr, "[ipu] cutscene enhancement: picture not found near %08X (madr %08X, queued %zu, chain %d) - this one as it is\n",
+                                 unsigned(guess), unsigned(to.madr), buffer.size() + fifo.size(), int(to.chain));
+                else
+                    std::fprintf(stderr, "[ipu] cutscene enhancement: picture at guess %+d bytes%s\n", delta,
+                                 swapped ? ", words byte-swapped" : "");
+            }
+            if (delta == 0x7FFFFFFF) return;
+        }
+        smooth_orig.resize(std::size_t(kMbs) * 384);
+        try {
+            GuestMemory().ReadBytes(u32(s64(guess) + delta), smooth_orig.data(), smooth_orig.size());
+        } catch (...) {
+            return;
+        }
+        if (swapped)
+            for (std::size_t i = 0; i < smooth_orig.size(); i += 4) {
+                std::swap(smooth_orig[i], smooth_orig[i + 3]);
+                std::swap(smooth_orig[i + 1], smooth_orig[i + 2]);
+            }
+        if (std::memcmp(first, smooth_orig.data(), 384) != 0) return;
+        mpeg::Picture p;
+        p.width = p.shown_width = kMbw * 16;
+        p.height = p.shown_height = kMbh * 16;
+        p.y.resize(std::size_t(p.width) * p.height);
+        p.cb.resize(std::size_t(p.width / 2) * (p.height / 2));
+        p.cr.resize(p.cb.size());
+        for (int mx = 0; mx < kMbw; ++mx)
+            for (int my = 0; my < kMbh; ++my) {
+                const u8* m = &smooth_orig[(std::size_t(mx) * kMbh + my) * 384];
+                for (int py = 0; py < 16; ++py)
+                    std::memcpy(&p.y[std::size_t(my * 16 + py) * p.width + mx * 16], m + py * 16, 16);
+                for (int py = 0; py < 8; ++py) {
+                    std::memcpy(&p.cb[std::size_t(my * 8 + py) * (p.width / 2) + mx * 8], m + 256 + py * 8, 8);
+                    std::memcpy(&p.cr[std::size_t(my * 8 + py) * (p.width / 2) + mx * 8], m + 320 + py * 8, 8);
+                }
+            }
+        const auto t0 = std::chrono::steady_clock::now();
+        mpeg::SmoothEdges(&p);
+        static double spent_ms = 0.0;
+        static int smoothed = 0;
+        spent_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (++smoothed == 250) {
+            std::fprintf(stderr, "[movie] cutscene enhancement: %.2f ms a picture (%dx%d)\n", spent_ms / smoothed, p.width,
+                         p.height);
+            spent_ms = 0.0;
+            smoothed = 0;
+        }
+        smooth_copy.resize(smooth_orig.size());
+        for (int mx = 0; mx < kMbw; ++mx)
+            for (int my = 0; my < kMbh; ++my) {
+                u8* m = &smooth_copy[(std::size_t(mx) * kMbh + my) * 384];
+                for (int py = 0; py < 16; ++py)
+                    std::memcpy(m + py * 16, &p.y[std::size_t(my * 16 + py) * p.width + mx * 16], 16);
+                for (int py = 0; py < 8; ++py) {
+                    std::memcpy(m + 256 + py * 8, &p.cb[std::size_t(my * 8 + py) * (p.width / 2) + mx * 8], 8);
+                    std::memcpy(m + 320 + py * 8, &p.cr[std::size_t(my * 8 + py) * (p.width / 2) + mx * 8], 8);
+                }
+            }
+        smooth_total = kMbs;
+        smooth_next = 0;
+    }
+
+    void CscOne(const u8* raw) {
         const bool rgb16 = (command >> 27) & 1, dither = (command >> 26) & 1;
         static const int kDither[4][4] = {{-4, 0, -3, 1}, {2, -2, 3, -1}, {-3, 1, -4, 0}, {3, -1, 2, -2}};
         u32 rgba[256];
@@ -780,7 +982,6 @@ public:
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(&rgba[py * 16 + px]), pixel);
                 }
             Emit(reinterpret_cast<const u8*>(rgba), sizeof rgba);
-            if (--left == 0) busy = false;
             return;
         }
 #endif
@@ -802,7 +1003,6 @@ public:
             }
         if (rgb16) Emit(reinterpret_cast<const u8*>(packed), sizeof packed);
         else Emit(reinterpret_cast<const u8*>(rgba), sizeof rgba);
-        if (--left == 0) busy = false;
     }
 
     void Pack(Reader& r) {

@@ -137,6 +137,17 @@ vec4 Expand(vec4 t) {
 vec4 Fetch(ivec2 at) { return Expand(floor(texelFetch(texture_image, at, 0) * 255.0 + 0.5)); }
 vec4 Unpack(uint w) { return Expand(vec4(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u), float(w >> 24))); }
 
+// The GS's bilinear step c0 + floor((c1 - c0) * f / 16) on all four bytes of two texel words at once: as
+// (c0 * (16 - f) + c1 * f) >> 4 (the same integer - 16 * c0 is whole), two bytes a 32-bit word in 16-bit lanes
+// (at most 255 * 16, twelve bits: the shift's spill from the upper lane lands in bits 12-15, masked off). For
+// texels Expand leaves as they are (no kExpand): no conversion to float before the last step (Sample).
+uint LerpWords(uint a, uint b, uint f) {
+    const uint g = 16u - f;
+    const uint rb = (((a & 0x00FF00FFu) * g + (b & 0x00FF00FFu) * f) >> 4) & 0x00FF00FFu;
+    const uint ga = ((((a >> 8) & 0x00FF00FFu) * g + ((b >> 8) & 0x00FF00FFu) * f) >> 4) & 0x00FF00FFu;
+    return rb | (ga << 8);
+}
+
 vec4 Texel(int u, int v) {
     const bool fine = Fine();
     const uvec2 q = fine ? Scale() : uvec2(1024u);
@@ -244,6 +255,12 @@ vec4 Sample(vec2 uv, int n, bool linear) {
         // Side by side in the image (almost always - not where a wrap or a
         // clamp parts them): gathered at the corner they share.
         const uvec4 w = textureGather(texture_words, vec2(at.yw) / vec2(ImageSize()), 0);
+        if (!Has(kExpand)) {
+            // (w: x c01, y c11, z c10, w c00.) The same texel as the float steps below, in integers (LerpWords).
+            const uint fx = uint(xy.x & 15), fy = uint(xy.y & 15);
+            const uint c = LerpWords(LerpWords(w.w, w.z, fx), LerpWords(w.x, w.y, fx), fy);
+            return vec4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float(c >> 24));
+        }
         c01 = Unpack(w.x);
         c11 = Unpack(w.y);
         c10 = Unpack(w.z);

@@ -81,11 +81,11 @@ const std::vector<Choice>& Choices() {
          [](const std::string&) {},
          "RENDER RESOLUTION", {}, "The resolution the game is drawn at."},
         // ASPECT RATIO (porting guide 4): the game's own wide picture (its patch, SetWidescreen) - never stretched;
-        // 21:9 an ultrawide screen's exact shape. Only shown for a game that has one.
-        {"Aspect ratio", {"4:3", "16:9", "16:10", "21:9"}, {"4:3", "16:9", "16:10", "21:9"},
+        // 21:9 an ultrawide screen's exact shape, 32:9 a super ultrawide's. Only shown for a game that has one.
+        {"Aspect ratio", {"4:3", "16:9", "16:10", "21:9", "32:9"}, {"4:3", "16:9", "16:10", "21:9", "32:9"},
          [] { return Setting("aspect", "4:3"); },
          [](const std::string& v) { SetWindowAspect(v); },
-         "ASPECT RATIO", {"4:3", "16:9", "16:10", "21:9"}, "The picture's shape: more of the world at the sides."},
+         "ASPECT RATIO", {"4:3", "16:9", "16:10", "21:9", "32:9"}, "The picture's shape: more of the world at the sides."},
         // STRETCH CUTSCENES (the maintainer 2026-11-20): a wide shape's movies - 4:3 between bars (OFF, the default)
         // or stretched to the shape (ON: the shape never changes) - the "stretch_cutscenes" setting, a port's
         // SetWidescreen callback reads it (ZOE's ShowsWide).
@@ -93,6 +93,28 @@ const std::vector<Choice>& Choices() {
          [] { return OnOff(SettingOn("stretch_cutscenes", false)); },
          [](const std::string& v) { SetSettingOn("stretch_cutscenes", v == "on"); },
          "STRETCH CUTSCENES", {"OFF", "ON"}, "Movies fill a wide picture too (stretched) instead of 4:3 between bars."},
+        // CUTSCENE ASPECT RATIO (the maintainer 2026-12-12): in-engine scenes (a port's SetEngineCutscene) as ASPECT
+        // RATIO's picture (the default) or a narrower shape's centre between black bars - only shapes up to ASPECT
+        // RATIO offered (Allowed); STRETCH (2026-12-12) the 4:3 scene widened to the whole picture. His order
+        // (2026-12-12): STRETCH, then ASPECT RATIO's own; ASPECT RATIO's own shape is the screen's picture - kept as
+        // "screen" (the default), so it follows ASPECT RATIO.
+        {"Cutscene aspect", {"stretch", "4:3", "16:9", "16:10", "21:9", "32:9"},
+         {"Stretch", "4:3", "16:9", "16:10", "21:9", "32:9"},
+         [] {
+             const std::string v = CutsceneAspectSetting();
+             return v == "screen" ? Setting("aspect", "4:3") : v;
+         },
+         [](const std::string& v) { SetSetting("cutscene_aspect", v == Setting("aspect", "4:3") ? "screen" : v); },
+         "CUTSCENE ASPECT RATIO", {"STRETCH", "4:3", "16:9", "16:10", "21:9", "32:9"},
+         "In-game scenes as the picture, narrower between black bars (as staged), or stretched."},
+        // CUTSCENE ENHANCEMENT (the maintainer 2026-12-09 / 12-13: one line ON / OFF in a category, not a page of
+        // its own; DISPLAY under STRETCH CUTSCENES): the movies' baked stair steps smoothed before their colour
+        // conversion (movie_smooth.cpp; the native decoder's sdk.cpp, the IPU model's ipu.cpp) - ANTIALIASING cannot
+        // reach them, they are in the movie's picture. At the next movie picture.
+        {"Cutscene enhancement", {"off", "on"}, {"Off", "On"},
+         [] { return OnOff(SettingOn("cutscene_enhancement", false)); },
+         [](const std::string& v) { SetSettingOn("cutscene_enhancement", v == "on"); },
+         "CUTSCENE ENHANCEMENT", {"OFF", "ON"}, "Smoother edges in the movies."},
         // FIELD OF VIEW (4b): the original, or wider by 5-30 degrees (Orta's); the same hook as the aspect's.
         {"Field of view", {"0", "5", "10", "15", "20", "25", "30"},
          {"Original", "+5", "+10", "+15", "+20", "+25", "+30"},
@@ -289,12 +311,17 @@ std::string DefaultValue(const std::string& label) {
     if (label == "Texture filtering") return "auto";
     if (label == "Language" || label == "Dub") return "en";
     if (label == "Button icons") return "auto";
+    if (label == "Cutscene aspect") return "screen";
+    // CUTSCENE ENHANCEMENT: off, unless the port names its own default (God of War II: on - SetSettingDefault).
+    if (label == "Cutscene enhancement") return SettingDefault("cutscene_enhancement", "off");
     return "";
 }
 
 // A value the choice may take: the language line's only the disc's languages, the dub line's the port's voices.
 bool Allowed(const Choice& c, const std::string& value) {
     const std::string label = c.label;
+    if (label == "Cutscene aspect")     // ASPECT RATIO's own ("screen"), a narrower shape, or STRETCH
+        return value == "screen" || value == Setting("aspect", "4:3") || CutsceneAspectAllowed(value);
     const std::vector<std::string>* l = label == "Language" ? &Languages() : label == "Dub" ? &Dubs() : nullptr;
     return !l || std::find(l->begin(), l->end(), value) != l->end();
 }
@@ -345,6 +372,8 @@ bool Shown(const Choice& c) {
     if ((label == "Aspect ratio" || label == "Field of view" || label == "Stretch cutscenes") && !WidescreenSupported())
         return false;
     if (label == "Field of view" && !FieldOfViewSupported()) return false;     // (SetFieldOfViewSupported)
+    // CUTSCENE ASPECT RATIO: a port that says when its in-engine scenes run, and a shape wider than 4:3 to narrow.
+    if (label == "Cutscene aspect" && (!EngineCutsceneSupported() || !CutsceneAspectAllowed("4:3"))) return false;
     // FSR's own line only under UPSCALING FSR (the maintainer 2026-11-21).
     if (label == "FSR preset" && Setting("upscaling", "linear").rfind("fsr", 0) != 0)
         return false;
@@ -905,7 +934,7 @@ void ResetPcSetting(int index) {
         if (n++ != index) continue;
         const Choice& c = Choices()[std::size_t(i)];
         const std::string label = c.label;
-        if (label == "Render resolution") {                     // NATIVE: the first size
+        if (label == "Render resolution") {                     // the first size: NATIVE at 4:3, else the smallest
             for (int k = 0; k < 64 && StepRenderScale(-1); ++k) {}
             return;
         }

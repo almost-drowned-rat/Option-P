@@ -38,6 +38,9 @@ struct Picture {
    ipu.cpp's CSC: alpha 0 below TH0, 0x40 below TH1, else 0x80). */
 void ToRgb32Macroblocks(const Picture& picture, std::uint32_t th0, std::uint32_t th1, std::vector<std::uint32_t>* out);
 
+/* CUTSCENE ENHANCEMENT (movie_smooth.cpp): the picture's stair steps smoothed along its edges, all three planes. */
+void SmoothEdges(Picture* picture);
+
 class VideoDecoder {
 public:
     /* The stream from `bytes` (a whole stream, or one piece after another): appended. */

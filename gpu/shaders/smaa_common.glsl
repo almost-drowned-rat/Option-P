@@ -9,7 +9,10 @@ layout(push_constant) uniform Metrics { vec4 rt; } metrics;
 #define SMAA_GLSL_4 1
 #define SMAA_RT_METRICS metrics.rt
 #define SMAA_PRESET_HIGH 1
-#define SMAA_DISCARD            // a pixel with no edge: its edges stay 0
+// A pixel with no edge: its edges 0 at once (the edge detections' only use of it). Empty, as before 12-13, the
+// pass went on to the right/bottom and far neighbours' lumas for every pixel and multiplied the zeros it had - the
+// same 0, four fetches and the local contrast more a pixel (P 2026-12-13).
+#define SMAA_DISCARD return float2(0.0, 0.0)
 #include "SMAA.glsl"
 
 ivec2 Pixel() { return ivec2(gl_GlobalInvocationID.xy); }

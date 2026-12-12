@@ -24,6 +24,11 @@ bool SettingOn(const std::string& key, bool fallback = false);
 /* Sets one and writes the file. */
 void SetSetting(const std::string& key, const std::string& value);
 void SetSettingOn(const std::string& key, bool on);
+/* A port's own default for one (God of War II's CUTSCENE ENHANCEMENT on, the maintainer 2026-12-12): what Setting
+   gives while the file has no value - over the getter's fallback, never written. A port sets it before its first
+   frame. SettingDefault: that default, else `fallback` (a menu's reset to the default, pc_menu's DefaultValue). */
+void SetSettingDefault(const std::string& key, const std::string& value);
+std::string SettingDefault(const std::string& key, const std::string& fallback);
 /* Sets one for this run only (--setting): the file is not written. */
 void RunSetting(const std::string& key, const std::string& value);
 /* Sets one for a session (a LAN game's host's, say): read before the file's value, never written to the file,

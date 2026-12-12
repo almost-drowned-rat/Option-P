@@ -51,6 +51,24 @@ inline std::mutex g_queue_lock;
 inline std::atomic<std::uint64_t> g_queue_wait_ns{0};
 /* ...and its waits for the GPU (a recording slot's fence: the ring full, or a sync), summed. */
 inline std::atomic<std::uint64_t> g_gpu_wait_ns{0};
+/* PS2HOST_GPU_CHUNK_STATS' counters (GpuChunkCounters, P1 2026-12-11): vkQueueSubmit's time, the Flushes, and the
+   sync Submits by why (the first kSyncWhys distinct whys, the rest in the last). */
+inline std::atomic<std::uint64_t> g_submit_ns{0};
+inline std::atomic<std::uint64_t> g_flushes{0};
+constexpr int kSyncWhys = 16;
+inline const char* g_sync_why[kSyncWhys] = {};
+inline std::atomic<std::uint64_t> g_sync_count[kSyncWhys] = {};
+inline void CountSync(const char* why) {
+    int i = 0;
+    for (; i < kSyncWhys - 1; ++i) {
+        if (g_sync_why[i] == why) break;
+        if (!g_sync_why[i]) {
+            g_sync_why[i] = why;
+            break;
+        }
+    }
+    g_sync_count[i].fetch_add(1, std::memory_order_relaxed);
+}
 /* VK_EXT_extended_dynamic_state3's colour blending - enable, equation, write mask - as dynamic state: the GS
    renderer's pipelines then differ by shader only, not by each draw's blending (agent L, 2026-11-22: ZOE's boss
    fight bound a pipeline every third draw, the alpha-blended and opaque passes taking turns; a bind on Turnip
@@ -138,6 +156,22 @@ inline bool OfferDynamicBlend(VkPhysicalDevice gpu, VkPhysicalDeviceExtendedDyna
 }
 inline double g_wait_seconds = 0;
 inline GpuWaitObserver g_wait_observer = nullptr;      // SetGpuWaitObserver
+/* A driver call's time on the profiler's timeline (only with an observer, over 20 us; P1 2026-12-11: does the
+   driver block the renderer's thread inside a submit?). */
+struct DriverSpan {
+    const char* what;
+    std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+    explicit DriverSpan(const char* w) : what(w) {}
+    ~DriverSpan() {
+        if (!g_wait_observer) return;
+        const auto to = std::chrono::steady_clock::now();
+        if (to - from < std::chrono::microseconds(20)) return;
+        const auto ns = [](std::chrono::steady_clock::time_point t) {
+            return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+        };
+        g_wait_observer(what, ns(from), ns(to));
+    }
+};
 /* The GPU's time on the command buffers handed over, in all (timestamps at
    each one's start and end; GpuBusyNanoseconds). */
 inline std::atomic<std::uint64_t> g_gpu_ns{0};
@@ -147,7 +181,8 @@ inline std::atomic<std::uint64_t> g_display_present_ns{0}, g_display_copy_ns{0},
 /* PS2HOST_GPU_PROFILE: a present's steps, each from the end of the one before (timestamps at the bottom of the pipe:
    the GPU done with all before it): anti-aliasing, bloom, the label, scaling + sharpening, the window's blit +
    overlay (P 2026-12-10: God of War II's post at 1080 ~1.9 ms a picture, by step unknown). */
-enum { kPostAa, kPostBloom, kPostLabel, kPostScale, kPostBlit, kPostSteps };
+// (SMAA's in three since 2026-12-12: the copy in + edges, the weights, the blend; FXAA's / none's all in kPostAa.)
+enum { kPostAaEdges, kPostAaWeights, kPostAa, kPostBloom, kPostLabel, kPostScale, kPostBlit, kPostSteps };
 inline std::atomic<std::uint64_t> g_display_post_ns[kPostSteps] = {};
 /* PS2HOST_GPU_PROFILE: the GPU's time by what it did (GpuProfileReport). */
 /* (kProfSwizzle: a colour target to memory; from memory, depth out / in, the views' conversions and the channel
@@ -303,6 +338,7 @@ private:
 template <typename F>
 void VulkanGpu::RecordInPass(F&& record) {
     if (!open_) {
+        DriverSpan span("driver: reset + begin a command buffer");
         vkResetCommandBuffer(cmd, 0);
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -393,7 +429,10 @@ inline bool VulkanGpu::Flush() {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 2 * std::uint32_t(current_) + 1);
         stamped_[current_] = true;
     }
-    vkEndCommandBuffer(cmd);
+    {
+        DriverSpan span("driver: vkEndCommandBuffer");
+        vkEndCommandBuffer(cmd);
+    }
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
@@ -404,8 +443,12 @@ inline bool VulkanGpu::Flush() {
         std::lock_guard<std::mutex> hold(g_queue_lock);
         g_queue_wait_ns.fetch_add(std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                       std::chrono::steady_clock::now() - waiting).count()), std::memory_order_relaxed);
+        DriverSpan span("driver: vkQueueSubmit");
         ok = vkQueueSubmit(queue, 1, &submit, fences[current_]) == VK_SUCCESS;
+        g_submit_ns.fetch_add(std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - span.from).count()), std::memory_order_relaxed);
     }
+    g_flushes.fetch_add(1, std::memory_order_relaxed);
     ++g_submits;
     in_flight_[current_] = ok;
     slot_done_[current_].swap(after_submit_);
@@ -419,6 +462,7 @@ inline bool VulkanGpu::Flush() {
 }
 
 inline bool VulkanGpu::Submit(const char* why) {
+    CountSync(why);
     bool ok = Flush();
     // Oldest first: current_ is free, the one after it was handed over first.
     for (int i = 1; i <= slots_; ++i) ok = Retire((current_ + i) % slots_, why) && ok;
