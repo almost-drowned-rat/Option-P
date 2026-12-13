@@ -436,34 +436,79 @@ long SysNumber(const std::string& path) {
 
 // Linux has no ideal processor - only affinity: the calling thread held to its physical core's logical ones (both
 // SMT siblings, so the scheduler still has two). The physical cores the process may use, the strongest first
-// (cpu_capacity: an ARM big.LITTLE's, Android's; none on x86 - there all alike, in number order), and the five busy
+// (PhysicalCores: cpu_capacity, Intel's cpu_core / cpu_atom split, else all alike in number order), and the five busy
 // threads by load (the maintainer 2026-12-10: "ja wir bauen sie ein", for the Deck - SteamOS - and weaker machines,
 // Linux and Android): VIF1 stage 2 the strongest, then the EE, the GS, VIF1's worker, the renderer; with fewer cores
 // the two lightest together on the last.
-bool PreferPhysicalCore(int slot, int* chosen) {
+namespace {
+// A sysfs cpu list ("0-7,16,18-19") as a set; empty where there is none.
+std::set<int> SysCpuList(const std::string& path) {
+    std::set<int> cpus;
+    std::ifstream in(path);
+    std::string text;
+    if (!std::getline(in, text)) return cpus;
+    std::stringstream parts(text);
+    std::string part;
+    while (std::getline(parts, part, ',')) {
+        int a = -1, b = -1;
+        if (std::sscanf(part.c_str(), "%d-%d", &a, &b) == 2) {
+            for (int c = a; c <= b && c >= 0; ++c) cpus.insert(c);
+        } else if (std::sscanf(part.c_str(), "%d", &a) == 1 && a >= 0) {
+            cpus.insert(a);
+        }
+    }
+    return cpus;
+}
+
+struct PhysicalCore { long package, id, capacity; int first; cpu_set_t cpus; };
+// The physical cores the process may use, the strongest first (cpu_capacity: ARM's big.LITTLE, Android's; on Intel's
+// hybrid x86 - no cpu_capacity there - its P cores (the PMU's cpu_core list) above its E cores (cpu_atom); else all
+// alike, in number order).
+std::vector<PhysicalCore> PhysicalCores() {
+    std::vector<PhysicalCore> cores;
     cpu_set_t process;
     CPU_ZERO(&process);
-    if (sched_getaffinity(0, sizeof process, &process) != 0) return false;
-    struct Core { long package, id, capacity; int first; cpu_set_t cpus; };
-    std::vector<Core> cores;
+    if (sched_getaffinity(0, sizeof process, &process) != 0) return cores;
+    const std::set<int> p_cores = SysCpuList("/sys/devices/cpu_core/cpus");
+    const std::set<int> e_cores = SysCpuList("/sys/devices/cpu_atom/cpus");
+    const bool intel_hybrid = !p_cores.empty() && !e_cores.empty();
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
         if (!CPU_ISSET(cpu, &process)) continue;
         const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
         const long package = SysNumber(dir + "/topology/physical_package_id");
         const long id = SysNumber(dir + "/topology/core_id");
-        const long capacity = SysNumber(dir + "/cpu_capacity");
-        auto same = std::find_if(cores.begin(), cores.end(), [&](const Core& c) {
+        long capacity = SysNumber(dir + "/cpu_capacity");
+        if (capacity < 0 && intel_hybrid) capacity = p_cores.count(cpu) ? 1024 : e_cores.count(cpu) ? 512 : -1;
+        auto same = std::find_if(cores.begin(), cores.end(), [&](const PhysicalCore& c) {
             return id >= 0 && c.package == package && c.id == id;
         });
         if (same == cores.end()) {
-            cores.push_back(Core{package, id, capacity, cpu, {}});
+            cores.push_back(PhysicalCore{package, id, capacity, cpu, {}});
             CPU_ZERO(&cores.back().cpus);
             same = cores.end() - 1;
         }
         CPU_SET(cpu, &same->cpus);
     }
+    std::stable_sort(cores.begin(), cores.end(),
+                     [](const PhysicalCore& a, const PhysicalCore& b) { return a.capacity > b.capacity; });
+    return cores;
+}
+}  // namespace
+
+CoreKinds ProcessCoreKinds() {
+    CoreKinds k;
+    const std::vector<PhysicalCore> cores = PhysicalCores();
+    k.physical = int(cores.size());
+    for (std::size_t i = 0; i < cores.size(); ++i) {
+        if (i == 0 || cores[i].capacity != cores[i - 1].capacity) ++k.kinds;       // (sorted: kinds in runs)
+        if (cores[i].capacity == cores[0].capacity) ++k.strong;
+    }
+    return k;
+}
+
+bool PreferPhysicalCore(int slot, int* chosen) {
+    const std::vector<PhysicalCore> cores = PhysicalCores();
     if (cores.empty()) return false;
-    std::stable_sort(cores.begin(), cores.end(), [](const Core& a, const Core& b) { return a.capacity > b.capacity; });
     static constexpr std::size_t kByLoad[5] = {1, 2, 3, 4, 0};     // slot -> its place: stage 2 first
     const std::size_t core = slot >= 0 && slot < 5 ? std::min(kByLoad[slot], cores.size() - 1)
                                                    : std::size_t(slot < 0 ? 0 : slot) % cores.size();

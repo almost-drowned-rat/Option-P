@@ -347,7 +347,8 @@ u64 LastMoviePictureNs();
    processor, not to park it on an efficiency core) and to run it above
    normal priority. */
 void FastThread();
-/* The "core_hints" setting (CORE HINTS on PERFORMANCE, off by default, at the next start; PS2HOST_CORE_HINTS=1/0 over
+/* The "core_hints" setting (CORE HINTS on PERFORMANCE, AUTO by default - on with cores of different strength or fewer
+   than five, ps2platform::ProcessCoreKinds - at the next start; PS2HOST_CORE_HINTS=1/0 over
    it): the calling busy thread asks for a physical core of its own -
    `slot` 0 the EE, 1 the GS thread, 2 VIF1's worker, 3 the renderer's, 4 VIF1's stage 2 - so that two of them do not share one core's
    two logical ones (SMT: on 4 cores / 8 threads God of War II ran 3-4 pictures a second slower than on 4 / 4, P1's
@@ -919,6 +920,10 @@ void ApplyAnisotropySetting();
    the GS's own filter in the shader, bit for bit; FAST the GPU's sampler where it can (ps2gpu::SetTextureFiltering);
    AUTO (unset) FAST on Android, ACCURATE elsewhere. At the start (the bridge's) and when the setting changes. */
 void ApplyTextureFilteringSetting();
+/* A measured run (--frame-times, --gs-replay; host.cpp): TEXTURE FILTERING ACCURATE whatever the setting, unless
+   PS2HOST_TEXTURE_FILTERING names one (the maintainer 2026-12-13: measurements at the most load). A play session
+   that wants the player's defaults sets PS2HOST_PLAYER_DEFAULTS=1. */
+void SetMeasuring(bool on);
 /* A port's default for palettized textures: false (the toolkit's) decodes their indices, the CLUT looked up per texel
    in the shader - a new CLUT no new decode; true bakes the CLUT into RGBA texels at decode (the same pixels, as the GS
    filters after its lookup; one decode a CLUT, none a texel). PS2HOST_GPU_BAKED_CLUT=0 / 1 wins over it; TEXTURE

@@ -1049,6 +1049,12 @@ int Run(const Options& options) {
     }
     SetUntilFrame(options.until_frame);
     SetFrameTimes(options.frame_times);
+    // --frame-times: a measured run - TEXTURE FILTERING ACCURATE (SetMeasuring), but for a play session that asks
+    // for the player's defaults (PS2HOST_PLAYER_DEFAULTS=1). Forgotten, a session filters ACCURATE: the safe side.
+    if (options.frame_times) {
+        const char* player = std::getenv("PS2HOST_PLAYER_DEFAULTS");
+        if (!(player && player[0] == '1')) SetMeasuring(true);
+    }
     SetFrameLog(!options.frame_log.empty());
     if (gpu_primary || options.gpu_shadow) {
         std::string error;
@@ -1207,6 +1213,7 @@ int Main(int argc, char** argv) {
             for (const std::string& setting : options.settings)
                 if (const auto eq = setting.find('='); eq != std::string::npos)
                     RunSetting(setting.substr(0, eq), setting.substr(eq + 1));
+            SetMeasuring(true);         // a replay is a measurement: TEXTURE FILTERING ACCURATE
             return GsReplay(file, out);
         }
         else if (arg == "--sample-from" && i + 1 < argc) {

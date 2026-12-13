@@ -1779,13 +1779,26 @@ void FastThread() {
 }
 
 void HintCore(int slot) {
-    // The "core_hints" setting (RECOMP OPTIONS > PERFORMANCE > CORE HINTS, off by default: the maintainer
-    // 2026-12-02, "ein Schalter wäre sinnvoll"), read once - the threads take it at their start; PS2HOST_CORE_HINTS
-    // (1 or 0) over it for a measurement.
+    // The "core_hints" setting (RECOMP OPTIONS > CORE HINTS: the maintainer 2026-12-02, "ein Schalter wäre
+    // sinnvoll"; AUTO by default since 2026-12-13, "die auto konfiguration für big.little architekturen"), read
+    // once - the threads take it at their start; PS2HOST_CORE_HINTS (1 or 0) over it for a measurement. AUTO: on
+    // where the process's physical cores are not all alike (big.LITTLE, Intel's P / E cores: the busy threads on the
+    // strong ones, not where the scheduler parks them) or fewer than the five busy threads (the Deck's four: +2.5 %,
+    // the worst window +5 %, P1 2026-12-10); off on a desktop of equal cores (6 / 12: no effect, 2026-12-10).
     static const bool on = [] {
         if (const char* e = std::getenv("PS2HOST_CORE_PIN"); e && *e == '1') return true;   // (platform: pinned)
         if (const char* e = std::getenv("PS2HOST_CORE_HINTS"); e && *e) return *e != '0';
-        return SettingOn("core_hints", false);
+        const std::string v = Setting("core_hints", "auto");
+        if (v == "on" || v == "off") return v == "on";
+        const ps2platform::CoreKinds k = ps2platform::ProcessCoreKinds();
+        const bool hybrid = k.kinds > 1, few = k.physical > 0 && k.physical < 5;
+        if (hybrid)
+            std::fprintf(stderr, "[cores] CORE HINTS auto: on (cores of %d strengths: %d strong of %d physical)\n",
+                         k.kinds, k.strong, k.physical);
+        else
+            std::fprintf(stderr, "[cores] CORE HINTS auto: %s (%d physical cores, all alike)\n",
+                         few ? "on" : "off", k.physical);
+        return hybrid || few;
     }();
     if (!on) return;
     int core = slot;

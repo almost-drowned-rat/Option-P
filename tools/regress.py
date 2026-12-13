@@ -81,7 +81,10 @@ def main(argv=None) -> int:
     command = [executable, elf] + (["--disc", disc] if disc and os.path.exists(disc) else []) + run_args + [
         "--timeout", "14400", "--frames", pictures, "--frames-every", str(args.every),
         # VU FLOAT exact: the recorded pictures are the exact VU's (a port with the PCSX2-like float defaults to it).
-        "--setting", "vu_float=exact"]
+        "--setting", "vu_float=exact",
+        # TEXTURE FILTERING ACCURATE: the pictures as recorded before AUTO became FAST (the maintainer 2026-12-13:
+        # FAST for players, every check and measurement at ACCURATE - the most load, the GS's own filter).
+        "--setting", "texture_filtering=accurate"]
     if args.gpu:
         command.append("--gpu")
     if args.vu_fast:

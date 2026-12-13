@@ -149,18 +149,22 @@ bool HoldToCores(std::uint64_t mask) {
     return mask && SetProcessAffinityMask(GetCurrentProcess(), DWORD_PTR(mask));
 }
 
-bool PreferPhysicalCore(int slot, int* chosen) {
-    // The physical cores (group 0) with a logical one the process may use: the first such logical one of each.
+namespace {
+// The physical cores (group 0) with a logical one the process may use - each one's first such logical one, its
+// logical ones, its EfficiencyClass (higher: stronger; Intel's P cores above its E cores, all 0 on a processor of one
+// kind) - the strongest first, in Windows' order within a kind (the maintainer 2026-12-13: CORE HINTS on hybrid
+// processors, the busy threads on the P cores).
+struct PhysicalCore { BYTE first = 0; DWORD_PTR logical = 0; BYTE efficiency = 0; };
+std::vector<PhysicalCore> PhysicalCores() {
+    std::vector<PhysicalCore> cores;
     DWORD_PTR process = 0, system = 0;
-    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || !process) return false;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || !process) return cores;
     DWORD bytes = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
-    if (!bytes) return false;
+    if (!bytes) return cores;
     std::vector<unsigned char> buffer(bytes);
     auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data());
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, info, &bytes)) return false;
-    std::vector<BYTE> firsts;
-    std::vector<DWORD_PTR> cores;               // each physical core's logical ones (the process may use)
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, info, &bytes)) return cores;
     for (DWORD at = 0; at < bytes;) {
         auto* entry = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + at);
         if (entry->Relationship == RelationProcessorCore && entry->Processor.GroupCount >= 1 &&
@@ -169,11 +173,35 @@ bool PreferPhysicalCore(int slot, int* chosen) {
             if (usable) {
                 BYTE first = 0;
                 while (!((usable >> first) & 1)) ++first;
-                firsts.push_back(first);
-                cores.push_back(usable);
+                cores.push_back(PhysicalCore{first, usable, entry->Processor.EfficiencyClass});
             }
         }
         at += entry->Size;
+    }
+    std::stable_sort(cores.begin(), cores.end(),
+                     [](const PhysicalCore& a, const PhysicalCore& b) { return a.efficiency > b.efficiency; });
+    return cores;
+}
+}  // namespace
+
+CoreKinds ProcessCoreKinds() {
+    CoreKinds k;
+    const std::vector<PhysicalCore> cores = PhysicalCores();
+    k.physical = int(cores.size());
+    for (std::size_t i = 0; i < cores.size(); ++i) {
+        if (i == 0 || cores[i].efficiency != cores[i - 1].efficiency) ++k.kinds;     // (sorted: kinds in runs)
+        if (cores[i].efficiency == cores[0].efficiency) ++k.strong;
+    }
+    return k;
+}
+
+bool PreferPhysicalCore(int slot, int* chosen) {
+    const std::vector<PhysicalCore> physical = PhysicalCores();
+    std::vector<BYTE> firsts;
+    std::vector<DWORD_PTR> cores;               // each physical core's logical ones (the process may use)
+    for (const PhysicalCore& c : physical) {
+        firsts.push_back(c.first);
+        cores.push_back(c.logical);
     }
     if (firsts.empty()) return false;
     // Fewer physical cores than the five busy threads: by load, the heaviest each a core of its own, the two lightest

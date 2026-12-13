@@ -6106,19 +6106,36 @@ void SetPaletteBakedDefault(bool on) {
     std::fprintf(stderr, "[gpu] palettes baked into the texels by default: %s\n", on ? "yes" : "no");
 }
 
+namespace {
+bool g_measuring = false;               // SetMeasuring
+}
+
+void SetMeasuring(bool on) {
+    g_measuring = on;
+    ApplyTextureFilteringSetting();
+}
+
 void ApplyTextureFilteringSetting() {
-#ifdef __ANDROID__
-    const char* automatic = "fast";         // a phone's GPU: the GS's filter in the shader is its per-pixel cost
-#else
-    const char* automatic = "accurate";
-#endif
+    // A MEASURED run (SetMeasuring: --frame-times, --gs-replay) filters ACCURATE whatever the setting says - the
+    // maintainer 2026-12-13: every measurement at the most load ("so schlecht wie möglich ... damit wir genügend luft
+    // nach oben haben"), never forgotten ("am besten irgendeine absicherung einbauen"). Only an explicit
+    // PS2HOST_TEXTURE_FILTERING=fast (a what-if, named in its script) gets FAST there.
+    // AUTO = FAST everywhere (the maintainer 2026-12-13: "da es keine visuellen nachteile hat nutzen wir in zukunft
+    // fast als standardoption"; was ACCURATE on the PC, FAST on Android only).
+    const char* automatic = "fast";
     std::string v = Setting("texture_filtering", "auto");
     if (v != "accurate" && v != "fast") v = automatic;
+    const char* e = std::getenv("PS2HOST_TEXTURE_FILTERING");
+    const bool named = e && (std::string(e) == "accurate" || std::string(e) == "fast");
     // PS2HOST_TEXTURE_FILTERING=accurate|fast (a measured run, the settings file aside).
-    if (const char* e = std::getenv("PS2HOST_TEXTURE_FILTERING"); e && (std::string(e) == "accurate" || std::string(e) == "fast"))
-        v = e;
+    if (named) v = e;
+    else if (g_measuring && v != "accurate") {
+        std::fprintf(stderr, "[measure] TEXTURE FILTERING ACCURATE in a measured run (the setting: %s)\n", v.c_str());
+        v = "accurate";
+    }
     ps2gpu::SetTextureFiltering(v == "fast" ? 1 : 0);
-    std::fprintf(stderr, "[gpu] texture filtering %s\n", v.c_str());
+    std::fprintf(stderr, "[gpu] texture filtering %s%s\n", v.c_str(),
+                 g_measuring ? (named ? " (measured run, PS2HOST_TEXTURE_FILTERING)" : " (measured run)") : "");
 }
 
 void PresentWaiting() {

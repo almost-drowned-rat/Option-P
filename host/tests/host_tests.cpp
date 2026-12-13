@@ -292,12 +292,12 @@ void DubLineOnlyWithASecondVoice() {
     ps2host::RunSetting("antialiasing", "smaa");
     if (aa >= 0) ps2host::ResetPcSetting(aa);
     Check(aa >= 0 && ps2host::Setting("antialiasing", "off") == "off", "ANTIALIASING back to off");
-    // CORE HINTS (the maintainer 2026-12-02: a switch, off by default): PERFORMANCE, at the next start; Windows only.
+    // CORE HINTS (the maintainer 2026-12-02: a switch; 2026-12-13: AUTO by default): PERFORMANCE, at the next start.
     int hints = 0;
     for (const auto& s : ps2host::PcSettings())
         if (s.label == "CORE HINTS") {
             ++hints;
-            Check(s.page == "PERFORMANCE" && s.restart && s.value == "OFF", "CORE HINTS: PERFORMANCE, restart, OFF");
+            Check(s.page == "PERFORMANCE" && s.restart && s.value == "AUTO", "CORE HINTS: PERFORMANCE, restart, AUTO");
         }
     // Every platform (the maintainer 2026-12-10: Linux and Android hold the thread to its core; L's fix 2026-12-13).
     Check(hints == 1, "a CORE HINTS line");

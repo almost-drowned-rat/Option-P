@@ -82,6 +82,12 @@ bool HoldToCores(std::uint64_t mask);
 // their number). `core`: the one chosen. Windows: a hint (the ideal processor), not a hold. Linux and Android: a hold
 // to the core's logical ones (no hint there), the strongest cores (big.LITTLE) first and stage 2 on the strongest.
 bool PreferPhysicalCore(int slot, int* core = nullptr);
+// The physical cores the process may use by strength (CORE HINTS' AUTO, the maintainer 2026-12-13): `physical` their
+// number, `kinds` how many different strengths among them (Windows: the EfficiencyClass - Intel's P and E cores;
+// Linux and Android: cpu_capacity - big.LITTLE - or Intel's hybrid split into cpu_core / cpu_atom), `strong` those of
+// the strongest kind. kinds > 1: a hybrid processor. All 0 where it cannot be had.
+struct CoreKinds { int physical = 0, kinds = 0, strong = 0; };
+CoreKinds ProcessCoreKinds();
 
 // ---- Files and the process.
 // The running executable's own path; its folder holds what belongs to it (the .pdb, an -sse4 build).

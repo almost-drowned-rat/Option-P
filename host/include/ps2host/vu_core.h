@@ -1024,6 +1024,17 @@ struct VuCoreT {
        - nothing else writes VI0 (SetVi leaves it out, Mtir copies it). */
     static PS2HOST_VU_INLINE void Next(u64& cycle) { ++cycle; }
 
+    /* A loop whose pass goes one of several ways (vurecomp.py's steady_arms: God of War II's clipping loop 0x0CD8,
+       P1 2026-12-13): PS2HOST_VU_STEADY_ARMS=0 runs its one-path steady function instead (as before), or none.
+       Outside the SSE gate: the generated dispatcher calls it on every build; on ARM (sse2neon) the steady
+       functions are empty, so the blocks run the loop (agent L 2026-12-13). */
+    static bool SteadyArmsOn() {
+        static const bool on = [] {
+            const char* e = std::getenv("PS2HOST_VU_STEADY_ARMS");
+            return !(e && *e == '0');
+        }();
+        return on;
+    }
 #if PS2RT_VU_SSE && !PS2RT_VU_SSE2NEON
     // ------------------------------------------------------------ steady loops
     /* A loop's passes after the first as one (vurecomp.py's steady_loops; VU FLOAT fast only): the pass found
@@ -1107,15 +1118,6 @@ struct VuCoreT {
     static bool SteadyGuardsOn() {
         static const bool on = [] {
             const char* e = std::getenv("PS2HOST_VU_STEADY_GUARDS");
-            return !(e && *e == '0');
-        }();
-        return on;
-    }
-    /* A loop whose pass goes one of several ways (vurecomp.py's steady_arms: God of War II's clipping loop 0x0CD8,
-       P1 2026-12-13): PS2HOST_VU_STEADY_ARMS=0 runs its one-path steady function instead (as before), or none. */
-    static bool SteadyArmsOn() {
-        static const bool on = [] {
-            const char* e = std::getenv("PS2HOST_VU_STEADY_ARMS");
             return !(e && *e == '0');
         }();
         return on;

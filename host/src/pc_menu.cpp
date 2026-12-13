@@ -139,7 +139,8 @@ const std::vector<Choice>& Choices() {
          "Textures seen at a flat angle stay sharp.", kPost},
         // TEXTURE FILTERING (the maintainer 2026-11-23: on RENDERING, beside the shader lines): ACCURATE the
         // GS's own filter in the shader, bit for bit; FAST the GPU's sampler where it gives the GS's result (less
-        // GPU time, not bit-exact); AUTO FAST on Android, ACCURATE elsewhere. At once (ApplyTextureFilteringSetting).
+        // GPU time, not bit-exact); AUTO FAST (everywhere since 2026-12-13, the maintainer: no visible drawback; was
+        // ACCURATE on the PC). At once (ApplyTextureFilteringSetting).
         {"Texture filtering", {"accurate", "fast", "auto"}, {"Accurate", "Fast", "Auto"},
          [] {
              const std::string v = Setting("texture_filtering", "auto");
@@ -210,16 +211,22 @@ const std::vector<Choice>& Choices() {
          [](const std::string& v) { SetOverlayPart("speed", v == "on"); },
          "GAME SPEED", {"OFF", "ON"}, "The game's own speed in a corner: 100 % as on the console, below it slowed.",
          kRate},
-        // CORE HINTS (the maintainer 2026-12-02: a switch, off by default): the busy threads - EE, GS, VIF1's worker,
+        // CORE HINTS (the maintainer 2026-12-02: a switch, off then): the busy threads - EE, GS, VIF1's worker,
         // the renderer's - each ask for a physical core of their own (HintCore), so that two do not share one core's
         // two logical ones (God of War II at 120 Hz on 4 cores / 8 threads: 58.4 -> 62.2 pictures a second). Taken
         // at the next start (RESTART NEEDED). Windows: a hint (ideal processor); Linux and Android: the thread held
         // to its physical core (the maintainer 2026-12-10, for the Deck and weaker machines: PreferPhysicalCore).
-        {"Core hints", {"off", "on"}, {"Off", "On"},
-         [] { return OnOff(SettingOn("core_hints", false)); },
-         [](const std::string& v) { SetSettingOn("core_hints", v == "on"); },
-         "CORE HINTS", {"OFF", "ON"},
-         "The busy threads each ask for a CPU core of their own. Can help on 4 cores / 8 threads. At the next start.",
+        // AUTO (the default, the maintainer 2026-12-13: "die auto konfiguration für big.little architekturen"): on
+        // where the cores are not all alike (big.LITTLE, Intel's P / E cores) or fewer than five (HintCore decides).
+        {"Core hints", {"auto", "off", "on"}, {"Auto", "Off", "On"},
+         [] {
+             const std::string v = Setting("core_hints", "auto");
+             return v == "on" || v == "off" ? v : std::string("auto");
+         },
+         [](const std::string& v) { SetSetting("core_hints", v); },
+         "CORE HINTS", {"AUTO", "OFF", "ON"},
+         "The busy threads each ask for a CPU core of their own, the strongest first. AUTO: on with cores of "
+         "different strength (big.LITTLE, P / E cores) or fewer than 5. At the next start.",
          kRate},
         // SHADER COMPILE (4b, option-c's four): while a kind of draw's pipeline is made - OFF the frame waits for
         // it, SKIP the draw is left out, WAIT the frame waits up to 2.5 ms then leaves it out, HYBRID the whole
@@ -309,11 +316,12 @@ std::string DefaultValue(const std::string& label) {
     if (label == "Upscaling") return "linear";
     if (label == "Shader compile") return "hybrid";
     if (label == "Shader notice" || label == "V-sync") return "on";     // V-sync on by default (the maintainer 2026-12-08)
-    if (label == "Texture filtering") return "auto";
+    if (label == "Texture filtering" || label == "Core hints") return "auto";
     if (label == "Language" || label == "Dub") return "en";
     if (label == "Button icons") return "auto";
     if (label == "Cutscene aspect") return "screen";
-    // CUTSCENE ENHANCEMENT: off, unless the port names its own default (God of War II: on - SetSettingDefault).
+    // CUTSCENE ENHANCEMENT: off (the maintainer 2026-12-13: of the options only V-SYNC is on by default), unless a
+    // port names its own default (SetSettingDefault).
     if (label == "Cutscene enhancement") return SettingDefault("cutscene_enhancement", "off");
     return "";
 }
@@ -668,8 +676,10 @@ std::vector<HostDevice> ControlsDevices() {
 bind::Kind KindOf(const HostDevice& d) { return d.id == kKeyboardDevice ? bind::Kind::kKeyboard : bind::Kind::kPad; }
 
 const char* const kInputNames[bind::kControls] = {
-    "Select", "L3", "R3", "Start", "Up", "Right", "Down", "Left", "L2", "R2", "L1", "R1",
-    "Triangle", "Circle", "Cross", "Square", "Stick left", "Stick right", "Stick up", "Stick down",
+    // (The d-pad's four named as such, and L-stick beside R-stick: one naming - the maintainer 2026-12-13, was
+    // "Up" ..., "Stick left" ...)
+    "Select", "L3", "R3", "Start", "D-pad up", "D-pad right", "D-pad down", "D-pad left", "L2", "R2", "L1", "R1",
+    "Triangle", "Circle", "Cross", "Square", "L-stick left", "L-stick right", "L-stick up", "L-stick down",
     "R-stick left", "R-stick right", "R-stick up", "R-stick down", "Dodge (hold)"};
 
 // A source as the player knows it: the key's name, the button's (the controller's own: an Xbox pad's A for the
