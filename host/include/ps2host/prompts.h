@@ -19,6 +19,7 @@
 #define PS2HOST_PROMPTS_H
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -115,6 +116,12 @@ struct SymbolColour {
    points, 0x141414 - not concentric with the symbol): such draws touching a symbol are dropped too and taken into
    its place, so the icon is centred on the base and `scale` is of the base; -1 none. */
 void SetSymbolColours(const std::vector<SymbolColour>& colours, float scale = 1.25f, std::int32_t base_rgb = -1);
+/* A port's veto on colour symbols (P1 2026-12-13: God of War II's rage helmet fill sweeps through the Circle colours
+   and was taken as Circle once small): asked with a colour match's rectangle (GS pixels, after XYOFFSET) before it
+   is taken; true = not a symbol (drawn as the game drew it). Only colour matches - textured templates untouched. Empty
+   (the default): none - every match taken as before. SymbolVetoed: the bridge's question. */
+void SetSymbolVeto(std::function<bool(float lx, float ly, float hx, float hy)> veto);
+bool SymbolVetoed(float lx, float ly, float hx, float hy);
 /* More bases (P1 2026-12-09: God of War II's scrolls put a TEXTURED stone disc, vertex colour 0x535353, under their
    symbols): each a colour (+-6), `textured` whether a textured draw of that vertex colour counts too - dropped and
    taken in as base_rgb's. Replaces the list (base_rgb stays one of them). */

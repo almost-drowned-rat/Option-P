@@ -2079,6 +2079,8 @@ int SymbolOf(const gs::Gs::DrawCall& call, float* lx, float* ly, float* hx, floa
     // taken as a symbol - the water effect gone, a huge icon over the picture): a symbol, its base or edge is a
     // small thing (8-15 GS pixels, discs up to ~45); a draw larger than 40 either way is the game's picture.
     if (input != -1 && (*hx - *lx > 40 || *hy - *ly > 40)) input = -1;
+    // A port's veto on a colour match (prompts::SetSymbolVeto - God of War II's rage helmet fill, P1 2026-12-13).
+    if (input >= 0 && prompts::SymbolVetoed(*lx, *ly, *hx, *hy)) input = -1;
     if (input == -2) {                      // black: only inside (a little around) a symbol of the frame before -
         // its box within 8 of the place, or over it with its centre within 6 (God of War II's POWER-UP INFO: the
         // symbol's shadow, 0C0C0C, reaches 6 lines below it - P1's replay of his capture, 2026-12-09). Dropped

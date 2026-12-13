@@ -68,11 +68,12 @@ const std::vector<Choice>& Choices() {
     // game speed), textures,
     // language (no boot animation line for the PS2 ports: boot_video.h, hidden). Rows() puts the pages' rows in.
     static const std::vector<Choice> choices = {
-        {"Display mode", {"windowed", "fullscreen", "borderless"}, {"Windowed", "Fullscreen", "Borderless"},
+        // In the order WINDOWED, BORDERLESS, FULLSCREEN (the maintainer 2026-12-13, Option P and Option C alike).
+        {"Display mode", {"windowed", "borderless", "fullscreen"}, {"Windowed", "Borderless", "Fullscreen"},
          [] { return WindowDisplayMode(); },
          [](const std::string& v) { SetWindowDisplayMode(v); },
-         "DISPLAY MODE", {"WINDOWED", "FULLSCREEN", "BORDERLESS"},
-         "A window, the whole screen, or borderless (the desktop as it is)."},
+         "DISPLAY MODE", {"WINDOWED", "BORDERLESS", "FULLSCREEN"},
+         "A window, borderless (the desktop as it is), or the whole screen."},
         // RENDER RESOLUTION (the ports' rule, as Orta's): the resolution alone ("896X784"), its values the
         // bridge's (1.00x-5.00x in quarter steps at 4:3, the standard line counts wider; StepRenderScale) - no
         // list here, the ends stop and a step the device cannot hold is refused.

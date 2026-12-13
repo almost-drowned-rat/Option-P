@@ -121,10 +121,14 @@ def resolve_vu(game) -> int:
                 words = []
                 for piece in pieces.split(","):
                     name, rest = piece.rsplit("+", 1)
-                    offset, pairs = rest.split("*")
                     if name not in blobs:
                         with open(game.path(name), "rb") as blob:
                             blobs[name] = blob.read()
+                    if "/" in rest:         # file+OFFSET/N: N single words (a pair the game patched in memory)
+                        offset, count = rest.split("/")
+                        words += struct.unpack_from("<%dI" % int(count), blobs[name], int(offset, 16))
+                        continue
+                    offset, pairs = rest.split("*")
                     offset, pairs = int(offset, 16), int(pairs)
                     words += struct.unpack_from("<%dI" % (2 * pairs), blobs[name], offset)
                 runs.append(base + ":" + ",".join("%X" % w for w in words))

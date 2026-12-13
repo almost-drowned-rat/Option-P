@@ -966,6 +966,14 @@ void RecompOptionsPagesNavigate() {
               std::string(options::PageName(options::kOptionP)) == "OPTION-P",
           "symbols replaced: OPTION-P with BUTTON ICONS (AUTO)");
     ps2host::prompts::SetSymbolColours({});
+    // A port's veto (SetSymbolVeto, P1 2026-12-13): none set = never vetoed; set = only its rectangle; cleared again.
+    using ps2host::prompts::SymbolVetoed;
+    Check(!SymbolVetoed(420, 400, 450, 430), "symbol veto: none set, nothing vetoed");
+    ps2host::prompts::SetSymbolVeto([](float lx, float ly, float, float) { return lx >= 380 && ly >= 370; });
+    Check(SymbolVetoed(420, 400, 450, 430) && !SymbolVetoed(200, 200, 230, 230) && !SymbolVetoed(420, 100, 450, 130),
+          "symbol veto: the quad in its corner vetoed, the same quad elsewhere a symbol");
+    ps2host::prompts::SetSymbolVeto(nullptr);
+    Check(!SymbolVetoed(420, 400, 450, 430), "symbol veto: cleared, nothing vetoed");
 }
 
 // The guest's blank rate (GuestHz): NTSC's virtual-clock grid exactly by default and for 59.94, a port's 120 Hz

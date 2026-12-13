@@ -69,10 +69,25 @@ def disc_files(game) -> list:
     return [f.replace("\\", "/") for f in files]
 
 
+def _find_word(word: bytes, blobs: dict):
+    """A 4-byte word at a 4-aligned place of a file: (file, offset), or None."""
+    for name, blob in blobs.items():
+        k = blob.find(word)
+        while k >= 0:
+            if k % 4 == 0:
+                return name, k
+            k = blob.find(word, k + 1)
+    return None
+
+
 def _find_pieces(data: bytes, blobs: dict):
-    """data as pieces of whole pairs found in the files: [(file, offset, pairs)], longest first; None if a part
-    is on no file."""
-    out, at = [], 0
+    """data as pieces found in the files: [(file, offset, pairs)] of whole pairs, longest first; a pair found
+    nowhere whole goes as its two words, each from wherever the disc has it ((file, offset, -1): one word) - a
+    program the game patched in memory before the upload (God of War II writes a LOI constant that is elsewhere
+    on its disc, 2026-12-13). At most four such words a run (a few patched constants, never a program pieced
+    together from scattered words). None if a word is on no file, or more are needed."""
+    max_words = 4
+    out, at, words = [], 0, 0
     while at < len(data):
         best = None
         for n in range(len(data) - at, 0, -8):
@@ -84,11 +99,24 @@ def _find_pieces(data: bytes, blobs: dict):
                     break
             if best:
                 break
-        if not best:
-            return None
-        out.append(best)
-        at += best[2] * 8
+        if best:
+            out.append(best)
+            at += best[2] * 8
+            continue
+        for half in (0, 4):
+            word = _find_word(data[at + half:at + half + 4], blobs)
+            words += 1
+            if word is None or words > max_words:
+                return None
+            out.append((word[0], word[1], -1))
+        at += 8
     return out
+
+
+def _piece_text(piece) -> str:
+    """A piece as vu_refs.txt writes it: file+OFFSET*pairs, or file+OFFSET/1 for one word."""
+    name, offset, count = piece
+    return "%s+%X/1" % (name, offset) if count < 0 else "%s+%X*%d" % (name, offset, count)
 
 
 def vu_refs(game, manifest: str, target: str) -> int:
@@ -123,7 +151,7 @@ def vu_refs(game, manifest: str, target: str) -> int:
                     else:
                         missing.append("%s %s at %s" % (parts[0], parts[1], base))
                     break
-                runs.append(base + ":" + ",".join("%s+%X*%d" % p for p in pieces))
+                runs.append(base + ":" + ",".join(_piece_text(p) for p in pieces))
             else:
                 lines.append("%s %s %s" % (parts[0], parts[1], ";".join(runs)))
     if missing:

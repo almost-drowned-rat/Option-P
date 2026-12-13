@@ -626,6 +626,28 @@ void SetSymbolColours(const std::vector<SymbolColour>& colours, float scale, std
     g_generation.fetch_add(1, std::memory_order_relaxed);      // (the bridge's copy of the table: taken again)
 }
 
+namespace {
+std::mutex g_veto_lock;
+std::shared_ptr<const std::function<bool(float, float, float, float)>> g_veto;
+std::atomic<bool> g_veto_set{false};     // (the bridge asks without the lock while none is set - today's path)
+}  // namespace
+
+void SetSymbolVeto(std::function<bool(float lx, float ly, float hx, float hy)> veto) {
+    std::lock_guard<std::mutex> hold(g_veto_lock);
+    g_veto = veto ? std::make_shared<const std::function<bool(float, float, float, float)>>(std::move(veto)) : nullptr;
+    g_veto_set.store(g_veto != nullptr, std::memory_order_release);
+}
+
+bool SymbolVetoed(float lx, float ly, float hx, float hy) {
+    if (!g_veto_set.load(std::memory_order_acquire)) return false;
+    std::shared_ptr<const std::function<bool(float, float, float, float)>> veto;
+    {
+        std::lock_guard<std::mutex> hold(g_veto_lock);
+        veto = g_veto;
+    }
+    return veto && (*veto)(lx, ly, hx, hy);
+}
+
 bool SymbolsWanted() {
     return g_symbol_inputs.load(std::memory_order_relaxed) != 0 ||
            g_colour_tint_inputs.load(std::memory_order_relaxed) != 0;
