@@ -690,7 +690,8 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
     const char* const* extensions = SDL_Vulkan_GetInstanceExtensions(&count);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = title;
-    app.apiVersion = VK_API_VERSION_1_3;      // the GS renderer draws on this device too
+    const std::uint32_t instance_api = VkFloorInstanceApi();      // the GS renderer draws on this device too:
+    app.apiVersion = instance_api;                                 // the Vulkan floor (gpu_internal.h)
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = count;
@@ -711,7 +712,17 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
     std::vector<VkPhysicalDevice> list(gpus);
     vkEnumeratePhysicalDevices(instance_, &gpus, list.data());
     int best = -1;
+    int path = 0;
+    std::string lacks;
     for (VkPhysicalDevice candidate : list) {
+        std::string missing;
+        const int candidate_path = VkFloorPath(candidate, instance_api, &missing);
+        if (!candidate_path) {
+            VkPhysicalDeviceProperties p;
+            vkGetPhysicalDeviceProperties(candidate, &p);
+            if (lacks.empty()) lacks = std::string(p.deviceName) + ": no " + missing;
+            continue;
+        }
         std::uint32_t families = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(candidate, &families, nullptr);
         std::vector<VkQueueFamilyProperties> props(families);
@@ -727,14 +738,17 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
                 best = score;
                 gpu_ = candidate;
                 family_ = f;
+                path = candidate_path;
             }
             break;
         }
     }
     if (!gpu_) {
-        error_ = "no Vulkan device can draw and present to the window";
+        error_ = lacks.empty() ? "no Vulkan device can draw and present to the window"
+                               : "no Vulkan 1.3 (or 1.1 + extensions) device can draw to the window - " + lacks;
         return false;
     }
+    const std::uint32_t device_api = VkFloorDeviceApi(gpu_, instance_api);
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(gpu_, &p);
     char text[320];
@@ -754,23 +768,20 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
     VkPhysicalDeviceFeatures supported;
     vkGetPhysicalDeviceFeatures(gpu_, &supported);
     dual_source_ = supported.dualSrcBlend == VK_TRUE;
-    VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    v13.dynamicRendering = VK_TRUE;
-    v13.synchronization2 = VK_TRUE;
-    v13.shaderDemoteToHelperInvocation = VK_TRUE;      // the shaders' discard (gpu.cpp)
+    VkFloorChain chain(path, device_api, &device_extensions);      // 1.3's features, or the extensions' (gpu_internal.h)
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     features.features.dualSrcBlend = supported.dualSrcBlend;
     features.features.logicOp = supported.logicOp;
     features.features.textureCompressionBC = supported.textureCompressionBC;     // texture packs' DDS
     features.features.samplerAnisotropy = supported.samplerAnisotropy;           // TEXTURE FILTERING FAST
-    features.pNext = &v13;
+    features.pNext = chain.head;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT f3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     const bool dynamic_blend = OfferDynamicBlend(gpu_, &f3, &device_extensions);
-    if (dynamic_blend) v13.pNext = &f3;
+    if (dynamic_blend) chain.Add(&f3, &f3.pNext);
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR stats{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     const bool pipeline_stats = OfferPipelineStats(gpu_, &stats, &device_extensions);
-    if (pipeline_stats) stats.pNext = v13.pNext, v13.pNext = &stats;
+    if (pipeline_stats) chain.Add(&stats, &stats.pNext);
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &features;
     dci.queueCreateInfoCount = 1;
@@ -778,6 +789,7 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
     dci.enabledExtensionCount = std::uint32_t(device_extensions.size());
     dci.ppEnabledExtensionNames = device_extensions.data();
     if (!Check(vkCreateDevice(gpu_, &dci, nullptr, &device_), "vkCreateDevice")) return false;
+    VkFloorUse(path, device_api);
     g_dynamic_blend = dynamic_blend;
     g_pipeline_stats = pipeline_stats;
     // Device functions stay the loader's: see gpu.cpp.
@@ -1249,7 +1261,7 @@ bool VulkanDisplay::EnsurePost(std::uint32_t width, std::uint32_t height, std::u
         if (!Check(vkCreatePipelineLayout(device_, &pli, nullptr, &post_layout_), "FXAA pipeline layout"))
             return false;
         const struct { const std::uint32_t* code; std::size_t bytes; VkPipeline* pipeline; } shaders[1] = {
-            {spirv_fxaa_comp, sizeof spirv_fxaa_comp, &fxaa_pipeline_},
+            {spirv_fxaa_comp, spv_bytes_fxaa_comp, &fxaa_pipeline_},
         };
         for (const auto& shader : shaders) {
             VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -1431,8 +1443,8 @@ bool VulkanDisplay::EnsureFsr(std::uint32_t width, std::uint32_t height, std::ui
         pli.pPushConstantRanges = &params;
         if (!Check(vkCreatePipelineLayout(device_, &pli, nullptr, &fsr_layout_), "FSR pipeline layout")) return false;
         const struct { const std::uint32_t* code; std::size_t bytes; } shaders[3] = {
-            {spirv_fsr_easu_comp, sizeof spirv_fsr_easu_comp}, {spirv_fsr_rcas_comp, sizeof spirv_fsr_rcas_comp},
-            {spirv_downsample_comp, sizeof spirv_downsample_comp}};
+            {spirv_fsr_easu_comp, spv_bytes_fsr_easu_comp}, {spirv_fsr_rcas_comp, spv_bytes_fsr_rcas_comp},
+            {spirv_downsample_comp, spv_bytes_downsample_comp}};
         for (int i = 0; i < 3; ++i) {
             VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             smi.codeSize = shaders[i].bytes;
@@ -1650,7 +1662,7 @@ bool VulkanDisplay::EnsureBloom(std::uint32_t width, std::uint32_t height) {
         if (!Check(vkCreatePipelineLayout(device_, &pli, nullptr, &bloom_layout_), "bloom pipeline layout"))
             return false;
         VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smi.codeSize = sizeof spirv_bloom_comp;
+        smi.codeSize = spv_bytes_bloom_comp;
         smi.pCode = spirv_bloom_comp;
         VkShaderModule module = VK_NULL_HANDLE;
         if (!Check(vkCreateShaderModule(device_, &smi, nullptr, &module), "bloom shader")) return false;
@@ -1972,7 +1984,7 @@ bool VulkanDisplay::RecordLabel(VkImage source, std::uint32_t& width, std::uint3
         pli.pPushConstantRanges = &params;
         if (!Check(vkCreatePipelineLayout(device_, &pli, nullptr, &label_layout_), "label pipeline layout")) return false;
         VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smi.codeSize = sizeof spirv_label_comp;
+        smi.codeSize = spv_bytes_label_comp;
         smi.pCode = spirv_label_comp;
         VkShaderModule module = VK_NULL_HANDLE;
         if (!Check(vkCreateShaderModule(device_, &smi, nullptr, &module), "label shader")) return false;
@@ -2221,10 +2233,10 @@ bool VulkanDisplay::EnsureSmaa(std::uint32_t width, std::uint32_t height) {
         smaa_rg8_ = (rg8.optimalTilingFeatures & need) == need;
         struct Code { const std::uint32_t* code; std::size_t bytes; };
         const Code shaders[3] = {
-            smaa_rg8_ ? Code{spirv_smaa_edges_rg8, sizeof spirv_smaa_edges_rg8}
-                      : Code{spirv_smaa_edges_comp, sizeof spirv_smaa_edges_comp},
-            {spirv_smaa_weights_comp, sizeof spirv_smaa_weights_comp},
-            {spirv_smaa_blend_comp, sizeof spirv_smaa_blend_comp},
+            smaa_rg8_ ? Code{spirv_smaa_edges_rg8, spv_bytes_smaa_edges_rg8}
+                      : Code{spirv_smaa_edges_comp, spv_bytes_smaa_edges_comp},
+            {spirv_smaa_weights_comp, spv_bytes_smaa_weights_comp},
+            {spirv_smaa_blend_comp, spv_bytes_smaa_blend_comp},
         };
         for (int i = 0; i < 3; ++i) {
             VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};

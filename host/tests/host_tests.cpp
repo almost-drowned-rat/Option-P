@@ -235,6 +235,27 @@ void DiscFindsFilesByPath() {
           "the image's own sector again after ClearMaps");
 }
 
+// WideAspect kept between setting changes (SettingsGeneration, P1 2026-12-13): every change of ASPECT RATIO is seen
+// at once, by any of the ways a setting changes, and without a widescreen hook the picture stays 4:3.
+void WideAspectFollowsTheSetting() {
+    const auto near = [](float a, float b) { return a > b - 0.001f && a < b + 0.001f; };
+    ps2host::SetWidescreen(nullptr);
+    ps2host::RunSetting("aspect", "16:9");
+    Check(near(ps2host::WideAspect(), 4.0f / 3.0f), "no widescreen hook: 4:3");
+    ps2host::SetWidescreen([] { return true; });
+    Check(near(ps2host::WideAspect(), 16.0f / 9.0f), "the hook set: 16:9");
+    Check(near(ps2host::WideAspect(), 16.0f / 9.0f), "asked again: still 16:9 (kept)");
+    ps2host::RunSetting("aspect", "16:10");
+    Check(near(ps2host::WideAspect(), 16.0f / 10.0f), "RunSetting 16:10 seen at once");
+    ps2host::SessionSetting("aspect", "4:3");
+    Check(near(ps2host::WideAspect(), 4.0f / 3.0f), "a session's 4:3 seen at once");
+    ps2host::ClearSessionSettings();
+    Check(near(ps2host::WideAspect(), 16.0f / 10.0f), "the session cleared: 16:10 again");
+    ps2host::SetWidescreen(nullptr);
+    Check(near(ps2host::WideAspect(), 4.0f / 3.0f), "the hook taken away: 4:3");
+    ps2host::RunSetting("aspect", "4:3");
+}
+
 // The DUB line (M9): only when the port has a second voice to play now (ZOE: the Japanese disc set), only its voices.
 void DubLineOnlyWithASecondVoice() {
     auto at = [] {
@@ -278,11 +299,8 @@ void DubLineOnlyWithASecondVoice() {
             ++hints;
             Check(s.page == "PERFORMANCE" && s.restart && s.value == "OFF", "CORE HINTS: PERFORMANCE, restart, OFF");
         }
-#if defined(_WIN32)
-    Check(hints == 1, "a CORE HINTS line on Windows");
-#else
-    Check(hints == 0, "no CORE HINTS line without a hint");
-#endif
+    // Every platform (the maintainer 2026-12-10: Linux and Android hold the thread to its core; L's fix 2026-12-13).
+    Check(hints == 1, "a CORE HINTS line");
     ps2host::SetDubs({}, nullptr);
     ps2host::RunSetting("disc_ja", "");
     ps2host::RunSetting("dub", "");
@@ -3640,6 +3658,7 @@ int main() {
     Kseg1ReachesDeviceRegisters();
     DiscFindsFilesByPath();
     DubLineOnlyWithASecondVoice();
+    WideAspectFollowsTheSetting();
     GameTextsDrawWhereAsked();
     WideWritesReachEveryWordsHook();
     VifSkipsDataAndAppliesMaskPath3();

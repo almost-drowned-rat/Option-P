@@ -326,6 +326,13 @@ int GsReplay(const std::string& file, const std::string& out) {
         renderer_started = ps2gpu::RendererBusyNanoseconds();
 #endif
         GpuDecodeCounts(decodes_started);
+#if PS2HOST_VULKAN
+        // PS2HOST_GPU_COUNT: the timed passes' command counts (RendererCounters' deltas) - from here.
+        if (gpu && std::getenv("PS2HOST_GPU_COUNT")) {
+            if (g.on_memory) g.on_memory(0, 1, false);     // (the first pass's recording done first)
+            ps2gpu::RendererCounters();
+        }
+#endif
     }
     if (pass++ >= repeat) break;
     timing = true;
@@ -350,6 +357,9 @@ int GsReplay(const std::string& file, const std::string& out) {
             if (const u64 busy = ps2gpu::RendererBusyNanoseconds())
                 std::fprintf(stderr, "gs-replay: renderer thread %.2f ms busy a pass\n",
                              double(busy - renderer_started) / 1e6 / repeat);
+            if (std::getenv("PS2HOST_GPU_COUNT"))
+                std::fprintf(stderr, "gs-replay: counts of the %d timed passes (%d pictures each): %s\n", repeat,
+                             pictures, ps2gpu::RendererCounters().c_str());
 #endif
             // The texture decodes of the timed passes (the first pass's are each texture's first).
             u64 now[4] = {};

@@ -1,0 +1,86 @@
+# One shader, two SPIR-V modules (the Vulkan floor, the maintainer 2026-12-13: 1.3 core, or 1.1 / 1.2 with extensions):
+# called as glslang would be - cmake -DPS2GPU_GLSLANG_EXE=<glslang> -P spirv_pair.cmake -- -V --target-env vulkan1.3
+# [defines] --vn spirv_<name> [-I...] -o <out.h> <source> - it runs glslang twice: as asked (vulkan1.3, SPIR-V 1.6, the
+# array spirv13_<name>) and for Vulkan 1.1 (SPIR-V 1.3, spirv11_<name>: a discard is OpKill there, not 1.3's demote to
+# a helper), and writes <out.h> with both arrays and two names the renderer's code uses as before:
+#   spirv_<name>      the module for the device in use (ps2gpu_vk11: the 1.1 / 1.2 path)
+#   spv_bytes_<name>  its size in bytes (what "sizeof spirv_<name>" was)
+set(args)
+set(after_dashes OFF)
+foreach(i RANGE ${CMAKE_ARGC})
+    if(i EQUAL CMAKE_ARGC)
+        break()
+    endif()
+    if(after_dashes)
+        list(APPEND args "${CMAKE_ARGV${i}}")
+    elseif("${CMAKE_ARGV${i}}" STREQUAL "--")
+        set(after_dashes ON)
+    endif()
+endforeach()
+
+set(name "")
+set(out "")
+set(next "")
+foreach(a IN LISTS args)
+    if(next STREQUAL "vn")
+        string(REGEX REPLACE "^spirv_" "" name "${a}")
+    elseif(next STREQUAL "o")
+        set(out "${a}")
+    endif()
+    set(next "")
+    if(a STREQUAL "--vn")
+        set(next "vn")
+    elseif(a STREQUAL "-o")
+        set(next "o")
+    endif()
+endforeach()
+if(name STREQUAL "" OR out STREQUAL "")
+    message(FATAL_ERROR "spirv_pair.cmake: no --vn spirv_<name> or -o <out> in: ${args}")
+endif()
+
+foreach(version 13 11)
+    set(run)
+    set(next "")
+    foreach(a IN LISTS args)
+        if(next STREQUAL "env")
+            if(version STREQUAL "13")
+                list(APPEND run "${a}")
+            else()
+                list(APPEND run "vulkan1.1")
+            endif()
+        elseif(next STREQUAL "vn")
+            list(APPEND run "spirv${version}_${name}")
+        elseif(next STREQUAL "o")
+            list(APPEND run "${out}.${version}")
+        else()
+            list(APPEND run "${a}")
+        endif()
+        set(next "")
+        if(a STREQUAL "--target-env")
+            set(next "env")
+        elseif(a STREQUAL "--vn")
+            set(next "vn")
+        elseif(a STREQUAL "-o")
+            set(next "o")
+        endif()
+    endforeach()
+    execute_process(COMMAND "${PS2GPU_GLSLANG_EXE}" ${run} RESULT_VARIABLE result)
+    if(NOT result EQUAL 0)
+        message(FATAL_ERROR "glslang (Vulkan 1.${version}) failed for ${name}: ${result}")
+    endif()
+    file(READ "${out}.${version}" text_${version})
+    file(REMOVE "${out}.${version}")
+endforeach()
+
+file(WRITE "${out}.tmp"
+"// Made by gpu/cmake/spirv_pair.cmake: the shader for Vulkan 1.3 and for Vulkan 1.1 / 1.2 with extensions.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+extern bool ps2gpu_vk11;
+${text_13}
+${text_11}
+#define spirv_${name} (ps2gpu_vk11 ? spirv11_${name} : spirv13_${name})
+#define spv_bytes_${name} (ps2gpu_vk11 ? sizeof spirv11_${name} : sizeof spirv13_${name})
+")
+file(RENAME "${out}.tmp" "${out}")

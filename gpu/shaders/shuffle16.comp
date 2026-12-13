@@ -416,6 +416,14 @@ void main() {
         StoreTarget(at, value);
         return;
     }
+    // flags 32768 (with 1024, gs_renderer.cpp's SwapOf): every word of the dispatch's rectangle swapped - its halves,
+    // as below, without working out which are covered.
+    if ((p.flags & 32768u) != 0u) {
+        const uint word = LoadTarget(at);
+        const uint lo = word & 0xFFFFu, hi = word >> 16u;
+        StoreTarget(at, Written(lo, hi) | (Written(hi, lo) << 16u));
+        return;
+    }
     const uvec2 pixel = ScaleBackFast(uvec2(at), sq), sub = uvec2(at) - ScaleEdge(pixel, sq);
     uint value = LoadTarget(at);
     // flags 1024 (gs_renderer.cpp's FuseShuffles): a 32-bit target whose word's half the sprites cover takes the other

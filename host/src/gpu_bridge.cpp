@@ -3769,6 +3769,21 @@ bool Shuffle(Bridge& s, const gs::Gs::DrawCall& call, const gs::Context& c, u32 
                                  (unsigned long long)o.drawn_serial, o.stale ? " STALE" : "",
                                  o.gpu_newer ? " newer" : "", unsigned(o.dirty_begin), unsigned(o.dirty_end));
         }
+        // The blocks the sprites' texels lie in (Z16: a page 64 x 64; whole page rows of the texture), not the whole
+        // depth buffer: God of War II's comb reads its Z buffer's top 448 rows, and a target drawn over the blocks
+        // just past them (E8/8/01 at 1D00, the depth buffer's lower half) made the frame's first comb sprite go through
+        // a 16-bit image of the picture - its CT32 -> CT16 and CT16 -> CT32 conversions, 14 % of the GPU at 4x (P,
+        // 12-13, his PCSX2 fight dump). PS2HOST_GPU_Z16_READ_BLOCKS=0: the whole depth buffer, as before.
+        static const bool read_blocks = [] {
+            const char* e = std::getenv("PS2HOST_GPU_Z16_READ_BLOCKS");
+            return !(e && *e == '0');
+        }();
+        u32 read_begin = depth->begin, read_end = depth->full_end;
+        if (read_blocks) {
+            const u32 ty0 = u32(qy0 + dv), ty1 = u32(qy1 + dv);         // (inside the texture: checked above)
+            read_begin = std::max(read_begin, tbp + ty0 / 64 * tbw * 32);
+            read_end = std::min(read_end, tbp + (ty1 + 63) / 64 * tbw * 32);
+        }
         Owned* newer_colour = nullptr;
         for (auto& [k, o] : s.owned) {
             if (&o == depth || !o.width) continue;
@@ -3778,7 +3793,7 @@ bool Shuffle(Bridge& s, const gs::Gs::DrawCall& call, const gs::Context& c, u32 
                 if (!newer_colour || o.drawn_serial > newer_colour->drawn_serial) newer_colour = &o;
                 continue;
             }
-            if (o.gpu_newer && o.dirty_begin < depth->full_end && depth->begin < o.dirty_end) {
+            if (o.gpu_newer && o.dirty_begin < read_end && read_begin < o.dirty_end) {
                 if (say)
                     std::fprintf(stderr, "[gpu]   -> drawn as it is (%s %X/%u/%02X newer over the blocks)\n",
                                  o.depth ? "Z" : "C", unsigned(o.fbp), unsigned(o.fbw), unsigned(o.psm));

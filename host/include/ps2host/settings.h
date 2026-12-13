@@ -8,6 +8,7 @@
 #ifndef PS2HOST_SETTINGS_H
 #define PS2HOST_SETTINGS_H
 
+#include <cstdint>
 #include <string>
 
 namespace ps2host {
@@ -35,6 +36,11 @@ void RunSetting(const std::string& key, const std::string& value);
    until ClearSessionSettings. */
 void SessionSetting(const std::string& key, const std::string& value);
 void ClearSessionSettings();
+/* Counts every change of what Setting can give (a load, a set, a default, a session value): a value worked out
+   from settings and wanted often - on a hot path - is kept and worked out again only when this has moved
+   (window.cpp's SettingAspect: God of War II's UI filter asked it every PATH1 kick, its mutex and map lookups 2 %
+   of the VIF1 worker in a fight - P1's sample 2026-12-13). */
+std::uint64_t SettingsGeneration();
 /* All of them in one log line ("[settings] <file>: key=value ..."), as a run starts; SetSetting logs each change. */
 void LogSettings();
 

@@ -9,6 +9,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -133,7 +134,9 @@ std::function<bool()> g_engine_cutscene;    // SetEngineCutscene's: an in-engine
    screen's exact shape while it lies in 2.30-2.42 (43:18 on 3440x1440, 64:27 on 2560x1080), else 64:27 (as
    Orta) - or "32:9" (a super ultrawide: 3840x1080, 5120x1440; the screen's own shape in 3.15-3.60, 32:10's
    3840x1200 too, else 32:9 - the maintainer 2026-12-13). "auto" (the window's shape, a stretch) and other shapes: 4:3. 4:3 too for a game with no wide picture. */
-float SettingAspect() {
+// (`settled`: false while the 21:9 / 32:9 screen's own aspect is not known yet - not to be kept)
+float SettingAspectNow(bool* settled) {
+    *settled = true;
     if (!g_shows_wide) return 4.0f / 3.0f;
     const std::string aspect = Setting("aspect", "4:3");
     if (aspect == "16:9") return 16.0f / 9.0f;
@@ -143,6 +146,7 @@ float SettingAspect() {
 #ifdef PS2HOST_VULKAN
         if (screen <= 0.0f && g_display) screen = g_display->ScreenAspect();
 #endif
+        *settled = screen > 0.0f;
         return screen >= 2.30f && screen <= 2.42f ? screen : 64.0f / 27.0f;
     }
     if (aspect == "32:9") {
@@ -150,9 +154,27 @@ float SettingAspect() {
 #ifdef PS2HOST_VULKAN
         if (screen <= 0.0f && g_display) screen = g_display->ScreenAspect();
 #endif
+        *settled = screen > 0.0f;
         return screen >= 3.15f && screen <= 3.60f ? screen : 32.0f / 9.0f;
     }
     return 4.0f / 3.0f;
+}
+// Kept while the settings stay as they were (SettingsGeneration) and SetWidescreen's hook is the same: God of War
+// II's UI filter asks it every PATH1 kick (WideAspect) - the mutex, the map lookups and the string compares were 2 %
+// of the VIF1 worker in a fight (P1's sample 2026-12-13). The value is stored before its key (release / acquire):
+// a reader that sees the key sees its value.
+float SettingAspect() {
+    static std::atomic<std::uint64_t> kept_key{0};
+    static std::atomic<float> kept{4.0f / 3.0f};
+    const std::uint64_t key = SettingsGeneration() * 2 + (g_shows_wide ? 1 : 0);
+    if (kept_key.load(std::memory_order_acquire) == key) return kept.load(std::memory_order_relaxed);
+    bool settled = false;
+    const float aspect = SettingAspectNow(&settled);
+    if (settled) {
+        kept.store(aspect, std::memory_order_relaxed);
+        kept_key.store(key, std::memory_order_release);
+    }
+    return aspect;
 }
 
 }  // namespace

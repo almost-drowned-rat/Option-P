@@ -64,12 +64,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Android" AND NOT PS2GPU_GLSLANG)
     find_program(PS2GPU_GLSLANG NAMES glslang glslangValidator REQUIRED NO_CMAKE_FIND_ROOT_PATH)
 endif()
 if(PS2GPU_GLSLANG)
-    set(ps2gpu_glslang ${PS2GPU_GLSLANG})
+    set(ps2gpu_glslang_exe ${PS2GPU_GLSLANG})
     set(ps2gpu_glslang_dep)
 else()
-    set(ps2gpu_glslang glslang-standalone)
+    set(ps2gpu_glslang_exe $<TARGET_FILE:glslang-standalone>)
     set(ps2gpu_glslang_dep glslang-standalone)
 endif()
+# Each shader twice (the Vulkan floor, the maintainer 2026-12-13: 1.3 core, or 1.1 / 1.2 with extensions): the
+# commands below call glslang as for Vulkan 1.3; cmake/spirv_pair.cmake runs it for 1.3 and for 1.1 and writes both
+# modules into the header (spirv_<name> / spv_bytes_<name> pick the device's at run time).
+set(ps2gpu_glslang ${CMAKE_COMMAND} -DPS2GPU_GLSLANG_EXE=${ps2gpu_glslang_exe}
+    -P ${CMAKE_CURRENT_LIST_DIR}/cmake/spirv_pair.cmake --)
+list(APPEND ps2gpu_glslang_dep ${CMAKE_CURRENT_LIST_DIR}/cmake/spirv_pair.cmake)
 
 set(PS2GPU_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${PS2GPU_SHADER_DIR})

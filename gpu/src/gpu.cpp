@@ -1,6 +1,7 @@
 /*
  * VulkanGpu: an instance and a device with one graphics queue, no window.
- * Vulkan 1.3 for dynamic rendering (drawing without render pass objects).
+ * Vulkan 1.3 for dynamic rendering (drawing without render pass objects) - or 1.1 / 1.2 with it and extended dynamic
+ * state as extensions (the Vulkan floor, gpu_internal.h).
  */
 
 #include "gpu_internal.h"
@@ -12,6 +13,8 @@
 #include <string>
 #include <cstring>
 #include <vector>
+
+bool ps2gpu_vk11 = false;      // gpu_internal.h: the Vulkan 1.1 / 1.2 + extensions path
 
 namespace ps2gpu {
 
@@ -82,7 +85,8 @@ bool VulkanGpu::Init(std::string* error) {
     if (r != VK_SUCCESS) return fail("volkInitialize (is there a Vulkan driver?)", r);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "ps2gpu";
-    app.apiVersion = VK_API_VERSION_1_3;
+    const std::uint32_t instance_api = VkFloorInstanceApi();      // the Vulkan floor (gpu_internal.h)
+    app.apiVersion = instance_api;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     if ((r = vkCreateInstance(&ici, nullptr, &instance)) != VK_SUCCESS) return fail("vkCreateInstance", r);
@@ -93,10 +97,17 @@ bool VulkanGpu::Init(std::string* error) {
     std::vector<VkPhysicalDevice> list(n);
     vkEnumeratePhysicalDevices(instance, &n, list.data());
     int best = -1;
+    int path = 0;
+    std::string lacks;
     for (VkPhysicalDevice candidate : list) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(candidate, &p);
-        if (p.apiVersion < VK_API_VERSION_1_3) continue;
+        std::string missing;
+        const int candidate_path = VkFloorPath(candidate, instance_api, &missing);
+        if (!candidate_path) {
+            if (lacks.empty()) lacks = std::string(p.deviceName) + ": no " + missing;
+            continue;
+        }
         std::uint32_t families = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(candidate, &families, nullptr);
         std::vector<VkQueueFamilyProperties> props(families);
@@ -108,14 +119,17 @@ bool VulkanGpu::Init(std::string* error) {
                 best = score;
                 gpu = candidate;
                 family = f;
+                path = candidate_path;
             }
             break;
         }
     }
     if (!gpu) {
-        if (error) *error = "no Vulkan 1.3 device with a graphics queue";
+        if (error) *error = lacks.empty() ? "no Vulkan device with a graphics queue"
+                                          : "no Vulkan 1.3 (or 1.1 + extensions) device - " + lacks;
         return false;
     }
+    const std::uint32_t device_api = VkFloorDeviceApi(gpu, instance_api);
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(gpu, &p);
     describe_ = p.deviceName;
@@ -126,14 +140,8 @@ bool VulkanGpu::Init(std::string* error) {
     qci.queueFamilyIndex = family;
     qci.queueCount = 1;
     qci.pQueuePriorities = &priority;
-    VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    v13.dynamicRendering = VK_TRUE;
-    v13.synchronization2 = VK_TRUE;
-    // The shaders' discard (gs.frag's alpha test, SPIR-V 1.6) is a demote to a helper invocation: Vulkan 1.3
-    // has it, but only enabled is it defined (the validation layer: VUID-VkShaderModuleCreateInfo-pCode-08740).
-    // Suspected for 2026-11-20 issue 14 (subtitle glyphs wrong on RADV only; Nvidia and AMD's Windows driver
-    // draw them right) - to be confirmed on RADV.
-    v13.shaderDemoteToHelperInvocation = VK_TRUE;
+    std::vector<const char*> extensions;
+    VkFloorChain chain(path, device_api, &extensions);      // 1.3's features, or the extensions' (gpu_internal.h)
     // Dual-source blending: the GS's blend factor (source alpha or FIX, where
     // 0x80 is 1.0) is a second fragment output, not the alpha written.
     VkPhysicalDeviceFeatures supported;
@@ -148,15 +156,14 @@ bool VulkanGpu::Init(std::string* error) {
     // The sampler's own anisotropic filter (TEXTURE FILTERING FAST): where the device has it.
     features.features.samplerAnisotropy = supported.samplerAnisotropy;
     NoteAnisotropy(gpu, supported);
-    features.pNext = &v13;
-    std::vector<const char*> extensions;
+    features.pNext = chain.head;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT f3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     const bool dynamic_blend = OfferDynamicBlend(gpu, &f3, &extensions);
-    if (dynamic_blend) v13.pNext = &f3;
+    if (dynamic_blend) chain.Add(&f3, &f3.pNext);
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR stats{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     const bool pipeline_stats = OfferPipelineStats(gpu, &stats, &extensions);
-    if (pipeline_stats) stats.pNext = v13.pNext, v13.pNext = &stats;
+    if (pipeline_stats) chain.Add(&stats, &stats.pNext);
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &features;
     dci.queueCreateInfoCount = 1;
@@ -164,6 +171,7 @@ bool VulkanGpu::Init(std::string* error) {
     dci.enabledExtensionCount = std::uint32_t(extensions.size());
     dci.ppEnabledExtensionNames = extensions.data();
     if ((r = vkCreateDevice(gpu, &dci, nullptr, &device)) != VK_SUCCESS) return fail("vkCreateDevice", r);
+    VkFloorUse(path, device_api);
     g_dynamic_blend = dynamic_blend;
     g_pipeline_stats = pipeline_stats;
     // Device functions stay the loader's (volkLoadInstance): they dispatch by

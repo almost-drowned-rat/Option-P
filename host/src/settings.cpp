@@ -6,6 +6,7 @@
 
 #include "ps2host/settings.h"
 
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -16,6 +17,7 @@ namespace ps2host {
 namespace {
 
 std::mutex g_lock;
+std::atomic<std::uint64_t> g_generation{1};     // SettingsGeneration: moved under g_lock by every change
 std::map<std::string, std::string> g_values;
 std::map<std::string, std::string> g_session;     // SessionSetting: over g_values, never written
 std::map<std::string, std::string> g_defaults;    // SetSettingDefault: under g_values, over a getter's fallback
@@ -57,7 +59,10 @@ void LoadSettings(const std::string& path) {
         const std::string key = Trim(line.substr(0, equals));
         if (!key.empty()) g_values[key] = Trim(line.substr(equals + 1));
     }
+    g_generation.fetch_add(1, std::memory_order_release);
 }
+
+std::uint64_t SettingsGeneration() { return g_generation.load(std::memory_order_acquire); }
 
 const std::string& SettingsPath() { return g_path; }
 
@@ -74,6 +79,7 @@ std::string Setting(const std::string& key, const std::string& fallback) {
 void SetSettingDefault(const std::string& key, const std::string& value) {
     std::lock_guard<std::mutex> hold(g_lock);
     g_defaults[key] = value;
+    g_generation.fetch_add(1, std::memory_order_release);
 }
 
 std::string SettingDefault(const std::string& key, const std::string& fallback) {
@@ -91,6 +97,7 @@ void SetSetting(const std::string& key, const std::string& value) {
     std::lock_guard<std::mutex> hold(g_lock);
     if (g_values.count(key) && g_values[key] == value) return;
     g_values[key] = value;
+    g_generation.fetch_add(1, std::memory_order_release);
     Write();
     // Each change in the log too (the maintainer 2026-11-20, issue 10: a report shows what was set when).
     if (key != "window_rect") std::fprintf(stderr, "[settings] %s=%s\n", key.c_str(), value.c_str());
@@ -109,17 +116,20 @@ void SetSettingOn(const std::string& key, bool on) { SetSetting(key, on ? "on" :
 void RunSetting(const std::string& key, const std::string& value) {
     std::lock_guard<std::mutex> hold(g_lock);
     g_values[key] = value;
+    g_generation.fetch_add(1, std::memory_order_release);
 }
 
 // (ps2-port-engine PR #7, 568781e: a LAN game's host's settings taken for the game, the player's file as it is)
 void SessionSetting(const std::string& key, const std::string& value) {
     std::lock_guard<std::mutex> hold(g_lock);
     g_session[key] = value;
+    g_generation.fetch_add(1, std::memory_order_release);
 }
 
 void ClearSessionSettings() {
     std::lock_guard<std::mutex> hold(g_lock);
     g_session.clear();
+    g_generation.fetch_add(1, std::memory_order_release);
 }
 
 }  // namespace ps2host

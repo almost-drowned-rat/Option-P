@@ -247,15 +247,29 @@ void PrintEntryStats() {
     });
     std::printf("entry stats: %zu blocks; pairs (entries x block length) entered quiet %.1f%%\n", order.size(),
                 all ? 100.0 * double(quiet) / double(all) : 0.0);
-    for (std::size_t i = 0; i < order.size() && i < 30; ++i)
+    const auto print = [&](const EntryStat* e) {
         std::printf("  block at %04X, %u pairs: %llu entries (%.1f%% of the pairs), quiet %.1f%%, %zu states, top 1 "
-                    "%.1f%%, top 3 %.1f%%\n", order[i]->pc,
-                    order[i]->pairs, (unsigned long long)order[i]->entries,
-                    all ? 100.0 * double(order[i]->entries * order[i]->pairs) / double(all) : 0.0,
-                    order[i]->entries ? 100.0 * double(order[i]->quiet) / double(order[i]->entries) : 0.0,
-                    order[i]->states.size(),
-                    order[i]->entries ? 100.0 * double(TopStates(*order[i], 1)) / double(order[i]->entries) : 0.0,
-                    order[i]->entries ? 100.0 * double(TopStates(*order[i], 3)) / double(order[i]->entries) : 0.0);
+                    "%.1f%%, top 3 %.1f%%\n", e->pc, e->pairs, (unsigned long long)e->entries,
+                    all ? 100.0 * double(e->entries * e->pairs) / double(all) : 0.0,
+                    e->entries ? 100.0 * double(e->quiet) / double(e->entries) : 0.0, e->states.size(),
+                    e->entries ? 100.0 * double(TopStates(*e, 1)) / double(e->entries) : 0.0,
+                    e->entries ? 100.0 * double(TopStates(*e, 3)) / double(e->entries) : 0.0);
+    };
+    for (std::size_t i = 0; i < order.size() && i < 30; ++i) print(order[i]);
+    // PS2HOST_VU_ENTRY_PCS=<hex>[,<hex>...]: these blocks too, below the 30 (a loop's arms: how often each is taken -
+    // God of War II's clip loop 0x0CD8 / 0x0D50, P1 2026-12-13).
+    if (const char* text = std::getenv("PS2HOST_VU_ENTRY_PCS")) {
+        std::vector<std::uint32_t> pcs;
+        for (const char* p = text; *p;) {
+            char* end = nullptr;
+            const unsigned long pc = std::strtoul(p, &end, 16);
+            if (end == p) break;
+            pcs.push_back(std::uint32_t(pc));
+            p = *end == ',' ? end + 1 : end;
+        }
+        for (std::size_t i = 30; i < order.size(); ++i)
+            if (std::find(pcs.begin(), pcs.end(), order[i]->pc) != pcs.end()) print(order[i]);
+    }
 }
 #endif
 
@@ -349,6 +363,50 @@ void VuNoteEntry(const void* block, std::uint32_t pairs, std::uint32_t pc, bool 
     ++e.states[state];
     e.pairs = pairs;
     e.pc = pc;
+}
+namespace {
+struct SteadyStat {
+    std::uint64_t calls = 0, passes = 0, ran = 0, no[7] = {}, arm[16] = {};
+};
+std::unordered_map<std::string, SteadyStat>& SteadyStats() {
+    static std::unordered_map<std::string, SteadyStat> stats;
+    return stats;
+}
+}  // namespace
+void VuNoteSteady(const char* name, int check, std::uint64_t passes) {
+    SteadyStat& s = SteadyStats()[name];
+    if (check == 6) { ++s.no[6]; return; }        // (a run a guard ended: counted with its RAN call, not a call)
+    ++s.calls;
+    if (check < 0) { ++s.ran; s.passes += passes; }
+    else if (check < 6) ++s.no[check];
+}
+void VuNoteSteadyArm(const char* name, int arm) {
+    SteadyStat& s = SteadyStats()[name];
+    if (arm >= 0 && arm < 16) ++s.arm[arm];
+}
+void PrintSteadyStats() {
+    std::vector<std::pair<std::string, const SteadyStat*>> order;
+    for (const auto& [name, s] : SteadyStats()) order.push_back({name, &s});
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second->calls > b.second->calls; });
+    std::printf("  steady loops (calls; ran, passes a run; left by counters/limit, ready, Q, P, flags, a guard in the "
+                "first pass; runs a guard ended):\n");
+    for (std::size_t i = 0; i < order.size() && i < 40; ++i) {
+        const SteadyStat& s = *order[i].second;
+        std::printf("    %-40s %10llu; %10llu %6.2f; %10llu %10llu %8llu %8llu %8llu %8llu; %8llu\n",
+                    order[i].first.c_str(), (unsigned long long)s.calls, (unsigned long long)s.ran,
+                    s.ran ? double(s.passes) / double(s.ran) : 0.0, (unsigned long long)s.no[0],
+                    (unsigned long long)s.no[1], (unsigned long long)s.no[2], (unsigned long long)s.no[3],
+                    (unsigned long long)s.no[4], (unsigned long long)s.no[5], (unsigned long long)s.no[6]);
+        std::uint64_t any = 0;
+        for (int a = 0; a < 16; ++a) any |= s.arm[a];
+        if (any) {
+            std::printf("    %-40s   passes by arm:", "");
+            for (int a = 0; a < 8; ++a) std::printf(" %llu", (unsigned long long)s.arm[a]);
+            std::printf("; rolled back by guard:");
+            for (int g = 8; g < 16; ++g) std::printf(" %llu", (unsigned long long)s.arm[g]);
+            std::printf("\n");
+        }
+    }
 }
 #endif
 
@@ -1092,6 +1150,7 @@ int Vu::Bench(const std::string& path, int passes, bool fast) {
     }
 #if PS2_VU_ENTRY_STATS
     PrintEntryStats();
+    PrintSteadyStats();
 #endif
     std::printf("vu-bench: %zu runs, %llu pairs, best pass %.1f ms, %.2f ns a pair; state hash %016llX"
                 " (but MAC and STATUS: %016llX)\n",

@@ -15,6 +15,7 @@
 #define PS2HOST_VU_CORE_H
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -42,6 +43,23 @@ namespace ps2host {
 #if PS2_VU_ENTRY_STATS
 void VuNoteEntry(const void* block, std::uint32_t pairs, std::uint32_t pc, bool quiet,
                  std::uint64_t state);      // (vu.cpp)
+/* A steady loop's call (vurecomp.py's emit_steady): which check left it to the blocks (`check`: 0 its counters
+   or the limit - the loop's last pass -, 1 a field not ready, 2 Q, 3 P, 4 the flags / SteadyEnter), or (-1) the
+   passes it ran. */
+void VuNoteSteady(const char* name, int check, std::uint64_t passes);
+#define PS2HOST_VU_STEADY_NO(check) ::ps2host::VuNoteSteady(__func__, check, 0)
+#define PS2HOST_VU_STEADY_RAN(passes) ::ps2host::VuNoteSteady(__func__, -1, passes)
+/* An arm loop's pass, by its arm (0-7, steady_arms' order): how often each way runs. */
+void VuNoteSteadyArm(const char* name, int arm);
+#define PS2HOST_VU_STEADY_ARM(arm) ::ps2host::VuNoteSteadyArm(__func__, arm)
+/* An arm loop's guard that rolled a pass back, by its number in the function (0-7, emit order; the pc in a
+   comment there). */
+#define PS2HOST_VU_STEADY_GUARD(guard) ::ps2host::VuNoteSteadyArm(__func__, 8 + (guard))
+#else
+#define PS2HOST_VU_STEADY_ARM(arm) ((void)0)
+#define PS2HOST_VU_STEADY_GUARD(guard) ((void)0)
+#define PS2HOST_VU_STEADY_NO(check) ((void)0)
+#define PS2HOST_VU_STEADY_RAN(passes) ((void)0)
 #endif
 
 /* What the lower instruction of a pair leaves for the end of the pair. */
@@ -337,6 +355,16 @@ struct VuCoreT {
     static PS2HOST_VU_INLINE void StoreVi(Vu& v, u32 address, u32 it) {     // ISW, ISWR
         u32* q = Quad(v, address);
         const u32 value = v.regs.vc[it] & 0xFFFF;
+        if constexpr ((Dest & 8) != 0) q[0] = value;
+        if constexpr ((Dest & 4) != 0) q[1] = value;
+        if constexpr ((Dest & 2) != 0) q[2] = value;
+        if constexpr ((Dest & 1) != 0) q[3] = value;
+    }
+    /* StoreVi with the VI's value given (a steady function's VI in a local: vurecomp's steady_vi_locals). */
+    template <u32 Dest>
+    static PS2HOST_VU_INLINE void StoreViValue(Vu& v, u32 address, u32 vi) {
+        u32* q = Quad(v, address);
+        const u32 value = vi & 0xFFFF;
         if constexpr ((Dest & 8) != 0) q[0] = value;
         if constexpr ((Dest & 4) != 0) q[1] = value;
         if constexpr ((Dest & 2) != 0) q[2] = value;
@@ -776,6 +804,33 @@ struct VuCoreT {
         const u32 exponent = bits & 0x7F800000u;
         return exponent == 0 ? 0 : exponent == 0x7F800000u ? lifted::kMax : bits & 0x7FFFFFFFu;
     }
+#if PS2RT_VU_SSE
+    /* CleanMagnitude on four lanes, and the judgement of fs.xyz against ft.w as bits (x the lowest pair: +x 1,
+       -x 2, +y 4 ...) - no branches, no store and reload (ClipJudge and the steady loops' ClipJudgeV were 11 % of
+       God of War II's clipping loop 0CD8, P1's profile 2026-12-13). The magnitudes are at most 0x7F800000:
+       compared as signed. */
+    static PS2HOST_VU_INLINE __m128i CleanMagnitudeV(__m128i bits) {
+        const __m128i exponent = _mm_and_si128(bits, _mm_set1_epi32(0x7F800000));
+        const __m128i magnitude = _mm_and_si128(bits, _mm_set1_epi32(0x7FFFFFFF));
+        const __m128i zero = _mm_cmpeq_epi32(exponent, _mm_setzero_si128());
+        const __m128i top = _mm_cmpeq_epi32(exponent, _mm_set1_epi32(0x7F800000));
+        const __m128i clean = _mm_andnot_si128(zero, magnitude);
+        return _mm_or_si128(_mm_andnot_si128(top, clean), _mm_and_si128(top, _mm_set1_epi32(int(lifted::kMax))));
+    }
+    static PS2HOST_VU_INLINE u32 JudgementV(__m128i fs, __m128i ft) {
+        const __m128i w = _mm_shuffle_epi32(CleanMagnitudeV(ft), _MM_SHUFFLE(3, 3, 3, 3));
+        const u32 out = u32(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(CleanMagnitudeV(fs), w)))) & 7u;
+        const u32 sign = u32(_mm_movemask_ps(_mm_castsi128_ps(fs))) & 7u;
+        const auto spread = [](u32 x) { return (x & 1u) | (x & 2u) << 1 | (x & 4u) << 2; };
+        return spread(out & ~sign) | spread(out & sign) << 1;
+    }
+    static PS2HOST_VU_INLINE void ClipJudge(Vu& v, int fs, int ft) {
+        const u32 judgement =
+            JudgementV(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v.regs.vf[fs])),
+                       _mm_loadu_si128(reinterpret_cast<const __m128i*>(v.regs.vf[ft])));
+        v.clip_latest_ = ((v.clip_latest_ << 6) | judgement) & 0xFFFFFF;
+    }
+#else
     static PS2HOST_VU_INLINE void ClipJudge(Vu& v, int fs, int ft) {
         const u32* f = v.regs.vf[fs];
         const u32 w = CleanMagnitude(v.regs.vf[ft][3]);
@@ -784,6 +839,7 @@ struct VuCoreT {
             if (CleanMagnitude(f[lane]) > w) judgement |= (f[lane] >> 31 ? 2u : 1u) << (2 * lane);
         v.clip_latest_ = ((v.clip_latest_ << 6) | judgement) & 0xFFFFFF;
     }
+#endif
     /* MAC: zero (bits 3-0) and sign (7-4) of each written field, x highest;
        `out` the register the upper wrote (Target: -1 ACC, 0 VF0 - the result
        itself, which VF0 does not keep). */
@@ -1040,15 +1096,79 @@ struct VuCoreT {
     }
     /* The state a steady loop starts from: nothing in flight it cannot follow (P, the flags it lands - older
        than anything the loop's passes would set, in a program that never reads them). */
-    static PS2HOST_VU_INLINE bool SteadyEnter(Vu& v) {
-        if (v.p_busy_) return false;
+    static PS2HOST_VU_INLINE bool SteadyEnter(Vu& v, bool p_followed = false) {
+        if (v.p_busy_ && !p_followed) return false;                 // (a pass with EFU ops follows P: PBusy...)
         if (v.flag_count_) LandFlags(v, ~u64(0));
         return true;
     }
+    /* A guarded steady loop (a pass with data branches - guards - or CLIP): may roll its first pass back and leave
+       nothing changed, so it lands the queued flags only once a pass is done (SteadyLand), not as it starts.
+       PS2HOST_VU_STEADY_GUARDS=0: those loops off (the blocks run them, as before 2026-12-13). */
+    static bool SteadyGuardsOn() {
+        static const bool on = [] {
+            const char* e = std::getenv("PS2HOST_VU_STEADY_GUARDS");
+            return !(e && *e == '0');
+        }();
+        return on;
+    }
+    /* A loop whose pass goes one of several ways (vurecomp.py's steady_arms: God of War II's clipping loop 0x0CD8,
+       P1 2026-12-13): PS2HOST_VU_STEADY_ARMS=0 runs its one-path steady function instead (as before), or none. */
+    static bool SteadyArmsOn() {
+        static const bool on = [] {
+            const char* e = std::getenv("PS2HOST_VU_STEADY_ARMS");
+            return !(e && *e == '0');
+        }();
+        return on;
+    }
+    /* A guarded loop's own count (one per steady function): where its guards fail most passes - the data going
+       another way every pass or two (God of War II's 0CD8: 81 % failed the first pass, 1.7 passes a run, P
+       2026-12-13) - the rollbacks cost more than the passes save; after kGaugeCalls calls that came past the
+       checks, fewer than kGaugeMin passes a call turns it off for the run. Exact either way: speed only. */
+    struct SteadyGauge {
+        std::atomic<u32> calls{0};
+        std::atomic<u64> passes{0};
+        std::atomic<bool> off{false};
+    };
+    static constexpr u32 kGaugeCalls = 1024;
+    static constexpr u64 kGaugeMin = 2;
+    static PS2HOST_VU_INLINE bool GaugeOff(const SteadyGauge& g) { return g.off.load(std::memory_order_relaxed); }
+    static PS2HOST_VU_INLINE void GaugeNote(SteadyGauge& g, u64 passes) {
+        const u32 calls = g.calls.load(std::memory_order_relaxed);
+        if (calls >= kGaugeCalls) return;
+        const u64 total = g.passes.load(std::memory_order_relaxed) + passes;
+        g.passes.store(total, std::memory_order_relaxed);
+        g.calls.store(calls + 1, std::memory_order_relaxed);
+        if (calls + 1 == kGaugeCalls && total < kGaugeMin * kGaugeCalls) g.off.store(true, std::memory_order_relaxed);
+    }
+    static PS2HOST_VU_INLINE bool SteadyCanEnter(const Vu& v, bool p_followed = false) {
+        return !v.p_busy_ || p_followed;
+    }
+    static PS2HOST_VU_INLINE void SteadyLand(Vu& v) {
+        if (v.flag_count_) LandFlags(v, ~u64(0));
+    }
+    /* CLIP as a reader at `cycle` would find it landed (MacAt's). */
+    static PS2HOST_VU_INLINE u32 ClipAt(const Vu& v, u64 cycle) {
+        u32 clip = v.clip;
+        for (u32 k = 0; k < v.flag_count_; ++k) {
+            const Vu::FlagWrite& f = v.flag_queue_[(v.flag_head_ + k) & 7];
+            if (f.ready > cycle) break;
+            if (f.sets_clip) clip = f.clip;
+        }
+        return clip;
+    }
+    /* ClipJudge on values: the latest CLIP after judging fs.xyz against ft.w. */
+    static PS2HOST_VU_INLINE u32 ClipJudgeV(u32 latest, __m128i fs, __m128i ft) {
+        return ((latest << 6) | JudgementV(fs, ft)) & 0xFFFFFF;
+    }
+    static PS2HOST_VU_INLINE void SteadyClip(Vu& v, u32 latest) { v.clip_latest_ = latest; }
     static PS2HOST_VU_INLINE u64 Ready(const Vu& v, int r, int lane) { return v.vf_ready_[r][lane]; }
     static PS2HOST_VU_INLINE bool QBusy(const Vu& v) { return v.q_busy_; }
     static PS2HOST_VU_INLINE u64 QReady(const Vu& v) { return v.q_ready_; }
     static PS2HOST_VU_INLINE u32 QNext(const Vu& v) { return v.q_next_; }
+    static PS2HOST_VU_INLINE bool PBusy(const Vu& v) { return v.p_busy_; }
+    static PS2HOST_VU_INLINE u64 PReady(const Vu& v) { return v.p_ready_; }
+    static PS2HOST_VU_INLINE u32 PNow(const Vu& v) { return v.p; }
+    static PS2HOST_VU_INLINE u32 PNext(const Vu& v) { return v.p_next_; }
     static PS2HOST_VU_INLINE void SetReady(Vu& v, int r, u32 dest, u64 at) {
         for (int lane = 0; lane < 4; ++lane)
             if (dest & (8u >> lane)) v.vf_ready_[r][lane] = at;
@@ -1092,6 +1212,14 @@ struct VuCoreT {
         v.q_ready_ = q_ready;
         v.qp_due_ = busy ? q_ready : ~u64(0);
         v.cycle_ = last_issue;
+    }
+    /* P as a pass with EFU ops leaves it, as SteadyLeave Q (after it: Q's due cycle set there). */
+    static PS2HOST_VU_INLINE void SteadyLeaveP(Vu& v, u32 p, u32 p_next, bool busy, u64 p_ready) {
+        v.p = p;
+        v.p_next_ = p_next;
+        v.p_busy_ = busy;
+        v.p_ready_ = p_ready;
+        if (busy) v.qp_due_ = std::min(v.qp_due_, p_ready);
     }
 #endif
 };

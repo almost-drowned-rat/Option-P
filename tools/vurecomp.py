@@ -196,6 +196,24 @@ def setvi(r: int, value: str) -> list:
     return ["C::SetVi(v, %d, %s);" % (r, value)] if 0 < r < 16 else []
 
 
+def efu_value(index: int, val, fsf: int):
+    """An EFU op's result in double (the libm path): (lines before, the expression), its operand's lanes from
+    val(lane) - the blocks' C::Value(v, ...) or a steady pass's local."""
+    if index in (0x70, 0x71, 0x72, 0x73):
+        body = ["const double x = %s, y = %s, z = %s;" % (val(0), val(1), val(2)),
+                "const double sum = x * x + y * y + z * z;"]
+        return body, {0x70: "sum", 0x71: "1.0 / sum", 0x72: "std::sqrt(sum)", 0x73: "1.0 / std::sqrt(sum)"}[index]
+    return [], {0x74: "std::atan2(%s, %s)" % (val(1), val(0)),
+                0x75: "std::atan2(%s, %s)" % (val(2), val(0)),
+                0x76: "%s + %s + %s + %s" % (val(0), val(1), val(2), val(3)),
+                0x78: "std::sqrt(std::fabs(%s))" % val(fsf),
+                0x79: "1.0 / std::sqrt(std::fabs(%s))" % val(fsf),
+                0x7A: "1.0 / %s" % val(fsf),
+                0x7C: "std::sin(%s)" % val(fsf),
+                0x7D: "std::atan(%s)" % val(fsf),
+                0x7E: "std::exp(-%s)" % val(fsf)}[index]
+
+
 def emit_lower(word: int, pc: int, mask: int):
     """C++ for the lower instruction; (lines, uses pending, branch: None | 'static' | 'dynamic')."""
     op, dest = word >> 25, field(word, 21, 4)
@@ -251,23 +269,7 @@ def emit_lower(word: int, pc: int, mask: int):
             return ["C::Kick(v, %s);" % vi(is_)], False, None
         if 0x70 <= index <= 0x7E and index not in (0x77, 0x7B):
             latency = EFU_LATENCY[(index - 0x70) & 15]
-            val = lambda lane: "C::Value(v, %d, %d)" % (is_, lane)
-            if index in (0x70, 0x71, 0x72, 0x73):
-                body = ["const double x = %s, y = %s, z = %s;" % (val(0), val(1), val(2)),
-                        "const double sum = x * x + y * y + z * z;"]
-                value = {0x70: "sum", 0x71: "1.0 / sum", 0x72: "std::sqrt(sum)",
-                         0x73: "1.0 / std::sqrt(sum)"}[index]
-            else:
-                body = []
-                value = {0x74: "std::atan2(%s, %s)" % (val(1), val(0)),
-                         0x75: "std::atan2(%s, %s)" % (val(2), val(0)),
-                         0x76: "%s + %s + %s + %s" % (val(0), val(1), val(2), val(3)),
-                         0x78: "std::sqrt(std::fabs(%s))" % val(fsf),
-                         0x79: "1.0 / std::sqrt(std::fabs(%s))" % val(fsf),
-                         0x7A: "1.0 / %s" % val(fsf),
-                         0x7C: "std::sin(%s)" % val(fsf),
-                         0x7D: "std::atan(%s)" % val(fsf),
-                         0x7E: "std::exp(-%s)" % val(fsf)}[index]
+            body, value = efu_value(index, lambda lane: "C::Value(v, %d, %d)" % (is_, lane), fsf)
             # lifted::g_efu_exact (PS2HOST_VU_EFU=exact): the EFU's own series, vu_math.h.
             return ["if (lifted::g_efu_exact) {",
                     "    C::EfuBits(pd, lifted::efu::Exact(0x%X, v.regs.vf[%d], %d), %d);" % (index, is_, fsf, latency),
@@ -1146,6 +1148,14 @@ def lower_kind(word: int):
             return ("div", index, is_, fsf, it, ftf)
         if index == 0x3B:
             return ("none",)
+        # P (P1 2026-12-13): an EFU op starts P's next value as DIV starts Q's; MFP takes P as it has landed
+        # into a VF (always stamped - no HoldVf); WAITP waits for P (steady_loop: never a stall in a pass).
+        if 0x70 <= index <= 0x7E and index not in (0x77, 0x7B):
+            return ("efu", index, is_, fsf)
+        if index == 0x64:
+            return ("mfp", it, dest)
+        if index == 0x7B:
+            return ("waitp",)
         return None
     if op == 0x00:
         return ("lq", it, dest, is_, imm11(word), 0)
@@ -1157,6 +1167,8 @@ def lower_kind(word: int):
         return ("branch",)
     if op in (0x18, 0x1A, 0x1B):                                        # FMEQ FMAND FMOR
         return ("macread", op, it, is_)
+    if op in (0x10, 0x12, 0x13, 0x1C):                                  # FCEQ FCAND FCOR FCGET
+        return ("clipread", op, 1 if op != 0x1C else it, word & 0xFFFFFF)
     return None
 
 
@@ -1171,6 +1183,8 @@ def upper_kind(word: int):
         index = special_index(word)
         if index == 0x2F:
             return ("none",)
+        if index == 0x1F:                                               # CLIP: the judgement into a local
+            return ("clip", field(word, 11, 5), field(word, 16, 5))
         if 0x10 <= index <= 0x13:
             return ("itof", index & 3, ft, fs, dest)
         if 0x14 <= index <= 0x17:
@@ -1182,13 +1196,13 @@ def upper_kind(word: int):
     return ("fmac", op, operand, -1 if to_acc else fd, dest, fs, ft)
 
 
-def loop_path(head: int, pairs: dict, mask: int):
+def loop_path(head: int, pairs: dict, mask: int, every: bool = False):
     """The pass of the loop that goes round to `head` - [(pc, taken)] in the order it runs, `taken` for a branch
     pair whether the pass takes it - closed by a branch taken back to `head`; None unless there is exactly one."""
     found = []
 
     def walk(pc, path, depth):
-        if len(found) > 1 or depth > STEADY_PAIRS:
+        if len(found) > (STEADY_PATHS if every else 1) or depth > STEADY_PAIRS:
             return
         if pc not in pairs:
             return
@@ -1220,17 +1234,29 @@ def loop_path(head: int, pairs: dict, mask: int):
             walk(nxt, step, depth + 2)
 
     walk(head, [], 0)
+    if every:
+        return found
     return found[0] if len(found) == 1 else None
 
 
-def steady_loop(head: int, pairs: dict, mask: int):
+# The most passes loop_paths gives one head (a loop with more: none of them steady).
+STEADY_PATHS = 16
+
+
+def loop_paths(head: int, pairs: dict, mask: int) -> list:
+    """Every pass of the loop that goes round to `head` (as loop_path's), up to STEADY_PATHS."""
+    return loop_path(head, pairs, mask, every=True)
+
+
+def steady_loop(head: int, pairs: dict, mask: int, path: list = None, stamped: dict = None):
     """A loop whose passes after the first can run as one (emit_steady), or None. Its pass must: use only what
     lower_kind / upper_kind take; branch where its counters say before it starts (each branch's VI written in
     the pass only by IADDIU / ISUBIU / IADDI of itself, the other operand not at all); run without a stall once
     it runs pass after pass (every VF field read at least four pairs after the pass's last write of it - a
     cycle a pair - and Q's DIV at most once, landing within a pass); and write a MOVE's (MR32's, MFIR's) fields
     with nothing else of the pass (their ready cycles are stamped only where the value changed: HoldVf)."""
-    path = loop_path(head, pairs, mask)
+    if path is None:
+        path = loop_path(head, pairs, mask)
     if path is None:
         return None
     n = len(path)
@@ -1259,13 +1285,19 @@ def steady_loop(head: int, pairs: dict, mask: int):
         elif uk[0] in ("itof", "ftoi") and uk[2] > 0:
             upper_reg, upper_lanes = uk[2], uk[4]
         w += [(upper_reg, lane) for lane in range(4) if upper_lanes & (8 >> lane)] if upper_reg else []
-        if lk[0] == "lq" and lk[1] > 0:
+        if lk[0] in ("lq", "mfp") and lk[1] > 0:
             w += [(lk[1], lane) for lane in range(4) if lk[2] & (8 >> lane)]
         if lk[0] in ("move", "mr32", "mfir") and lk[1] > 0:
             landing = lk[3] & ~(upper_lanes if upper_reg == lk[1] else 0)
-            for lane in range(4):
-                if landing & (8 >> lane):
-                    dynamic[(lk[1], lane)] = i
+            if stamped is not None and i in stamped:
+                # An arm's variant (steady_arms): the MOVE taken as changing its fields (stamped, a write as any)
+                # or as leaving them as they were (HoldVf stamps nothing: no write) - the pass checks which.
+                if stamped[i]:
+                    w += [(lk[1], lane) for lane in range(4) if landing & (8 >> lane)]
+            else:
+                for lane in range(4):
+                    if landing & (8 >> lane):
+                        dynamic[(lk[1], lane)] = i
         writes.append(w)
     # A MOVE's field the pass also writes otherwise: after the MOVE, its write's stamp alone (the field static);
     # before it, the MOVE's stamp where it changed the value, else that write's ("before": the move's pair, the
@@ -1331,7 +1363,9 @@ def steady_loop(head: int, pairs: dict, mask: int):
     for i, (pc, _) in enumerate(path):
         lower, upper = pairs[pc]
         uk = uppers[i]
-        if (uk[0] == "fmac" and uk[2] == 4) or lowers[i][0] in ("div", "mtir") or \
+        # (the pairs that land Q and P in the blocks - emit_pair's `lands`: a Q operand, DIV, MTIR, WAITQ, and
+        # MFP, an EFU op, WAITP)
+        if (uk[0] == "fmac" and uk[2] == 4) or lowers[i][0] in ("div", "mtir", "efu", "mfp", "waitp") or \
                 (not upper & 0x80000000 and is_wait(lower, 0x3B)):
             lands.append(i)
     q = []
@@ -1346,9 +1380,51 @@ def steady_loop(head: int, pairs: dict, mask: int):
     # (At most the last DIV lands in the next pass.)
     if any(land <= d for d, _, land in q[:-1]):
         return None
-    # The branches, from the counters at the pass's start.
-    deltas, opaque = {}, set()
-    conditions = []
+    # P as Q: each EFU op's result ready by the next one's issue (no WaitP stall), landing at the first pair that
+    # lands P from then on; at most the last lands in the next pass. A WAITP must find P ready (no stall): the
+    # EFU op before it - in the pass, else the pass before's last - ready by its issue.
+    efus = [i for i, lk in enumerate(lowers) if lk[0] == "efu"]
+    p = []
+    for k, d in enumerate(efus):
+        latency = EFU_LATENCY[(lowers[d][1] - 0x70) & 15]
+        following = o[efus[k + 1]] if k + 1 < len(efus) else o[efus[0]] + period
+        if following - o[d] < latency:
+            return None
+        later = [i for i in lands if i > d and o[i] >= o[d] + latency]
+        land = later[0] if later else next((i for i in lands if o[i] + period >= o[d] + latency), None)
+        if land is None:
+            return None
+        p.append((d, latency, land))
+    if any(land <= d for d, _, land in p[:-1]):
+        return None
+    for i, lk in enumerate(lowers):
+        if lk[0] != "waitp" or not efus:
+            continue
+        before = [d for d in efus if d < i]
+        d, at = (before[-1], o[before[-1]]) if before else (efus[-1], o[efus[-1]] - period)
+        if o[i] < at + EFU_LATENCY[(lowers[d][1] - 0x70) & 15]:
+            return None
+    # The branches, from the counters at the pass's start. A counter steps by an immediate (IADDIU / ISUBIU /
+    # IADDI of itself) or by a VI the pass never writes (IADD / ISUB of itself - God of War II's 0x04A8-style back
+    # edges, vi10 += vi8): its delta at a pair is (the immediates so far, ((that VI, +1 / -1), ...)), the VIs
+    # read as the pass starts - the same value all the pass (P1 2026-12-13).
+    vi_written = set()
+    for i, (pc, _) in enumerate(path):
+        lower, upper = pairs[pc]
+        if upper & 0x80000000:
+            continue
+        lk = lowers[i]
+        for line in (lk[1] if lk[0] == "vi" else []):
+            if line.startswith("C::SetVi(v, "):
+                vi_written.add(int(line[len("C::SetVi(v, "):].split(",")[0]))
+        if lk[0] in ("lq", "sq") and lk[5]:
+            vi_written.add(lk[3])
+        if lk[0] == "mtir":
+            vi_written.add(lk[1])
+        if lk[0] in ("macread", "clipread"):
+            vi_written.add(lk[2])
+    deltas, steps, opaque = {}, {}, set()
+    conditions, guards, branch_at = [], [], []
     for i, (pc, taken) in enumerate(path):
         lower, upper = pairs[pc]
         if upper & 0x80000000:
@@ -1358,18 +1434,31 @@ def steady_loop(head: int, pairs: dict, mask: int):
         if taken is not None and op != 0x20:
             regs = [is_] + ([it] if op in (0x28, 0x29) else [])
             values = []
+            guarded = False
             for reg in regs:
                 if reg in opaque:
-                    return None
-                values.append((reg, deltas.get(reg, 0)))
-            conditions.append((op, values, taken))
+                    guarded = True              # data: checked in the pass as it runs (a guard), not before
+                values.append((reg, deltas.get(reg, 0), tuple(steps.get(reg, ()))))
+            if guarded:
+                guards.append((i, op, regs, taken))
+            else:
+                conditions.append((op, values, taken))
+                branch_at.append(i)
         lk = lowers[i]
         unsigned = (field(lower, 21, 4) << 11) | field(lower, 0, 11)
+        id_ = field(lower, 6, 5)
+        funct = lower & 0x3F
         if op in (0x08, 0x09) and it == is_:
             deltas[it] = deltas.get(it, 0) + (unsigned if op == 0x08 else -unsigned)
-        elif op == 0x40 and (lower & 0x3F) == 0x32 and it == is_:
+        elif op == 0x40 and funct == 0x32 and it == is_:
             ident = field(lower, 6, 5)
             deltas[it] = deltas.get(it, 0) + (ident - 32 if ident & 0x10 else ident)
+        elif op == 0x40 and funct in (0x30, 0x31) and id_ and (id_ == is_ or (funct == 0x30 and id_ == it)) and \
+                (it if id_ == is_ else is_) not in vi_written and (it if id_ == is_ else is_) != id_:
+            # IADD id = id + r / r + id, ISUB id = id - r: r never written in the pass (VI0 reads 0: no step)
+            r = it if id_ == is_ else is_
+            if r:
+                steps[id_] = steps.get(id_, ()) + ((r, -1 if funct == 0x31 else 1),)
         else:
             for line in (lk[1] if lk[0] == "vi" else []):
                 if line.startswith("C::SetVi(v, "):
@@ -1378,15 +1467,96 @@ def steady_loop(head: int, pairs: dict, mask: int):
                 opaque.add(lk[3])
             if lk[0] == "mtir":
                 opaque.add(lk[1])
-            if lk[0] == "macread":
+            if lk[0] in ("macread", "clipread"):
                 opaque.add(lk[2])
-    for op, values, _ in conditions:
-        if any(reg in opaque for reg, _ in values):
-            return None
-    flagged = [i for i, (pc, _) in enumerate(path) if emit_upper(pairs[path[i][0]][1])[3]]
+    # A counter the pass also writes otherwise (after its branch): a guard too - read as the branch reads it.
+    kept = []
+    for k, (op, values, taken) in enumerate(conditions):
+        if any(reg in opaque for reg, _, _ in values):
+            guards.append((branch_at[k], op, [reg for reg, _, _ in values], taken))
+        else:
+            kept.append((op, values, taken))
+    conditions = kept
+    guards.sort()
+    # A guard rolls its pass back (emit_steady): nothing may be stored before the last one.
+    if guards:
+        last_guard = guards[-1][0]
+        for i in range(last_guard):
+            lk = lowers[i]
+            if lk[0] == "sq" or (lk[0] == "vi" and any("C::Store" in s or "C::Put" in s for s in lk[1])):
+                return None
+    flagged = [i for i, (pc, _) in enumerate(path) if emit_upper(pairs[path[i][0]][1])[3]
+               and uppers[i][0] != "clip"]
+    clips = [i for i, uk in enumerate(uppers) if uk[0] == "clip"]
     return {"head": head, "path": path, "lowers": lowers, "uppers": uppers, "writes": writes, "flagged": flagged,
-            "dynamic": dynamic, "moved": moved, "before_move": before_move, "o": o, "period": period, "reads": reads, "q": q, "lands": lands,
-            "conditions": conditions}
+            "dynamic": dynamic, "moved": moved, "before_move": before_move, "o": o, "period": period, "reads": reads, "q": q, "p": p, "lands": lands,
+            "conditions": conditions, "guards": guards, "clips": clips, "stamped": dict(stamped or {})}
+
+
+# The most variants steady_arms takes for one head (paths x their MOVEs' stamped / same; the stats count 8).
+STEADY_ARMS = 8
+
+
+def steady_arms(head: int, pairs: dict, mask: int):
+    """A loop whose pass goes one of several ways, each steady on its own (P1 2026-12-13, God of War II's clipping
+    loop 0x0CD8: a data branch picks one of two arms, and an arm's MFIR stalls the pass or not as it changes its
+    field): the variants - a path of loop_paths and, for each MOVE-kind pair in it, whether it changes its fields
+    (stamped) or not - that steady_loop takes, at most STEADY_ARMS, shortest first, as {"head", "arms": [loop...]};
+    None unless two or more. Any two must follow each other as each runs alone: the pass of one then the other
+    (steady_loop over the two paths as one) gives each pair the offset it has in its own pass - no stall reaches
+    across the switch. Each MAC / CLIP reader finds its flags in its own pass, none waits on Q or P, the counters'
+    conditions are the same in all, and no MOVE is left to the runtime stamp (dynamic): the pass decides each."""
+    paths = loop_paths(head, pairs, mask)
+    if not paths or len(paths) > STEADY_PATHS:
+        return None
+    variants = []
+    for path in sorted(paths, key=len):
+        moves = [i for i, (pc, _) in enumerate(path)
+                 if not pairs[pc][1] & 0x80000000 and (lower_kind(pairs[pc][0]) or ("",))[0] in ("move", "mr32", "mfir")
+                 and lower_kind(pairs[pc][0])[1] > 0]
+        if len(moves) > 2:
+            continue
+        for bits in range(1 << len(moves)):
+            stamped = {m: bool(bits >> k & 1) for k, m in enumerate(moves)}
+            loop = steady_loop(head, pairs, mask, path, stamped)
+            if loop is None or loop["dynamic"] or loop["q"] or loop["p"]:
+                continue
+            o, period = loop["o"], loop["period"]
+            own = True
+            for i, lk in enumerate(loop["lowers"]):
+                if lk[0] == "macread" and not [j for j in loop["flagged"] if j < i and o[j] + 4 <= o[i]]:
+                    own = False
+                if lk[0] == "clipread" and not [j for j in loop["clips"] if j < i and o[j] + 4 <= o[i]]:
+                    own = False
+            if own and loop["conditions"] == (variants or [loop])[0]["conditions"] and \
+                    all(arms_follow(head, pairs, mask, x, loop) for x in variants):
+                variants.append(loop)               # (shortest first, each one that goes with all kept before)
+            if len(variants) >= STEADY_ARMS:
+                break
+        if len(variants) >= STEADY_ARMS:
+            break
+    # A MOVE taken one way with no arm for the other is a guard of its own (rolled back): no store before it.
+    for x in list(variants):
+        for m, s in x["stamped"].items():
+            if not any(y["path"] == x["path"] and y["stamped"].get(m) == (not s) for y in variants) and \
+                    any(lk[0] == "sq" for lk in x["lowers"][:m]):
+                variants.remove(x)
+                break
+    if len(variants) < 2:
+        return None
+    return {"head": head, "arms": variants}
+
+
+def arms_follow(head: int, pairs: dict, mask: int, x: dict, y: dict) -> bool:
+    """Two arms (steady_arms) that follow each other either way with the offsets each has alone."""
+    for a, b in ((x, y), (y, x)):
+        both = dict(a["stamped"])
+        both.update({len(a["path"]) + i: s for i, s in b["stamped"].items()})
+        ab = steady_loop(head, pairs, mask, a["path"] + b["path"], both)
+        if ab is None or ab["period"] != a["period"] + b["period"] or \
+                ab["o"] != a["o"] + [t + a["period"] for t in b["o"]]:
+            return False
+    return True
 
 
 def steady_loops(pairs: dict, mask: int, unit: int) -> dict:
@@ -1399,11 +1569,574 @@ def steady_loops(pairs: dict, mask: int, unit: int) -> dict:
         if branch and static == "static":
             heads.add((pc + 8 + imm11(lower) * 8) & mask)
     loops = {}
+    guarded = os.environ.get("PS2HOST_VU_STEADY_GUARDS", "1") != "0"
     for head in sorted(heads):
         loop = steady_loop(head, pairs, mask)
+        if loop is not None and loop["guards"] and not guarded:
+            loop = None
+        if loop is None and guarded:
+            # Several passes (a data branch inside): the shortest one that steady_loop takes, its data branches
+            # guards - a pass that goes another way is rolled back and left to the blocks (2026-12-13, God of
+            # War II's clipping loops: program E0's 0CD8, 1258's 1728).
+            paths = loop_paths(head, pairs, mask)
+            if paths and len(paths) <= STEADY_PATHS:
+                for path in sorted(paths, key=len):
+                    loop = steady_loop(head, pairs, mask, path)
+                    if loop is not None:
+                        break
+        # Several ways a pass goes, each steady (steady_arms): all of them in one function, the one-path loop (if
+        # any) its fallback (PS2HOST_VU_STEADY_ARMS=0). PS2HOST_VU_ARMS=0 at generation: none (P1 2026-12-13).
+        if guarded and os.environ.get("PS2HOST_VU_ARMS", "1") != "0" and (loop is None or loop["guards"]):
+            armed = steady_arms(head, pairs, mask)
+            if armed is not None:
+                armed["path"] = armed["arms"][0]["path"]    # (the call site: the shortest arm's closing branch)
+                armed["single"] = loop
+                loop = armed
         if loop is not None:
             loops[head] = loop
+    # The same loop from another head (a branch into the middle of an arms loop's pass - God of War II's 0CD8 and
+    # 0D78, 0D40 going to 0D78): its one-path function would be called first in each pass and hold it, the arms
+    # function left the passes it rolls back. It yields to the arms (nothing while PS2HOST_VU_STEADY_ARMS is on).
+    # An arms loop that is a rotation of another (0D50 of 0CD8) yields the same way to the one with the most arms
+    # (then the lowest head); with the arms off it runs its one-path function as before.
+    armed = sorted(((-len(loop["arms"]), head, {pc for a in loop["arms"] for pc, _ in a["path"]})
+                    for head, loop in loops.items() if "arms" in loop), key=lambda t: (t[0], t[1]))
+    for head, loop in loops.items():
+        pcs = {pc for a in loop["arms"] for pc, _ in a["path"]} if "arms" in loop else {pc for pc, _ in loop["path"]}
+        if "arms" not in loop and not loop["guards"]:
+            continue
+        for _, other, other_pcs in armed:
+            if other == head:
+                break                               # (none before it in that order holds it: it stays)
+            if pcs <= other_pcs:
+                loop["yields"] = True
+                break
     return loops
+
+
+def steady_vi_locals(out: list) -> list:
+    """A steady function's VI registers (VI1-VI15) in locals viN (P1 2026-12-13, the profile of 0CD8's arms fn:
+    Vi + SetVi 22 % - the stores through QuadV may alias v.regs.vc, so every C::Vi was a load): loaded where the
+    passes start ("    u64 c = c0;"), every C::Vi(v, N) / C::SetVi(v, N, x); after it on the locals, written back
+    after the do-while (after its rollback, if any). The function's text as emit_steady / emit_steady_arms make it."""
+    import re
+    try:
+        start = out.index("    u64 c = c0;")
+        end = next(k for k in range(start, len(out)) if out[k].startswith("    } while ("))
+    except (ValueError, StopIteration):
+        return out
+    after = end + 1
+    if after < len(out) and out[after] == "    if (rolled) {":
+        after = next(k for k in range(after, len(out)) if out[k] == "    }") + 1
+    used, written = set(), set()
+    get = re.compile(r"C::Vi\(v, (\d+)\)")
+    put = re.compile(r"^(\s*)C::SetVi\(v, (\d+), (.*)\);$")
+    store_vi = re.compile(r"C::StoreVi<(\w+)>\(v, (.*), (\d+)\);")
+    body = []
+    for line in out[start:after]:
+        m = put.match(line)
+        if m and 0 < int(m.group(2)) < 16:
+            r = int(m.group(2))
+            written.add(r)
+            used.add(r)
+            line = "%svi%d = u32(%s) & 0xFFFFu;" % (m.group(1), r, m.group(3))
+        line = get.sub(lambda g: ("vi%s" % g.group(1)) if 0 < int(g.group(1)) < 16 else g.group(0), line)
+        # ISW / ISWR: StoreVi reads the VI by its number - the local's value instead (StoreViValue)
+        line = store_vi.sub(lambda g: ("C::StoreViValue<%s>(v, %s, %s);" % (
+            g.group(1), g.group(2), "vi%s" % g.group(3) if 0 < int(g.group(3)) < 16 else "0u")), line)
+        used |= {int(n) for n in re.findall(r"\bvi(\d+)\b", line) if 0 < int(n) < 16}
+        body.append(line)
+    if not used:
+        return out
+    load = ["    u32 vi%d = C::Vi(v, %d);" % (r, r) for r in sorted(used)]
+    store = ["    C::SetVi(v, %d, vi%d);" % (r, r) for r in sorted(written)]
+    return out[:start] + load + body + store + out[after:]
+
+
+def guard_text(gop: int, gregs: list) -> str:
+    """A data branch's condition as the blocks have it (emit_lower): the VI registers as they stand."""
+    cond = {0x28: "a == b", 0x29: "a != b", 0x2C: "a < 0", 0x2D: "a > 0", 0x2E: "a <= 0", 0x2F: "a >= 0"}[gop]
+    a = "std::int16_t(C::Vi(v, %d))" % gregs[0]
+    b = "std::int16_t(C::Vi(v, %d))" % gregs[1] if len(gregs) > 1 else "0"
+    return cond.replace("a", "(%s)" % a, 1).replace("b", "(%s)" % b, 1)
+
+
+def steady_pair(loop: dict, i: int, ctx: dict) -> list:
+    """One pair of a steady pass (emit_steady, emit_steady_arms): its lines after the guards, the locals named by
+    ctx["name"](i) (fmN, fcN, frN, ldN, mvN: the pair's index in a single pass, its node in an arm tree).
+    ctx: "sources" / "clip_sources" {i: (local, _)} - where a MAC / CLIP reader takes its flags, "flagged", "q",
+    "pq", "dynamic", "no_status", "stamp" (arms: each VF field written stamps its runtime ready local, rfR_L, at
+    c + its offset + 4), "decide" (arms: {i: local} - a MOVE whose change the pass tells: the bool)."""
+    lowers, uppers, o, path = loop["lowers"], loop["uppers"], loop["o"], loop["path"]
+    lk, uk = lowers[i], uppers[i]
+    nm = ctx["name"]
+    vf = lambda r: "vf%02d" % r if r else "vf00"
+    sources, clip_sources, flagged = ctx["sources"], ctx["clip_sources"], ctx["flagged"]
+    q, pq, dynamic = ctx["q"], ctx["pq"], ctx["dynamic"]
+    body = []
+    if any(i == land for _, _, land in q):
+        body.append("q = qn;")
+    if any(i == land for _, _, land in pq):
+        body.append("p = pn;")
+    held = None
+    div = None
+    efu = None
+    if lk[0] == "vi":
+        body += lk[1]
+    elif lk[0] == "lq":
+        _, it, dest, base, offset, step = lk
+        if step < 0:
+            body += setvi(base, "C::Vi(v, %d) - 1" % base)
+        body.append("const __m128i ld%s = _mm_loadu_si128(C::QuadV(v, C::Vi(v, %d) + 0x%Xu));"
+                    % (nm(i), base, offset & 0xFFFFFFFF))
+        if step > 0:
+            body += setvi(base, "C::Vi(v, %d) + 1" % base)
+        if it > 0:
+            held = (it, dest, "ld%s" % nm(i), False)
+    elif lk[0] == "sq":
+        _, fs, dest, base, offset, step = lk
+        if step < 0:
+            body += setvi(base, "C::Vi(v, %d) - 1" % base)
+        address = "C::Vi(v, %d) + 0x%Xu" % (base, offset & 0xFFFFFFFF)
+        if dest == 15:
+            body.append("_mm_storeu_si128(C::QuadV(v, %s), %s);" % (address, vf(fs)))
+        elif dest:
+            body.append("{ __m128i* to = C::QuadV(v, %s); _mm_storeu_si128(to, C::Blend(C::LaneMask(%du), %s, "
+                        "_mm_loadu_si128(to))); }" % (address, dest, vf(fs)))
+        if step > 0:
+            body += setvi(base, "C::Vi(v, %d) + 1" % base)
+    elif lk[0] in ("move", "mr32", "mfir"):
+        _, it, src, dest = lk
+        if lk[0] == "move":
+            value = vf(src)
+        elif lk[0] == "mr32":
+            value = "_mm_shuffle_epi32(%s, _MM_SHUFFLE(0, 3, 2, 1))" % vf(src)
+        else:
+            value = "_mm_set1_epi32(int(std::int16_t(C::Vi(v, %d))))" % src
+        body.append("const __m128i mv%s = C::Blend(C::LaneMask(%du), %s, %s);" % (nm(i), dest, value, vf(it)))
+        if i in dynamic.values():
+            body.append("if (_mm_movemask_epi8(_mm_cmpeq_epi32(mv%s, %s)) != 0xFFFF) rdy%s = c + %d;"
+                        % (nm(i), vf(it), nm(i), o[i] + 4))
+        if i in ctx.get("decide", {}):
+            body.append("%s = _mm_movemask_epi8(_mm_cmpeq_epi32(mv%s, %s)) != 0xFFFF;"
+                        % (ctx["decide"][i], nm(i), vf(it)))
+        elif i in ctx.get("expect", {}):
+            # (arms) a MOVE taken one way only: the other is a guard (rolled back)
+            body.append("if ((_mm_movemask_epi8(_mm_cmpeq_epi32(mv%s, %s)) != 0xFFFF) != %s) { rolled = true; break; }"
+                        % (nm(i), vf(it), "true" if ctx["expect"][i] else "false"))
+        held = (it, dest, "mv%s" % nm(i), True)
+    elif lk[0] == "mtir":
+        _, it, fs, fsf = lk
+        body += setvi(it, "C::Field(%s, %d) & 0xFFFF" % (vf(fs), fsf))
+    elif lk[0] == "macread":
+        _, op, it, is_ = lk
+        src = sources[i][0]
+        body += setvi(it, {0x18: "u32((C::Vi(v, %d) & 0xFFFF) == (%s & 0xFFFF))",
+                           0x1A: "C::Vi(v, %d) & %s", 0x1B: "C::Vi(v, %d) | %s"}[op] % (is_, src))
+    elif lk[0] == "clipread":
+        _, op, it, imm = lk
+        src = clip_sources[i][0]
+        body += setvi(it, {0x10: "u32((%s & 0xFFFFFF) == 0x%Xu)" % (src, imm),
+                           0x12: "u32((%s & 0x%Xu) != 0)" % (src, imm),
+                           0x13: "u32(((%s | 0x%Xu) & 0xFFFFFF) == 0xFFFFFF)" % (src, imm),
+                           0x1C: "%s & 0xFFF" % src}[op])
+    elif lk[0] == "div":
+        _, index, fs, fsf, ft, ftf = lk
+        if index == 0x38:
+            body.append("const u32 dv = C::DivBits(C::Field(%s, %d), C::Field(%s, %d));" % (vf(fs), fsf, vf(ft), ftf))
+        elif index == 0x39:
+            body.append("const u32 dv = C::SqrtBits(C::Field(%s, %d));" % (vf(ft), ftf))
+        else:
+            body.append("const u32 dv = C::RsqrtBits(C::Field(%s, %d), C::Field(%s, %d));" % (vf(fs), fsf, vf(ft), ftf))
+        div = True
+    elif lk[0] == "efu":
+        _, index, fs, fsf = lk
+        lines, value = efu_value(index, lambda lane: "lifted::Value(C::Field(%s, %d))" % (vf(fs), lane), fsf)
+        body.append("u32 ev;")
+        body.append("if (lifted::g_efu_exact) { alignas(16) u32 ef[4]; "
+                    "_mm_store_si128(reinterpret_cast<__m128i*>(ef), %s); ev = lifted::efu::Exact(0x%X, ef, %d); }"
+                    % (vf(fs), index, fsf))
+        body.append("else { %s }" % " ".join(lines + ["ev = lifted::Result(%s);" % value]))
+        efu = True
+    elif lk[0] == "mfp":
+        _, it, dest = lk
+        if it > 0:
+            held = (it, dest, "_mm_set1_epi32(int(p))", False)
+    upper_reg, upper_lanes = 0, 0
+    if uk[0] == "fmac":
+        _, op, operand, to, dest, fs, ft = uk
+        if i in flagged or (to != 0 and dest):
+            b = {4: "_mm_set1_epi32(int(q))", 5: "_mm_set1_epi32(int(iv))", 6: vf(ft)}.get(
+                operand, "C::Bc<%d>(%s)" % (operand, vf(ft)))
+            body.append("const __m128i fr%s = C::FmacV<%s>(%s, %s, acc);" % (nm(i), OP_NAMES[op], vf(fs), b))
+            result = "fr%s" % nm(i)
+            if i in flagged:
+                body.append("fm%s = C::MacOf<%du>(fr%s);" % (nm(i), dest, nm(i)))
+                if not ctx["no_status"]:
+                    body.append("sl = C::StatusOf(sl, fm%s); fs%s = sl;" % (nm(i), nm(i)))
+        if to != 0 and dest:
+            target = "acc" if to < 0 else vf(to)
+            if dest == 15:
+                body.append("%s = %s;" % (target, result))
+            else:
+                body.append("%s = C::Blend(C::LaneMask(%du), %s, %s);" % (target, dest, result, target))
+            if to > 0:
+                upper_reg, upper_lanes = to, dest
+    elif uk[0] == "clip":
+        _, fs, ft = uk
+        body.append("cl = C::ClipJudgeV(cl, %s, %s); fc%s = cl;" % (vf(fs), vf(ft), nm(i)))
+    elif uk[0] in ("itof", "ftoi"):
+        _, shift, ft, fs, dest = uk
+        if ft > 0 and dest:
+            result = "C::%sV<%d>(%s)" % ("Itof" if uk[0] == "itof" else "Ftoi", shift, vf(fs))
+            if dest == 15:
+                body.append("%s = %s;" % (vf(ft), result))
+            else:
+                body.append("%s = C::Blend(C::LaneMask(%du), %s, %s);" % (vf(ft), dest, result, vf(ft)))
+            upper_reg, upper_lanes = ft, dest
+    if lk[0] == "imm":
+        body.append("iv = iw%s;" % nm(i))
+    if held is not None:
+        it, dest, value, _ = held
+        landing = dest & ~(upper_lanes if upper_reg == it else 0)
+        if landing == 15:
+            body.append("%s = %s;" % (vf(it), value))
+        elif landing:
+            body.append("%s = C::Blend(C::LaneMask(%du), %s, %s);" % (vf(it), landing, value, vf(it)))
+    if div:
+        body.append("qn = dv;")
+    if efu:
+        body.append("pn = ev;")
+    for m, j in loop["before_move"].items():
+        if j == i:
+            body.append("rdy%s = c + %d;" % (nm(m), o[i] + 4))
+    if ctx.get("stamp"):
+        # (arms) every field this pair writes, as the pass's writes list has them: its ready cycle as it stands
+        for r, lane in loop["writes"][i]:
+            body.append("rf%d_%d = c + %d;" % (r, lane, o[i] + 4))
+    return body
+
+
+def steady_predicate(conditions: list) -> str:
+    """The counters' conditions (steady_loop's) as the pass will find them: true while the loop goes round."""
+    parts = []
+    cond = {0x28: "%s == %s", 0x29: "%s != %s", 0x2C: "%s < 0", 0x2D: "%s > 0", 0x2E: "%s <= 0", 0x2F: "%s >= 0"}
+
+    def term(reg, delta, step):
+        text = " + ".join(["C::Vi(v, %d)" % reg] + (["0x%Xu" % (delta & 0xFFFFFFFF)] if delta else []))
+        for r, sign in step:
+            text += (" + " if sign > 0 else " - ") + "C::Vi(v, %d)" % r
+        return "std::int16_t(u32(%s))" % text if delta or step else "std::int16_t(C::Vi(v, %d))" % reg
+
+    for op, values, taken in conditions:
+        terms = [term(reg, delta, step) for reg, delta, step in values]
+        text = cond[op] % tuple(terms + ["0"] * (2 - len(terms)))[:cond[op].count("%s")]
+        parts.append(("(%s)" if taken else "!(%s)") % text)
+    return " && ".join(parts) if parts else "true"
+
+
+def emit_steady_arms(fn: str, loop: dict, mask: int, no_status: bool = False, drops: frozenset = frozenset()) -> list:
+    """A steady loop of several arms (steady_arms) as one function: the passes after the first, each going the
+    way its data goes - the pairs the arms share once, and where they part (a data branch both ways, a MOVE that
+    changes its fields or not) an if / else into each arm's own, with its own offsets; a way none of them goes is a
+    guard, rolled back as emit_steady's. The ready cycles in locals as each pass stamps them (rfR_L), the flags of
+    the last pass by its arm. PS2HOST_VU_STEADY_ARMS=0: the one-path function (fn + "One") or none."""
+    arms, single = loop["arms"], loop.get("single")
+    out = []
+    one = fn + "One"
+    if single is not None:
+        out += emit_steady(one, single, mask, no_status, drops) + [""]
+    fallback = out + ["static void %s(Vu& v, u64& cyc, u64& count, u64 limit) {" % fn,
+                      ("    %s(v, cyc, count, limit);" % one) if single is not None else
+                      "    (void)v, (void)cyc, (void)count, (void)limit;", "}"]
+    if loop.get("yields"):
+        # (a rotation of another arms loop, steady_loops: that one's function holds the passes)
+        return out + ["static void %s(Vu& v, u64& cyc, u64& count, u64 limit) {" % fn,
+                      ("    if (!C::SteadyArmsOn()) %s(v, cyc, count, limit);" % one) if single is not None else
+                      "    (void)v, (void)cyc, (void)count, (void)limit;", "}"]
+    vf = lambda r: "vf%02d" % r if r else "vf00"
+    info = []
+    for a in arms:
+        flagged = [j for j in a["flagged"] if a["path"][j][0] not in drops]
+        o = a["o"]
+        sources, clip_sources = {}, {}
+        for i, lk in enumerate(a["lowers"]):
+            if lk[0] == "macread":
+                inside = [j for j in flagged if j < i and o[j] + 4 <= o[i]]
+                if not inside:
+                    return fallback
+                sources[i] = inside[-1]
+            if lk[0] == "clipread":
+                inside = [j for j in a["clips"] if j < i and o[j] + 4 <= o[i]]
+                if not inside:
+                    return fallback
+                clip_sources[i] = inside[-1]
+        info.append({"flagged": flagged, "sources": sources, "clip_sources": clip_sources, "names": {}})
+    if len({bool(x["flagged"]) for x in info}) > 1 or len({bool(a["clips"]) for a in arms}) > 1:
+        return fallback
+    has_flags, has_clips = bool(info[0]["flagged"]), bool(arms[0]["clips"])
+    has_p = any(lk[0] == "mfp" for a in arms for lk in a["lowers"])
+    nmax = max(len(a["path"]) for a in arms)
+
+    # The tree: shared pairs once, a decision where the arms part.
+    decls, imms, kept, counter, guard_ids = [], [], [], [0], []
+
+    def same(S, i):
+        a0 = arms[S[0]]
+        return all(i < len(arms[k]["path"]) and arms[k]["path"][i][0] == a0["path"][i][0] and
+                   arms[k]["o"][i] == a0["o"][i] for k in S)
+
+    def emit(S, pos, pad):
+        node = counter[0]
+        counter[0] += 1
+        m = pos
+        while same(S, m):
+            m += 1
+        dec, kind = None, None
+        if len(S) > 1:
+            for d in range(pos, m):
+                takens = {arms[k]["path"][d][1] for k in S}
+                stamps = {arms[k]["stamped"].get(d) for k in S}
+                if len(takens) > 1 or len(stamps) > 1:
+                    if dec is not None:
+                        return None                     # (two places that part in one stretch: not taken)
+                    dec, kind = d, "branch" if len(takens) > 1 else "move"
+            if dec is None:
+                return None
+        rep = S[0]
+        a = arms[rep]
+        lines = []
+        decide = "d%d" % node
+        if dec is not None:
+            decls.append("    bool %s = false;" % decide)
+        for i in range(pos, m):
+            pc = a["path"][i][0]
+            name = "%d_%d" % (node, i)
+            for k in S:
+                info[k]["names"][i] = name
+            names = info[rep]["names"]
+            lines.append("// %d: 0x%04X" % (i, pc))
+            for g, gop, gregs, gtaken in a["guards"]:
+                if g != i:
+                    continue
+                if dec == i and kind == "branch":
+                    lines.append("%s = %s;" % (decide, guard_text(gop, gregs)))
+                else:
+                    lines.append("if (%s(%s)) { PS2HOST_VU_STEADY_GUARD(%d); rolled = true; break; }  // 0x%04X"
+                                 % ("!" if gtaken else "", guard_text(gop, gregs), len(guard_ids), pc))
+                    guard_ids.append(pc)
+            ctx = {"name": lambda j, names=names: names[j],
+                   "sources": {j: ("fm" + names[s], None) for j, s in info[rep]["sources"].items() if j == i},
+                   "clip_sources": {j: ("fc" + names[s], None) for j, s in info[rep]["clip_sources"].items()
+                                    if j == i},
+                   "flagged": info[rep]["flagged"], "q": [], "pq": [], "dynamic": {}, "no_status": no_status,
+                   "decide": {i: decide} if dec == i and kind == "move" else {},
+                   "expect": {i: a["stamped"][i]} if i in a["stamped"] and not (dec == i and kind == "move") else {}}
+            pair = steady_pair(a, i, ctx)
+            if a["lowers"][i][0] == "imm":
+                imms.append((name, pc))
+            for f, j in ((f, j) for j in info[rep]["flagged"] if j == i for f in ("fm", "fs")):
+                decls.append("    u32 %s%s = 0;" % (f, name))
+            if i in a["clips"]:
+                decls.append("    u32 fc%s = 0;" % name)
+            lines.append("{")
+            lines += ["    " + line for line in pair]
+            lines.append("}")
+        if len(S) == 1:
+            names = info[rep]["names"]
+            # The pass done: what the write-back takes from the last pass, kept by its arm (a pass rolled back
+            # leaves these as they were - none of a pass's own locals is saved for it).
+            # (only those it uses: the newest that lands by the pass's end, the ones after it, the last MAC)
+            end = []
+            fl, cls, per = info[rep]["flagged"], a["clips"], a["period"]
+            need_m = [j for j in fl if a["o"][j] + 4 > per] + [j for j in fl if a["o"][j] + 4 <= per][-1:] + fl[-1:]
+            need_c = [j for j in cls if a["o"][j] + 4 > per] + [j for j in cls if a["o"][j] + 4 <= per][-1:]
+            for j in sorted(set(need_m)):
+                end.append("cm%d_%d = fm%s; cs%d_%d = fs%s;" % (rep, j, names[j], rep, j, names[j]))
+                kept.append("    u32 cm%d_%d = 0, cs%d_%d = 0;" % (rep, j, rep, j))
+            for j in sorted(set(need_c)):
+                end.append("cc%d_%d = fc%s;" % (rep, j, names[j]))
+                kept.append("    u32 cc%d_%d = 0;" % (rep, j))
+            if has_flags:
+                last = info[rep]["flagged"][-1]
+                end.append("lm = fm%s; ls = fs%s;" % (names[last], names[last]))
+            if has_clips:
+                end.append("lc = fc%s;" % names[a["clips"][-1]])
+            end += ["lastv = %d; lastc = c; lp%d = c; c += %d; count += %d; ++done;"
+                    % (rep, rep, a["period"], len(a["path"])),
+                    "PS2HOST_VU_STEADY_ARM(%d);" % rep]
+            return [pad + line for line in lines + end]
+        groups = {}
+        for k in S:
+            value = arms[k]["path"][dec][1] if kind == "branch" else arms[k]["stamped"].get(dec)
+            groups.setdefault(bool(value), []).append(k)
+        if len(groups) != 2:
+            return None
+        yes, no = emit(groups[True], m, "    "), emit(groups[False], m, "    ")
+        if yes is None or no is None:
+            return None
+        return [pad + line for line in lines + ["if (%s) {" % decide] + yes + ["} else {"] + no + ["}"]]
+
+    tree = emit(list(range(len(arms))), 0, "        ")
+    if tree is None:
+        return fallback
+
+    regs, written, vis = set(), set(), set()
+    for a in arms:
+        for w in a["writes"]:
+            written |= {f[0] for f in w}
+        for r in a["reads"]:
+            regs |= {f[0] for f in r}
+        for lk in a["lowers"]:
+            if lk[0] == "vi":
+                vis |= {int(s[len("C::SetVi(v, "):].split(",")[0]) for s in lk[1] if s.startswith("C::SetVi(v, ")}
+            elif lk[0] in ("lq", "sq") and lk[5]:
+                vis.add(lk[3])
+            elif lk[0] in ("mtir", "macread", "clipread"):
+                vis.add(lk[1] if lk[0] == "mtir" else lk[2])
+            elif lk[0] in ("move", "mr32", "mfir") and lk[1] > 0:
+                written.add(lk[1])
+    written.discard(0)
+    regs = sorted((regs | written) - {0})
+    written = sorted(written)
+    vis = sorted(r for r in vis if 0 < r < 16)
+    acc_written = any(uk[0] == "fmac" and uk[3] == -1 for a in arms for uk in a["uppers"])
+
+    out += ["static void %s(Vu& v, u64& cyc, u64& count, u64 limit) {" % fn,
+            "#if PS2HOST_VU_RELAXED_VARIANT && PS2RT_VU_SSE && !PS2RT_VU_SSE2NEON"]
+    if single is not None:
+        out.append("    if (!C::SteadyArmsOn()) { %s(v, cyc, count, limit); return; }" % one)
+    else:
+        out.append("    if (!C::SteadyArmsOn()) return;")
+    out += ["    static C::SteadyGauge gauge;",
+            "    if (!C::SteadyOn() || !C::SteadyGuardsOn() || count + %d > limit || !(%s)) "
+            "{ PS2HOST_VU_STEADY_NO(0); return; }" % (nmax, steady_predicate(arms[0]["conditions"])),
+            "    const u64 c0 = cyc;",
+            "    if (C::GaugeOff(gauge)) return;"]
+    # Fields read before the pass writes them: landed by their first read in whichever arm reads them first.
+    first = {}
+    for a in arms:
+        for i in range(len(a["path"])):
+            for f in a["reads"][i]:
+                if f[0] and not any(f in a["writes"][j] for j in range(i)):
+                    first[f] = min(first.get(f, 1 << 30), a["o"][i])
+    for (r, lane), at in sorted(first.items()):
+        out.append("    if (C::Ready(v, %d, %d) > c0 + %d) { PS2HOST_VU_STEADY_NO(1); return; }" % (r, lane, at))
+    out.append("    if (C::QBusy(v)) { PS2HOST_VU_STEADY_NO(2); return; }")
+    out.append("    if (!C::SteadyCanEnter(v)) { PS2HOST_VU_STEADY_NO(4); return; }")
+    if has_flags:
+        out.append("    u32 sl = C::StatusLatestNow(v), pm = 0, ps = 0, lm = 0, ls = 0;")
+    out.append("    u64 passes = 0, done = 0, lastc = c0;")
+    out.append("    int lastv = -1;")
+    if has_clips:
+        out.append("    u32 cl = C::ClipLatest(v), pcl = 0, lc = 0;")
+    out += decls
+    out.append("    const __m128i vf00 = C::Reg(v, 0);")
+    for r in regs:
+        out.append("    __m128i %s = C::Reg(v, %d);" % (vf(r), r))
+    out.append("    __m128i acc = C::AccReg(v);")
+    out.append("    u32 q = C::Vi(v, lifted::kRegQ), qn = C::QNext(v);")
+    if has_p:
+        out.append("    u32 p = C::PNow(v), pn = C::PNext(v);")
+    out.append("    u32 iv = v.regs.vc[lifted::kRegI];")
+    for name, pc in imms:
+        out.append("    const u32 iw%s = C::IWord(v, 0x%Xu);" % (name, pc & mask))
+    # The ready cycles: a field's last write in each arm (its offset), stamped at the write-back from the start of
+    # that arm's last pass (lpK, ~0 for none) - the latest of them, as the passes would have left it.
+    stamps = {}
+    for k, a in enumerate(arms):
+        for j, w in enumerate(a["writes"]):
+            for f in w:
+                if f[0]:
+                    stamps.setdefault(f, {})[k] = a["o"][j] + 4
+    out += ["    u64 lp%d = ~u64(0);" % k for k in range(len(arms))]
+    out += kept
+    out.append("    u64 c = c0;")
+    saved = [("u32", "C::Vi(v, %d)" % r, "vi%d" % r) for r in vis]
+    saved += [("__m128i", vf(r), None) for r in written]
+    if acc_written:
+        saved.append(("__m128i", "acc", None))
+    saved += [("u32", "q", None), ("u32", "qn", None), ("u32", "iv", None)]
+    if has_p:
+        saved += [("u32", "p", None), ("u32", "pn", None)]
+    if has_flags:
+        saved += [("u32", "sl", None), ("u32", "pm", None), ("u32", "ps", None)]
+    saved.append(("u64", "passes", None))
+    if has_clips:
+        saved += [("u32", "cl", None), ("u32", "pcl", None)]
+    for t, expr, name in saved:
+        out.append("    %s sv_%s;" % (t, name or expr))
+    out.append("    bool rolled = false;")
+    out.append("    do {")
+    for t, expr, name in saved:
+        out.append("        sv_%s = %s;" % (name or expr, expr))
+    prev = (["pm = lm, ps = ls"] if has_flags else []) + (["pcl = lc"] if has_clips else [])
+    out.append("        if (passes++) %s;" % ", ".join(prev) if prev else "        ++passes;")
+    out += tree
+    out.append("    } while (count + %d <= limit && (%s));" % (nmax, steady_predicate(arms[0]["conditions"])))
+    out.append("    if (rolled) {")
+    for t, expr, name in saved:
+        out.append("        C::SetVi(v, %s, sv_%s);" % (name[2:], name) if name else "        %s = sv_%s;" % (expr, expr))
+    out.append("    }")
+    out.append("    C::GaugeNote(gauge, done);")
+    out.append("    if (!done) { PS2HOST_VU_STEADY_NO(5); return; }      // not one pass: nothing changed")
+    out.append("    if (rolled) PS2HOST_VU_STEADY_NO(6);")
+    out.append("    C::SteadyLand(v);")
+    for r in written:
+        out.append("    C::Put(v, %d, %s);" % (r, vf(r)))
+    if acc_written:
+        out.append("    C::PutAcc(v, acc);")
+    if imms:
+        out.append("    v.regs.vc[lifted::kRegI] = iv;")
+    by = {}
+    for (r, lane), per in sorted(stamps.items()):
+        by.setdefault((r, tuple(sorted(per.items()))), 0)
+        by[(r, tuple(sorted(per.items())))] |= 8 >> lane
+    for (r, per), lanes in sorted(by.items()):
+        terms = " ".join("if (lp%d != ~u64(0) && lp%d + %d > t) t = lp%d + %d;" % (k, k, at, k, at) for k, at in per)
+        out.append("    { u64 t = 0; %s if (t) C::SetReady(v, %d, %du, t); }" % (terms, r, lanes))
+    out.append("    C::SteadyLeave(v, q, C::QNext(v), false, C::QReady(v), c - 1);")
+    # The last pass's flags (P's cut, 2026-12-13): the blocks go on at c, so what lands by then (its pair's issue
+    # + 4 <= the period) is landed now - the newest of it, the older ones it replaces (MAC, STATUS's low bits;
+    # its STATUS holds the sticky bits of all before) - and only the rest queued: no queue overflow.
+    out.append("    switch (lastv) {")
+    for k, a in enumerate(arms):
+        out.append("    case %d:" % k)
+        landed_m = [j for j in info[k]["flagged"] if a["o"][j] + 4 <= a["period"]]
+        landed_c = [j for j in a["clips"] if a["o"][j] + 4 <= a["period"]]
+        if landed_m:
+            out.append("        C::LandMac(v, cm%d_%d, cs%d_%d);" % (k, landed_m[-1], k, landed_m[-1]))
+        elif has_flags:
+            out.append("        if (passes > 1) C::LandMac(v, pm, ps);")
+        if landed_c:
+            out.append("        C::LandClip(v, cc%d_%d);" % (k, landed_c[-1]))
+        elif has_clips:
+            out.append("        if (passes > 1) C::LandClip(v, pcl);")
+        for j in sorted(info[k]["flagged"] + a["clips"]):
+            if j in landed_m or j in landed_c:
+                continue
+            if j in a["clips"]:
+                out.append("        C::QueueFlags(v, lastc + %d, 0u, 0u, cc%d_%d, false, true);" % (a["o"][j], k, j))
+            else:
+                out.append("        C::QueueFlags(v, lastc + %d, cm%d_%d, cs%d_%d, 0u, true, false);"
+                           % (a["o"][j], k, j, k, j))
+        if has_flags:
+            last = info[k]["flagged"][-1]
+            out.append("        C::SteadyLatest(v, cm%d_%d, sl, %s);" % (k, last, "false" if no_status else "true"))
+        out.append("        break;")
+    out.append("    }")
+    if has_clips:
+        out.append("    C::SteadyClip(v, cl);")
+    out.append("    PS2HOST_VU_STEADY_RAN(done);")
+    out.append("    cyc = c;")
+    out.append("#else")
+    out.append("    (void)v, (void)cyc, (void)count, (void)limit;")
+    out.append("#endif")
+    out.append("}")
+    if os.environ.get("PS2HOST_VU_VI_LOCALS", "1") != "0":
+        k = out.index("static void %s(Vu& v, u64& cyc, u64& count, u64 limit) {" % fn)
+        out = out[:k] + steady_vi_locals(out[k:])
+    return out
 
 
 def steady_name(name: str, head: int) -> str:
@@ -1442,22 +2175,63 @@ def emit_steady(fn: str, loop: dict, mask: int, no_status: bool = False, drops: 
             sources[i] = ("mx%d" % i, before[-1])
         else:
             return ["static void %s(Vu&, u64&, u64&, u64) {}" % fn]
+    # CLIP the same way: a judgement of the pass four pairs back or more (fcN), else the pass before's (cxN; in the
+    # first pass what the queue holds at that cycle: ClipAt).
+    clips, guards = loop.get("clips", []), loop.get("guards", [])
+    clip_sources = {}
+    for i, lk in enumerate(lowers):
+        if lk[0] != "clipread":
+            continue
+        inside = [j for j in clips if j < i and o[j] + 4 <= o[i]]
+        before = [j for j in clips if o[j] + 4 - period <= o[i]]
+        if inside:
+            clip_sources[i] = ("fc%d" % inside[-1], None)
+        elif before:
+            clip_sources[i] = ("cx%d" % i, before[-1])
+        else:
+            return ["static void %s(Vu&, u64&, u64&, u64) {}" % fn]
+    # Guarded (data branches checked as the pass runs, rolled back where one goes another way) or judging CLIP: the
+    # queued flags landed once a pass is done (SteadyLand), so a pass rolled back leaves nothing changed.
+    guarded = bool(guards or clips or clip_sources)
+    passes_kept = bool(flagged or clips)
+    vi_written = set()
+    for lk in lowers:
+        if lk[0] == "vi":
+            vi_written |= {int(s[len("C::SetVi(v, "):].split(",")[0]) for s in lk[1] if s.startswith("C::SetVi(v, ")}
+        elif lk[0] in ("lq", "sq") and lk[5]:
+            vi_written.add(lk[3])
+        elif lk[0] in ("mtir", "macread", "clipread"):
+            vi_written.add(lk[1] if lk[0] == "mtir" else lk[2])
+    vi_written = sorted(r for r in vi_written if 0 < r < 16)
 
     def predicate():
         parts = []
         cond = {0x28: "%s == %s", 0x29: "%s != %s", 0x2C: "%s < 0", 0x2D: "%s > 0", 0x2E: "%s <= 0",
                 0x2F: "%s >= 0"}
+        def term(reg, delta, step):
+            # the VI as the pass will find it: its value now, the immediates and the steps by other VIs before
+            # the branch (those VIs the pass never writes: their values now)
+            parts = ["C::Vi(v, %d)" % reg] + (["0x%Xu" % (delta & 0xFFFFFFFF)] if delta else [])
+            text = " + ".join(parts)
+            for r, sign in step:
+                text += (" + " if sign > 0 else " - ") + "C::Vi(v, %d)" % r
+            return "std::int16_t(u32(%s))" % text if delta or step else "std::int16_t(C::Vi(v, %d))" % reg
+
         for op, values, taken in loop["conditions"]:
-            terms = ["std::int16_t(u32(C::Vi(v, %d) + 0x%Xu))" % (reg, delta & 0xFFFFFFFF) if delta else
-                     "std::int16_t(C::Vi(v, %d))" % reg for reg, delta in values]
+            terms = [term(reg, delta, step) for reg, delta, step in values]
             text = cond[op] % tuple(terms + ["0"] * (2 - len(terms)))[:cond[op].count("%s")]
             parts.append(("(%s)" if taken else "!(%s)") % text)
         return " && ".join(parts) if parts else "true"
 
     out = ["static void %s(Vu& v, u64& cyc, u64& count, u64 limit) {" % fn,
            "#if PS2HOST_VU_RELAXED_VARIANT && PS2RT_VU_SSE && !PS2RT_VU_SSE2NEON",
-           "    if (!C::SteadyOn() || count + %d > limit || !(%s)) return;" % (n, predicate()),
+           "    if (!C::SteadyOn() || %s%scount + %d > limit || !(%s)) return;"
+           % ("C::SteadyArmsOn() || " if loop.get("yields") else "", "!C::SteadyGuardsOn() || " if guarded else "",
+              n, predicate()),
            "    const u64 c0 = cyc;"]
+    if guards:
+        out[2:2] = ["    static C::SteadyGauge gauge;"]
+        out.insert(4, "    if (C::GaugeOff(gauge)) return;")
     # Fields read before the pass writes them: landed by their first read.
     first = {}
     for i in range(n):
@@ -1476,19 +2250,43 @@ def emit_steady(fn: str, loop: dict, mask: int, no_status: bool = False, drops: 
         for i in loop["lands"]:
             if i < land:
                 out.append("    if (C::QReady(v) <= c0 + %d) return;" % o[i])
+    # P as Q (P1 2026-12-13): with no EFU op in the pass, nothing in flight (SteadyEnter); with them, P as the
+    # last one leaves it - landed, or (the last landing in the next pass) in flight to land at its landing pair.
+    pq = loop["p"]
+    p_wraps = pq[-1] if pq and pq[-1][2] <= pq[-1][0] else None
+    if pq and p_wraps is None:
+        out.append("    if (C::PBusy(v)) return;")
+    elif pq:
+        d, latency, land = p_wraps
+        out.append("    if (!C::PBusy(v) || C::PReady(v) > c0 + %d) return;" % o[land])
+        for i in loop["lands"]:
+            if i < land:
+                out.append("    if (C::PReady(v) <= c0 + %d) return;" % o[i])
     for i, (name, j) in sorted(sources.items()):
         if j is not None:
             out.append("    u32 %s = C::MacAt(v, c0 + %d);" % (name, o[i]))
-    out.append("    if (!C::SteadyEnter(v)) return;")
+    for i, (name, j) in sorted(clip_sources.items()):
+        if j is not None:
+            out.append("    u32 %s = C::ClipAt(v, c0 + %d);" % (name, o[i]))
+    if guarded:
+        out.append("    if (!C::SteadyCanEnter(v%s)) return;" % (", true" if pq else ""))
+    else:
+        out.append("    if (!C::SteadyEnter(v%s)) return;" % (", true" if pq else ""))
     if flagged:
         out.append("    u32 sl = C::StatusLatestNow(v), pm = 0, ps = 0;")
-        out.append("    u64 passes = 0;")
         out += ["    u32 fm%d = 0, fs%d = 0;" % (j, j) for j in flagged]
+    if passes_kept:
+        out.append("    u64 passes = 0;")
+    if clips:
+        out.append("    u32 cl = C::ClipLatest(v), pcl = 0;")
+        out += ["    u32 fc%d = 0;" % j for j in clips]
     out.append("    const __m128i vf00 = C::Reg(v, 0);")
     for r in sorted(regs):
         out.append("    __m128i %s = C::Reg(v, %d);" % (vf(r), r))
     out.append("    __m128i acc = C::AccReg(v);")
     out.append("    u32 q = C::Vi(v, lifted::kRegQ), qn = C::QNext(v);")
+    if pq or any(lk[0] == "mfp" for lk in lowers):
+        out.append("    u32 p = C::PNow(v), pn = C::PNext(v);")
     out.append("    u32 iv = v.regs.vc[lifted::kRegI];")
     for i, (pc, _) in enumerate(path):
         if lowers[i][0] == "imm":
@@ -1497,115 +2295,48 @@ def emit_steady(fn: str, loop: dict, mask: int, no_status: bool = False, drops: 
     for i in moves:
         out.append("    u64 rdy%d = 0;" % i)
     out.append("    u64 c = c0;")
+    # What a pass changes, kept as it starts (a guard rolls it back): its VI registers, the locals.
+    saved = []
+    if guards:
+        written_regs = sorted(r for r in regs if any(f[0] == r for w in writes for f in w) or
+                              any(f[0] == r for f in loop["moved"]))
+        saved += [("u32", "C::Vi(v, %d)" % r, "vi%d" % r) for r in vi_written]
+        saved += [("__m128i", vf(r), None) for r in written_regs]
+        if acc_written:
+            saved.append(("__m128i", "acc", None))
+        saved += [("u32", "q", None), ("u32", "qn", None), ("u32", "iv", None)]
+        if pq or any(lk[0] == "mfp" for lk in lowers):
+            saved += [("u32", "p", None), ("u32", "pn", None)]
+        if flagged:
+            saved += [("u32", "sl", None), ("u32", "pm", None), ("u32", "ps", None)]
+            saved += [("u32", "fm%d" % j, None) for j in flagged] + [("u32", "fs%d" % j, None) for j in flagged]
+        if passes_kept:
+            saved.append(("u64", "passes", None))
+        if clips:
+            saved += [("u32", "cl", None), ("u32", "pcl", None)] + [("u32", "fc%d" % j, None) for j in clips]
+        saved += [("u64", "rdy%d" % i, None) for i in moves]
+        for t, expr, name in saved:
+            out.append("    %s sv_%s;" % (t, name or expr))
+        out.append("    bool rolled = false;")
     out.append("    do {")
-    if flagged:
-        out.append("        if (passes++) pm = fm%d, ps = fs%d;" % (flagged[-1], flagged[-1]))
+    for t, expr, name in saved:
+        out.append("        sv_%s = %s;" % (name or expr, expr))
+    if passes_kept:
+        prev = []
+        if flagged:
+            prev.append("pm = fm%d, ps = fs%d" % (flagged[-1], flagged[-1]))
+        if clips:
+            prev.append("pcl = fc%d" % clips[-1])
+        out.append("        if (passes++) %s;" % ", ".join(prev))
     body = []
+    ctx = {"name": str, "sources": sources, "clip_sources": clip_sources, "flagged": flagged, "q": q, "pq": pq,
+           "dynamic": dynamic, "no_status": no_status}
     for i, (pc, _) in enumerate(path):
-        lk, uk = lowers[i], uppers[i]
         body.append("// %d: 0x%04X" % (i, pc))
-        if any(i == land for _, _, land in q):
-            body.append("q = qn;")
-        held = None
-        div = None
-        if lk[0] == "vi":
-            body += lk[1]
-        elif lk[0] == "lq":
-            _, it, dest, base, offset, step = lk
-            if step < 0:
-                body += setvi(base, "C::Vi(v, %d) - 1" % base)
-            body.append("const __m128i ld%d = _mm_loadu_si128(C::QuadV(v, C::Vi(v, %d) + 0x%Xu));"
-                        % (i, base, offset & 0xFFFFFFFF))
-            if step > 0:
-                body += setvi(base, "C::Vi(v, %d) + 1" % base)
-            if it > 0:
-                held = (it, dest, "ld%d" % i, False)
-        elif lk[0] == "sq":
-            _, fs, dest, base, offset, step = lk
-            if step < 0:
-                body += setvi(base, "C::Vi(v, %d) - 1" % base)
-            address = "C::Vi(v, %d) + 0x%Xu" % (base, offset & 0xFFFFFFFF)
-            if dest == 15:
-                body.append("_mm_storeu_si128(C::QuadV(v, %s), %s);" % (address, vf(fs)))
-            elif dest:
-                body.append("{ __m128i* to = C::QuadV(v, %s); _mm_storeu_si128(to, C::Blend(C::LaneMask(%du), %s, "
-                            "_mm_loadu_si128(to))); }" % (address, dest, vf(fs)))
-            if step > 0:
-                body += setvi(base, "C::Vi(v, %d) + 1" % base)
-        elif lk[0] in ("move", "mr32", "mfir"):
-            _, it, src, dest = lk
-            if lk[0] == "move":
-                value = vf(src)
-            elif lk[0] == "mr32":
-                value = "_mm_shuffle_epi32(%s, _MM_SHUFFLE(0, 3, 2, 1))" % vf(src)
-            else:
-                value = "_mm_set1_epi32(int(std::int16_t(C::Vi(v, %d))))" % src
-            body.append("const __m128i mv%d = C::Blend(C::LaneMask(%du), %s, %s);" % (i, dest, value, vf(it)))
-            if i in dynamic.values():
-                body.append("if (_mm_movemask_epi8(_mm_cmpeq_epi32(mv%d, %s)) != 0xFFFF) rdy%d = c + %d;"
-                            % (i, vf(it), i, o[i] + 4))
-            held = (it, dest, "mv%d" % i, True)
-        elif lk[0] == "mtir":
-            _, it, fs, fsf = lk
-            body += setvi(it, "C::Field(%s, %d) & 0xFFFF" % (vf(fs), fsf))
-        elif lk[0] == "macread":
-            _, op, it, is_ = lk
-            src = sources[i][0]
-            body += setvi(it, {0x18: "u32((C::Vi(v, %d) & 0xFFFF) == (%s & 0xFFFF))",
-                               0x1A: "C::Vi(v, %d) & %s", 0x1B: "C::Vi(v, %d) | %s"}[op] % (is_, src))
-        elif lk[0] == "div":
-            _, index, fs, fsf, ft, ftf = lk
-            if index == 0x38:
-                body.append("const u32 dv = C::DivBits(C::Field(%s, %d), C::Field(%s, %d));" % (vf(fs), fsf, vf(ft), ftf))
-            elif index == 0x39:
-                body.append("const u32 dv = C::SqrtBits(C::Field(%s, %d));" % (vf(ft), ftf))
-            else:
-                body.append("const u32 dv = C::RsqrtBits(C::Field(%s, %d), C::Field(%s, %d));" % (vf(fs), fsf, vf(ft), ftf))
-            div = True
-        upper_reg, upper_lanes = 0, 0
-        if uk[0] == "fmac":
-            _, op, operand, to, dest, fs, ft = uk
-            if i in flagged or (to != 0 and dest):
-                b = {4: "_mm_set1_epi32(int(q))", 5: "_mm_set1_epi32(int(iv))", 6: vf(ft)}.get(
-                    operand, "C::Bc<%d>(%s)" % (operand, vf(ft)))
-                body.append("const __m128i fr%d = C::FmacV<%s>(%s, %s, acc);" % (i, OP_NAMES[op], vf(fs), b))
-                result = "fr%d" % i
-                if i in flagged:
-                    body.append("fm%d = C::MacOf<%du>(fr%d);" % (i, dest, i))
-                    if not no_status:
-                        body.append("sl = C::StatusOf(sl, fm%d); fs%d = sl;" % (i, i))
-            if to != 0 and dest:
-                target = "acc" if to < 0 else vf(to)
-                if dest == 15:
-                    body.append("%s = %s;" % (target, result))
-                else:
-                    body.append("%s = C::Blend(C::LaneMask(%du), %s, %s);" % (target, dest, result, target))
-                if to > 0:
-                    upper_reg, upper_lanes = to, dest
-        elif uk[0] in ("itof", "ftoi"):
-            _, shift, ft, fs, dest = uk
-            if ft > 0 and dest:
-                result = "C::%sV<%d>(%s)" % ("Itof" if uk[0] == "itof" else "Ftoi", shift, vf(fs))
-                if dest == 15:
-                    body.append("%s = %s;" % (vf(ft), result))
-                else:
-                    body.append("%s = C::Blend(C::LaneMask(%du), %s, %s);" % (vf(ft), dest, result, vf(ft)))
-                upper_reg, upper_lanes = ft, dest
-        if lk[0] == "imm":
-            body.append("iv = iw%d;" % i)
-        if held is not None:
-            it, dest, value, _ = held
-            landing = dest & ~(upper_lanes if upper_reg == it else 0)
-            if landing == 15:
-                body.append("%s = %s;" % (vf(it), value))
-            elif landing:
-                body.append("%s = C::Blend(C::LaneMask(%du), %s, %s);" % (vf(it), landing, value, vf(it)))
-        if div:
-            body.append("qn = dv;")
-        for m, j in loop["before_move"].items():
-            if j == i:
-                body.append("rdy%d = c + %d;" % (m, o[i] + 4))
-        # (A pair's lower temporaries in a scope of their own.)
+        for g, gop, gregs, gtaken in guards:
+            if g == i:
+                body.append("if (%s(%s)) { rolled = true; break; }" % ("!" if gtaken else "", guard_text(gop, gregs)))
+        body += steady_pair(loop, i, ctx)
     # Scope each pair: its temporaries are per pair.
     grouped, current = [], None
     for line in body:
@@ -1623,9 +2354,26 @@ def emit_steady(fn: str, loop: dict, mask: int, no_status: bool = False, drops: 
     for i, (name, j) in sorted(sources.items()):
         if j is not None:
             out.append("        %s = fm%d;" % (name, j))
+    for i, (name, j) in sorted(clip_sources.items()):
+        if j is not None:
+            out.append("        %s = fc%d;" % (name, j))
     out.append("        c += %d;" % period)
     out.append("        count += %d;" % n)
     out.append("    } while (count + %d <= limit && (%s));" % (n, predicate()))
+    if guards:
+        # A pass that went another way: as it started (its VI registers, the locals) - the blocks run it.
+        out.append("    if (rolled) {")
+        for t, expr, name in saved:
+            if name:
+                out.append("        C::SetVi(v, %s, sv_%s);" % (name[2:], name))
+            else:
+                out.append("        %s = sv_%s;" % (expr, expr))
+        out.append("    }")
+        out.append("    C::GaugeNote(gauge, (c - c0) / %d);" % period)
+        out.append("    if (c == c0) { PS2HOST_VU_STEADY_NO(5); return; }      // not one pass: nothing changed")
+        out.append("    if (rolled) PS2HOST_VU_STEADY_NO(6);")
+    if guarded:
+        out.append("    C::SteadyLand(v);")
     for r in sorted(regs):
         if any(f[0] == r for w in writes for f in w) or any(f[0] == r for f in loop["moved"]):
             out.append("    C::Put(v, %d, %s);" % (r, vf(r)))
@@ -1658,18 +2406,53 @@ def emit_steady(fn: str, loop: dict, mask: int, no_status: bool = False, drops: 
     else:
         d, latency, land = q[-1]
         out.append("    C::SteadyLeave(v, q, qn, %s, last + %d, c - 1);" % ("true" if wraps else "false", o[d] + latency))
-    if flagged:
-        # The flags as the blocks would leave them: the pass before the last's landed, the last's queued at their
-        # pairs' issues (QueueFlags lands what it must as it goes), the latest ones the last FMAC's.
+    if pq:
+        d, latency, land = pq[-1]
+        out.append("    C::SteadyLeaveP(v, p, pn, %s, last + %d);" % ("true" if p_wraps else "false", o[d] + latency))
+    # The flags as the blocks would leave them: the last pass's that land by c (the blocks go on there: its pair's
+    # issue + 4 <= the period) landed now - the newest, which holds what the older ones would leave (MAC, STATUS's
+    # low bits; its STATUS the sticky bits before it) - else the pass before the last's; the rest of the last
+    # pass's queued at their pairs' issues, nothing in the queue before them (SteadyEnter / SteadyLand), the
+    # latest ones the last FMAC's (P's cut, P1 2026-12-13: 15 queued a run overflowed the queue of 8).
+    landed_m = [j for j in flagged if o[j] + 4 <= period]
+    landed_c = [j for j in clips if o[j] + 4 <= period]
+    if landed_m:
+        out.append("    C::LandMac(v, fm%d, fs%d);" % (landed_m[-1], landed_m[-1]))
+    elif flagged:
         out.append("    if (passes > 1) C::LandMac(v, pm, ps);")
-        for j in flagged:
+    if landed_c:
+        out.append("    C::LandClip(v, fc%d);" % landed_c[-1])
+    elif clips:
+        out.append("    if (passes > 1) C::LandClip(v, pcl);")
+    # (In issue order, MAC's and CLIP's: one queue.)
+    for j in sorted(flagged + clips):
+        if j in landed_m or j in landed_c:
+            continue
+        if j in clips:
+            out.append("    C::QueueFlags(v, last + %d, 0u, 0u, fc%d, false, true);" % (o[j], j))
+        else:
             out.append("    C::QueueFlags(v, last + %d, fm%d, fs%d, 0u, true, false);" % (o[j], j, j))
+    if flagged:
         out.append("    C::SteadyLatest(v, fm%d, sl, %s);" % (flagged[-1], "false" if no_status else "true"))
+    if clips:
+        out.append("    C::SteadyClip(v, cl);")
+    out.append("    PS2HOST_VU_STEADY_RAN((c - c0) / %d);" % period)
     out.append("    cyc = c;")
     out.append("#else")
     out.append("    (void)v, (void)cyc, (void)count, (void)limit;")
     out.append("#endif")
     out.append("}")
+    # The checks before the passes, each counted where it leaves the loop to the blocks (PS2_VU_ENTRY_STATS, a
+    # measurement build; nothing otherwise): its counters or the limit, a field, Q, P, the flags.
+    for k, line in enumerate(out):
+        if line == "    u64 c = c0;":
+            break
+        if line.endswith(" return;"):
+            check = (2 if "C::Q" in line else 3 if "C::P" in line else
+                     4 if "SteadyEnter" in line or "SteadyCanEnter" in line else 1 if "C::Ready(" in line else 0)
+            out[k] = line[:-len(" return;")] + " { PS2HOST_VU_STEADY_NO(%d); return; }" % check
+    if os.environ.get("PS2HOST_VU_VI_LOCALS", "1") != "0":
+        out = steady_vi_locals(out)
     return out
 
 
@@ -1888,7 +2671,8 @@ def generate_files(programs: list, what: str, single: str = None) -> dict:
                 for head, loop in loops.items():
                     fn = steady_name(name, head) + variant
                     if fn not in chunk_steady[-1] and any(fn + "(" in line for line in code):
-                        chunks[-1] += emit_steady(fn, loop, mask, variant == "Fast", dropped) + [""]
+                        emit = emit_steady_arms if "arms" in loop else emit_steady
+                        chunks[-1] += emit(fn, loop, mask, variant == "Fast", dropped) + [""]
                         chunk_steady[-1].add(fn)
                 chunks[-1] += code + [""]
                 declarations.append("PS2HOST_VU_BLOCK void %s%s(Vu& v, VuRunState& s, std::uint64_t limit);" % (block_name, variant))

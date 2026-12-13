@@ -339,6 +339,7 @@ int g_taps = 1;
 // sprite's clamp), in the image's normalized coordinates.
 vec2 g_hw_dx = vec2(0.0), g_hw_dy = vec2(0.0);
 bool HardwareFiltered() { return ((p.blend_ops >> 17) & 1u) != 0u; }
+bool AnisoByHardware() { return ((p.bilinear >> 12) & 1u) != 0u; }
 vec4 HardwareSample(vec2 uv) {
     // blend_ops bit 23 (no anisotropic filter): one level, one filter either way - the footprint decides nothing,
     // level 0 sampled as such (the same texels and weights; textureGrad cost more per pixel).
@@ -367,6 +368,9 @@ vec4 AnisoSample(vec2 uv, int n, bool linear) {
 vec4 Sample(vec2 uv) {
     const uint m = p.bilinear;
     if (Has(kLinear) && HardwareFiltered()) return HardwareSample(uv);
+    // p.bilinear bit 12 (gs_renderer.cpp, ACCURATE with ANISOTROPIC FILTER): a footprint asking for more than one tap
+    // through the GPU's own anisotropic filter (the set's sampler), one fetch; else GS-exact below.
+    if (Has(kLinear) && AnisoByHardware() && g_taps > 1) return HardwareSample(uv);
     if (!Has(kMip) || (m & 2u) == 0u) return AnisoSample(uv, 0, Has(kLinear) && (m & 1u) != 0u);
     const int mxl = int((m >> 2) & 7u);
     const uint mmin = (m >> 5) & 7u;
@@ -454,7 +458,7 @@ void main() {
             }
         }
         // TEXTURE FILTERING FAST's footprint (HardwareSample), from the coordinates before any clamp below.
-        if (Has(kLinear) && HardwareFiltered()) {
+        if (Has(kLinear) && (HardwareFiltered() || AnisoByHardware())) {
             g_hw_dx = dFdx(uv) / vec2(ImageSize());
             g_hw_dy = dFdy(uv) / vec2(ImageSize());
         }

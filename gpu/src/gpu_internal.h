@@ -38,6 +38,9 @@ inline VkResult LoadVulkan() {
 
 #include "ps2gpu/gs_renderer.h"
 
+/* The device runs the Vulkan 1.1 / 1.2 + extensions path (VkFloorUse): the shader headers' spirv_<name> pick by it. */
+extern bool ps2gpu_vk11;
+
 namespace ps2gpu {
 
 /* SubmitStats: submissions, the time spent waiting for the GPU, and what
@@ -199,6 +202,9 @@ inline std::unordered_map<std::uint32_t, std::uint64_t> g_draw_ns;
 /* The same for the views' conversions (MarkTagged, kProfConvert: which way, the PSMs and widths - P, 2026-12-02:
    13 % of God of War II's GPU at 1080p, by kind unknown), under the same lock. */
 inline std::unordered_map<std::uint32_t, std::uint64_t> g_convert_ns;
+/* The same for the channel shuffles (MarkTagged, kProfShuffle: ShuffleTag - which way, the target's and source's
+   FBP, the image pixels visited - P 12-13: 8.9 % of God of War II's GPU on his PCSX2 fight dump, by kind unknown). */
+inline std::unordered_map<std::uint32_t, std::uint64_t> g_shuffle_ns;
 struct WaitReason { const char* why; std::uint64_t count; double seconds; };
 inline WaitReason g_waits[16] = {};
 inline void CountWait(const char* why, double seconds) {
@@ -409,6 +415,9 @@ inline bool VulkanGpu::Retire(int slot, const char* why) {
                     } else if (marks_[slot][i] == kProfConvert) {
                         std::lock_guard<std::mutex> hold(g_draw_ns_lock);
                         g_convert_ns[tags_[slot][i]] += ns;
+                    } else if (marks_[slot][i] == kProfShuffle && tags_[slot][i]) {
+                        std::lock_guard<std::mutex> hold(g_draw_ns_lock);
+                        g_shuffle_ns[tags_[slot][i]] += ns;
                     }
                 }
         marks_[slot].clear();
@@ -470,6 +479,133 @@ inline bool VulkanGpu::Submit(const char* why) {
     done.swap(after_submit_);
     for (auto& f : done) f();
     return ok;
+}
+
+/* The Vulkan floor (the maintainer 2026-12-13, as option-c's of 2026-12-03; L's map of what option-p takes from 1.3):
+   a device on Vulkan 1.3 core, or on 1.1 / 1.2 with VK_KHR_dynamic_rendering (below 1.2 also what it builds on,
+   VK_KHR_depth_stencil_resolve + VK_KHR_create_renderpass2) and VK_EXT_extended_dynamic_state (the depth and stencil
+   test switches the renderer sets per draw), their features on. Older Android and Linux drivers have these without
+   all of 1.3. On that path the shaders are the Vulkan 1.1 set (spirv_pair.cmake: a discard is OpKill, not 1.3's demote
+   to a helper) and synchronization2 stays off (nothing uses it: the barriers are vkCmdPipelineBarrier's).
+   RECOMP_VK_API=1.1 | 1.2 (tests, option-c's switch) caps the instance, so a 1.3 GPU runs the extension path. */
+constexpr int kVk13 = 13;       // VkFloorPath: core 1.3
+constexpr int kVk11 = 11;       // ...1.1 / 1.2 with the extensions
+inline std::uint32_t VkMajorMinor(std::uint32_t v) {
+    return VK_MAKE_API_VERSION(0, VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), 0);
+}
+/* The instance's version: 1.3, or the loader's if older, or RECOMP_VK_API's. */
+inline std::uint32_t VkFloorInstanceApi() {
+    std::uint32_t loader = VK_API_VERSION_1_0;
+    if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&loader);
+    std::uint32_t api = VkMajorMinor(loader) < VK_API_VERSION_1_3 ? VkMajorMinor(loader) : VK_API_VERSION_1_3;
+    if (const char* cap = std::getenv("RECOMP_VK_API"); cap && *cap) {
+        if (std::strcmp(cap, "1.1") == 0 && api > VK_API_VERSION_1_1) api = VK_API_VERSION_1_1;
+        if (std::strcmp(cap, "1.2") == 0 && api > VK_API_VERSION_1_2) api = VK_API_VERSION_1_2;
+    }
+    return api;
+}
+inline bool VkHasDeviceExtension(VkPhysicalDevice gpu, const char* name) {
+    std::uint32_t count = 0;
+    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr);
+    std::vector<VkExtensionProperties> offered(count);
+    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, offered.data());
+    for (const auto& e : offered)
+        if (std::strcmp(e.extensionName, name) == 0) return true;
+    return false;
+}
+/* The version a device works at under an instance of instance_api: the lower of the two. */
+inline std::uint32_t VkFloorDeviceApi(VkPhysicalDevice gpu, std::uint32_t instance_api) {
+    VkPhysicalDeviceProperties p;
+    vkGetPhysicalDeviceProperties(gpu, &p);
+    const std::uint32_t device_api = VkMajorMinor(p.apiVersion);
+    return device_api < instance_api ? device_api : instance_api;
+}
+/* The path a device can draw on under an instance of instance_api: kVk13, kVk11, or 0 (*missing then names what it
+   lacks, for the log and the apology). */
+inline int VkFloorPath(VkPhysicalDevice gpu, std::uint32_t instance_api, std::string* missing) {
+    const std::uint32_t api = VkFloorDeviceApi(gpu, instance_api);
+    if (api >= VK_API_VERSION_1_3) return kVk13;
+    if (api < VK_API_VERSION_1_1) {
+        if (missing) *missing = "Vulkan 1.1";
+        return 0;
+    }
+    std::string lack;
+    auto need = [&](const char* name) {
+        if (!VkHasDeviceExtension(gpu, name)) lack += lack.empty() ? name : std::string(", ") + name;
+    };
+    need(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    need(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+    if (api < VK_API_VERSION_1_2) {
+        need(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+        need(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+    }
+    if (lack.empty()) {
+        VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
+        VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+        dr.pNext = &eds;
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &dr;
+        vkGetPhysicalDeviceFeatures2(gpu, &f2);
+        if (!dr.dynamicRendering) lack = "dynamicRendering";
+        if (!eds.extendedDynamicState) lack += lack.empty() ? "extendedDynamicState" : ", extendedDynamicState";
+    }
+    if (lack.empty()) return kVk11;
+    if (missing) *missing = "Vulkan 1.3, or 1.1 with " + lack;
+    return 0;
+}
+/* The features a path turns on, chained for vkCreateDevice (features.pNext = head; Add hangs more structs on), and
+   the extensions it enables. Kept where it is made: the chain points into itself. */
+struct VkFloorChain {
+    VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    void* head = nullptr;
+    void** tail = nullptr;
+    VkFloorChain(int path, std::uint32_t api, std::vector<const char*>* extensions) {
+        if (path == kVk13) {
+            v13.dynamicRendering = VK_TRUE;
+            v13.synchronization2 = VK_TRUE;
+            // The shaders' discard (gs.frag's alpha test, SPIR-V 1.6) is a demote to a helper invocation: Vulkan 1.3
+            // has it, but only enabled is it defined (the validation layer: VUID-VkShaderModuleCreateInfo-pCode-08740).
+            // Suspected for 2026-11-20 issue 14 (subtitle glyphs wrong on RADV only) - to be confirmed on RADV.
+            v13.shaderDemoteToHelperInvocation = VK_TRUE;
+            head = &v13;
+            tail = &v13.pNext;
+            return;
+        }
+        dr.dynamicRendering = VK_TRUE;
+        eds.extendedDynamicState = VK_TRUE;
+        dr.pNext = &eds;
+        head = &dr;
+        tail = &eds.pNext;
+        extensions->push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+        extensions->push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+        if (api < VK_API_VERSION_1_2) {
+            extensions->push_back(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+            extensions->push_back(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+        }
+    }
+    VkFloorChain(const VkFloorChain&) = delete;
+    VkFloorChain& operator=(const VkFloorChain&) = delete;
+    void Add(void* s, void** s_next) {
+        *tail = s;
+        tail = s_next;
+    }
+};
+/* After the device is made: which shader set (spirv_<name>), and on the extension path the renderer's 1.3 calls
+   through their extension names (the same functions; volk's table is shared by the window's device and ours). */
+inline void VkFloorUse(int path, std::uint32_t api) {
+    ::ps2gpu_vk11 = path == kVk11;
+    if (path != kVk11) return;
+    vkCmdBeginRendering = vkCmdBeginRenderingKHR;
+    vkCmdEndRendering = vkCmdEndRenderingKHR;
+    vkCmdSetDepthTestEnable = vkCmdSetDepthTestEnableEXT;
+    vkCmdSetDepthWriteEnable = vkCmdSetDepthWriteEnableEXT;
+    vkCmdSetStencilTestEnable = vkCmdSetStencilTestEnableEXT;
+    vkCmdSetDepthCompareOp = vkCmdSetDepthCompareOpEXT;
+    std::fprintf(stderr, "[gpu] Vulkan %u.%u path: dynamic rendering + extended dynamic state as extensions, the "
+                 "Vulkan 1.1 shaders\n", VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api));
 }
 
 }  // namespace ps2gpu
