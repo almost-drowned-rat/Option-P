@@ -169,6 +169,17 @@ def harness_source(functions, typed: bool, externs=()) -> str:
         "    return g_call(address, vector, g_sp, 0);",
         "}",
         "void StackLeave(u32 size) { g_sp += size; }",
+        "}",
+        "",
+        # vu0.cpp (RUNTIME_SOURCES) starts VU1 on a ctc2 to CMSAR1 (99bfad5, 2026-11-15); its definition is the
+        # host's, which this DLL does not link - every check failed to link from then on (LNK2019, P2 on GoW 1,
+        # 2026-12-13). No derived function is checked running VU1 microcode: here it does nothing.
+        "namespace lifted {",
+        "struct Context;",
+        "void StartVu1(Context&, u32) {}",
+        "}",
+        "",
+        "namespace generated {",
     ]
     # A callee that was not derived runs as the original machine code.
     for address, name, indices, returns_float in externs:

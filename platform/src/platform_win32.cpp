@@ -445,6 +445,20 @@ void ShowMessage(const char* title, const std::string& text, bool error) {
     MessageBoxA(nullptr, text.c_str(), title, MB_OK | (error ? MB_ICONERROR : MB_ICONWARNING));
 }
 
+std::string ToUtf8(const std::string& bytes, TextEncoding from) {
+    if (bytes.empty()) return {};
+    const UINT page = from == TextEncoding::kEucJp ? 20932u : 932u;
+    const int n = MultiByteToWideChar(page, 0, bytes.data(), int(bytes.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring wide(std::size_t(n), L'\0');
+    MultiByteToWideChar(page, 0, bytes.data(), int(bytes.size()), wide.data(), n);
+    const int m = WideCharToMultiByte(CP_UTF8, 0, wide.data(), n, nullptr, 0, nullptr, nullptr);
+    if (m <= 0) return {};
+    std::string out(std::size_t(m), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), n, out.data(), m, nullptr, nullptr);
+    return out;
+}
+
 std::string PickFile(const char* title, const char* filter) {
     char file[MAX_PATH] = {};
     OPENFILENAMEA dialog = {};

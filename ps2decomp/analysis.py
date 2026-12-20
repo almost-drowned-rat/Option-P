@@ -286,6 +286,7 @@ class ImageAnalyzer:
         """
         from .structs import _written_register        # structs imports what imports this module
         load = index = low = table = bound = None
+        gate = scaled = None                    # the `beq $r, $zero` met on the way back; the index the `sll` scales
         register_of_sum = register
         addr = jr_addr - 4
         for _ in range(self.JUMP_TABLE_WINDOW):
@@ -300,6 +301,10 @@ class ImageAnalyzer:
                     continue                    # a saved register outlives the call
                 break
             m = ins.mnemonic
+            if m == "sll" and index and ins.rd in index and ins.imm == 2 and scaled is None:
+                scaled = ins.rt
+            if gate is None and m in ("beq", "beql") and ins.rt == 0 and index:
+                gate = (addr, ins.rs)
             if load is None:
                 if m == "lw" and ins.rt == register_of_sum:
                     load = ins
@@ -326,6 +331,8 @@ class ImageAnalyzer:
                 bound = ins.imm
                 break
             addr -= 4
+        if table is not None and bound is None and gate is not None:
+            bound = self._bound_from_branch_into(gate[0], gate[1], scaled)
         if table is None or not bound or bound > self.MAX_CASES:
             return None
         targets = []
@@ -335,6 +342,34 @@ class ImageAnalyzer:
                 return None             # not a table of code addresses after all
             targets.append(target)
         return targets
+
+    # How far above a switch's gate a branch into it is looked for.
+    GATE_BRANCH_WINDOW = 256
+
+    def _bound_from_branch_into(self, gate_addr: int, gate_register: int, index_register):
+        """The bound of a table whose gate - `beq(l) $r, $zero, default` - is the target of a branch that computed
+        $r in its delay slot, or None. God of War's 0x00207D68 (P2 2026-12-14): its second switch is reached only by
+        `beq $a1, $v1, 0x207E9C` with `sltiu $v0, $a0, 0x17` in the slot; the straight walk back from the `jr` passes
+        other code and finds no bound, its 23 cases stayed unclaimed, and case 20 (0x00208060) became a "function"
+        that cut the switch in two. Only an `sltiu` into the gate's register, on the scaled index when that is known.
+        """
+        low = max(self.base, gate_addr - 4 * self.GATE_BRANCH_WINDOW)
+        found = None
+        for addr in range(gate_addr - 8, low - 4, -4):
+            if not self.contains(addr) or not self.contains(addr + 4):
+                continue
+            ins = DISASM.decode(self.word_at(addr), addr)
+            if not ins.is_valid or not ins.has_delay_slot or ins.is_call or ins.target != gate_addr:
+                continue
+            slot = DISASM.decode(self.word_at(addr + 4), addr + 4)
+            if slot.mnemonic != "sltiu" or slot.rt != gate_register:
+                continue
+            if index_register is not None and slot.rs != index_register:
+                continue
+            if found is not None and found != slot.imm:
+                return None                     # two branches, two bounds: not sure which
+            found = slot.imm
+        return found
 
     # A function's pieces outside its range add up to no more than this; more is
     # a closure that leaked into other code. Burnout 3's largest, 0x00186850,

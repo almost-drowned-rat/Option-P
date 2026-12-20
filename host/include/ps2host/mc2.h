@@ -20,6 +20,10 @@
 #ifndef PS2HOST_MC2_H
 #define PS2HOST_MC2_H
 
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "ps2rt/lifted.h"
@@ -77,6 +81,47 @@ bool RotateIfFull(const CardLimits& limits);
 void SetCardLimits(const CardLimits& limits);
 /* (host.cpp, after --memcard / --memcard2: the rotation with the port's limits.) */
 void RotateAtStart();
+
+/* Binding the handlers above to a game's libmc2 (God of War II's and God of
+   War's ports, 2026-11-24 / 2026-12-14: the same table at other addresses -
+   God of War's every handler 0x3AE10 below God of War II's). libmc2's worker
+   dispatches each request through a table by its command; `at[command]` is
+   that command's handler in the game (0 = the game has none, or the port
+   leaves it to the game). Bound: 0x02 GetInfo, 0x03 Format, 0x05 ReadFile,
+   0x06 WriteFile, 0x07 / 0x0B Create (Mkdir is Create with mode 0x20, one
+   handler), 0x0A GetDir, 0x0E Lookup. Every other command given an address
+   stops the run cleanly (ps2host::Unimplemented naming command and address)
+   at its first use, rather than running the IOP side the host does not have.
+   log_mc2=1 logs each bound command (socket, the name at a1, a2..t1, the
+   result; GetDir's count) - the first 400 calls.
+   The addresses are the game's data (its port), not the toolkit's. Finding
+   them: the worker's table (the GoW ports matched GoW II's handlers by masked
+   pattern). signatures/library.json holds only SLUS_210.50's names today;
+   neither God of War port has exported its names into it yet. */
+constexpr unsigned kCommands = 0x12;
+using Register = void (*)(std::uint32_t address, void (*function)(lifted::Context&), const char* name);
+/* `reg`: ps2host::Override when null (the tests pass their own). */
+void BindHandlers(const std::uint32_t (&at)[kCommands], Register reg = nullptr);
+
+/* The storage test's kill mid-save (tools/storage_test.py; the Xbox kit's
+   RECOMP_SAVE_CRASH_TEST): PS2HOST_SAVE_CRASH_TEST=<a part of a file name>
+   makes the first write to a matching card file (libmc2's WriteFile and
+   mcserv's write, both card paths) write only its first half and end the
+   process at once (exit 86, no cleanup) - a save cut as a power loss would
+   cut it. Called with the file's name and the write's size; returns the bytes
+   to write (all, when the test is off or the name does not match) and sets
+   *end when the process must end after them. */
+inline std::size_t SaveCrashTest(const std::string& name, std::size_t size, bool* end) {
+    static const char* const part = std::getenv("PS2HOST_SAVE_CRASH_TEST");
+    *end = part && *part && name.find(part) != std::string::npos;
+    return *end ? size / 2 : size;
+}
+/* After the half written and flushed: the line the tool looks for, then the end. */
+[[noreturn]] inline void SaveCrashEnd(const std::string& name, std::size_t written) {
+    std::fprintf(stderr, "save crash test: killed mid-save of %s after %zu bytes\n", name.c_str(), written);
+    std::fflush(stderr);
+    std::_Exit(86);
+}
 
 }  // namespace mc2
 }  // namespace ps2host

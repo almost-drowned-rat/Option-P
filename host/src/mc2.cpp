@@ -2,6 +2,7 @@
  * libmc2's handlers over a directory (mc2.h).
  */
 
+#include "ps2host/conformance.h"
 #include "ps2platform/platform.h"
 #include "ps2host/mc2.h"
 
@@ -298,7 +299,13 @@ void WriteFile(lifted::Context& c) {
     CopyFromGuest(buffer, bytes.data(), bytes.size());
     std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
     file.seekp(offset);
-    file.write(reinterpret_cast<const char*>(bytes.data()), size);
+    bool end = false;
+    const std::size_t writing = SaveCrashTest(path.filename().string(), size, &end);
+    file.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(writing));
+    if (end) {
+        file.flush();
+        SaveCrashEnd(path.filename().string(), writing);
+    }
     c.r[2] = Result(size);
 }
 
@@ -432,7 +439,10 @@ CardLimits& PortLimits() {
 }
 }  // namespace
 
-void SetCardLimits(const CardLimits& limits) { PortLimits() = limits; }
+void SetCardLimits(const CardLimits& limits) {
+    PortLimits() = limits;
+    conformance::Declare("card limits", "declared");
+}
 
 void RotateAtStart() {
     const CardLimits& limits = PortLimits();

@@ -10,6 +10,7 @@
  */
 
 #include "ps2gpu/display.h"
+#include "ps2gpu/present_reuse.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -149,6 +150,7 @@ public:
         crop_x_.store(x);
         crop_y_.store(y);
     }
+    void SetPictureSerial(std::uint64_t serial) override { picture_serial_.store(serial); }
     bool RepeatLast() override {
         std::uint64_t image = 0;
         int layout = 0;
@@ -157,7 +159,8 @@ public:
             std::lock_guard<std::mutex> hold(last_lock_);
             image = last_image_, layout = last_layout_, width = last_width_, height = last_height_;
         }
-        return image && PresentImage(image, layout, width, height);
+        // (No serial: the image as it is now, whatever was drawn into it since - its post chain run.)
+        return image && ShowImage(image, layout, width, height, 0);
     }
     void Remember(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height) {
         std::lock_guard<std::mutex> hold(last_lock_);
@@ -431,8 +434,33 @@ private:
        false (with *ok) when there is nothing to present into. */
     bool BeginPresent(std::uint32_t* index, bool* ok);
     /* Clears the swapchain image, blits `source` (TRANSFER_SRC) to it 4:3,
-       submits and presents. */
-    bool FinishPresent(std::uint32_t index, VkImage source, std::uint32_t width, std::uint32_t height);
+       submits and presents. `inputs`: what the source picture is (its serial, image, size and crop - the rest of
+       PresentInputs filled here); with the post settings and sizes those of the last present that ran the post
+       chain, that chain's result is shown again (PRESENT REUSE, present_reuse.h). */
+    bool FinishPresent(std::uint32_t index, VkImage source, std::uint32_t width, std::uint32_t height,
+                       PresentInputs inputs = {});
+    /* The post chain (anti-aliasing, bloom, the label, scaling + sharpening) on `source` (TRANSFER_SRC, width x
+       height) with these settings, `dw` x `dh` shown: the image to blit returned (left TRANSFER_SRC; `source` itself
+       when no step ran), its size in width / height, RGBA or not (the display's BGRA) in `rgba`. */
+    VkImage RecordPostChain(VkImage source, std::uint32_t& width, std::uint32_t& height, bool& rgba,
+                            AntiAliasing mode, int bloom, float sharpening, Upscaling upscaling, std::int32_t dw,
+                            std::int32_t dh);
+    /* PresentImage's work, the picture's serial given (0: not known - RepeatLast). */
+    bool ShowImage(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height, std::uint64_t serial);
+    // SetPictureSerial's, taken by the next PresentImage / PresentImageAt (exchanged with 0: never a later one's).
+    std::atomic<std::uint64_t> picture_serial_{0};
+    // PRESENT REUSE (FinishPresent; under present_lock_): the inputs of the last present that ran the post chain,
+    // and its result - one of the post images (post_out_, bloom_image_[3], label_image_[1], fsr_image_[1] / [2]),
+    // TRANSFER_SRC, `kept_width_` x `kept_height_`; none (kept_valid_ false) when the chain wrote no image of its
+    // own (no step on: the window's blit alone, nothing to save). chain_epoch_ counts the post images and the
+    // swapchain made again or let go: a kept image of an older epoch may be gone.
+    PresentInputs kept_inputs_;
+    VkImage kept_image_ = VK_NULL_HANDLE;
+    std::uint32_t kept_width_ = 0, kept_height_ = 0;
+    bool kept_rgba_ = false;
+    bool kept_valid_ = false;
+    std::uint64_t chain_epoch_ = 1;
+    bool slot_reused_[kInFlight] = {};      // each slot's last present: the kept result shown (the profile's count)
     /* Ends the command buffer, submits it and presents the image. */
     bool Submit(std::uint32_t index);
     bool dual_source_ = false;
@@ -537,15 +565,18 @@ private:
     void ShotRecord(VkImage source, std::uint32_t width, std::uint32_t height, bool rgba);
     void ShotWrite();                       // after the present's submission
     void DestroyBloomImages();
-    /* `source` (TRANSFER_SRC, width x height) with its glow into bloom_image_[3] (left TRANSFER_SRC). */
-    void RecordBloom(VkImage source, std::uint32_t width, std::uint32_t height);
+    /* `source` (TRANSFER_SRC, width x height) with its glow into bloom_image_[3] (left TRANSFER_SRC), at BLOOM
+       STRENGTH `strength` (FinishPresent's, read once: the one its present is known by). */
+    void RecordBloom(VkImage source, std::uint32_t width, std::uint32_t height, int strength);
     void DestroyFsr();
     /* How a picture reaches the shown size (RecordScale): as it is (the same size), the bilinear blit, FSR's
        EASU, or downsample.comp's average (drawn larger). */
     enum class Scale { kCopy, kBlit, kEasu, kDown };
     /* `source` (TRANSFER_SRC, width x height) brought to the shown size (EnsureFsr's) into fsr_image_[1], then
-       RCAS into [2] when `sharpen`; the image to show returned (left TRANSFER_SRC). */
-    VkImage RecordScale(VkImage source, std::uint32_t width, std::uint32_t height, Scale scale, bool sharpen);
+       RCAS into [2] when `sharpen` (at `stops`: FinishPresent's SHARPENING, read once); the image to show returned
+       (left TRANSFER_SRC). */
+    VkImage RecordScale(VkImage source, std::uint32_t width, std::uint32_t height, Scale scale, bool sharpen,
+                        float stops);
     /* The pipelines (once) and the images at these sizes; false when there are none. */
     bool EnsurePost(std::uint32_t in_width, std::uint32_t in_height, std::uint32_t out_width,
                     std::uint32_t out_height);
@@ -571,6 +602,17 @@ private:
     VkBuffer smaa_staging_ = VK_NULL_HANDLE;
     VkDeviceMemory smaa_staging_memory_ = VK_NULL_HANDLE;
     bool smaa_tables_sent_ = false, smaa_failed_ = false;
+    bool effect_off_told_[4] = {};                  // FinishPresent: post, SMAA, bloom, FSR said off once
+    /* An effect whose images could not be made stays off (its *_failed_, no retry each picture): said once, right
+       after its step - error_ then its own failure's - since the player chose it and sees the picture without it
+       (C.16; RECOMP_VK_FAIL_ALLOC_MB forces it). */
+    void SayEffectOff(int which, bool failed) {
+        if (!failed || effect_off_told_[which]) return;
+        static const char* const kEffect[4] = {"FXAA / SMAA", "SMAA", "BLOOM",
+                                               "the scaling (FSR, sharpening, downsample)"};
+        effect_off_told_[which] = true;
+        std::fprintf(stderr, "[display] %s off: %s - the picture shown without it\n", kEffect[which], error_.c_str());
+    }
     bool smaa_rg8_ = false;                         // the edges stored as RG8 (the device can)
     std::uint32_t smaa_width_ = 0, smaa_height_ = 0;
     VkImageView smaa_for_in_ = VK_NULL_HANDLE;      // post_in_'s view its sets were written with
@@ -595,10 +637,16 @@ private:
         VkFence copied = VK_NULL_HANDLE;
         std::uint32_t width = 0, height = 0;
         std::uint64_t due_ns = 0;
+        // What it is a copy of (PRESENT REUSE): the picture's serial, image, the size copied and the crop.
+        PresentInputs picture;
     };
     PacedPicture paced_[kPaced];
     static_assert(kPaced == sizeof(copy_stamped_) / sizeof(copy_stamped_[0]), "copy_stamped_: one a paced picture");
     std::uint32_t paced_width_ = 0, paced_height_ = 0;
+    // The scaled copy's first step (PresentImageAt): the picture halved along an axis shown at under ~half its
+    // size; one for all the paced pictures (their copies run on the queue one after the other).
+    VkImage paced_mid_ = VK_NULL_HANDLE;
+    VkDeviceMemory paced_mid_memory_ = VK_NULL_HANDLE;
     VkCommandPool copy_pool_ = VK_NULL_HANDLE;
     std::mutex paced_lock_;                 // ready_, taken_, stop_
     std::condition_variable paced_wake_;
@@ -643,6 +691,26 @@ int DeviceScore(const VkPhysicalDeviceProperties& p) {
         if (!part.empty() && name.find(part) != std::string::npos) score += 10;
     }
     return score;
+}
+
+/* A post effect's image (FXAA / SMAA, bloom, FSR and the downsample): vkCreateImage - or, for a test,
+   RECOMP_VK_FAIL_ALLOC_MB=<n> (option-c's switch, consolidation C.16: prove a fallback by forcing the
+   failure): an image above n MB (width x height x layers x 4 bytes) refused as out of device memory, so the
+   effect's way back - the picture shown without it, and its line in the log - runs on a card with room. */
+VkResult CreateEffectImage(VkDevice device, const VkImageCreateInfo& ici, VkImage* image) {
+    static const long long limit_mb = [] {
+        const char* e = std::getenv("RECOMP_VK_FAIL_ALLOC_MB");
+        return e && *e ? std::atoll(e) : -1;
+    }();
+    if (limit_mb >= 0) {
+        const double mb = double(ici.extent.width) * ici.extent.height * ici.arrayLayers * 4.0 / (1024.0 * 1024.0);
+        if (mb > double(limit_mb)) {
+            std::fprintf(stderr, "[display] test: a %ux%u image (%.1f MB) refused (RECOMP_VK_FAIL_ALLOC_MB=%lld)\n",
+                         ici.extent.width, ici.extent.height, mb, limit_mb);
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
+    return vkCreateImage(device, &ici, nullptr, image);
 }
 }  // namespace
 
@@ -752,9 +820,11 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(gpu_, &p);
     char text[320];
-    std::snprintf(text, sizeof text, "%s (Vulkan %u.%u.%u, driver %u)", p.deviceName,
+    // (the floor path said: RECOMP_VK_API=1.1 / 1.2 on a 1.3 GPU proven by this line - C.16's switch check)
+    std::snprintf(text, sizeof text, "%s (Vulkan %u.%u.%u, driver %u; %s)", p.deviceName,
                   VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion),
-                  VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion);
+                  VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion,
+                  path == kVk13 ? "core 1.3" : "1.1 + extensions");
     describe_ = text;
 
     const float priority = 1.0f;
@@ -782,6 +852,16 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     const bool pipeline_stats = OfferPipelineStats(gpu_, &stats, &device_extensions);
     if (pipeline_stats) chain.Add(&stats, &stats.pNext);
+    // The shuffle draws reading their own target (PS2HOST_GPU_SHUFFLE_DRAWS): a feedback-loop layout, where offered.
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT loop{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
+    const bool feedback_loop = OfferFeedbackLoop(gpu_, &loop, &device_extensions);
+    if (feedback_loop) chain.Add(&loop, &loop.pNext);
+    // ...or an input attachment's read of their own pixel (PS2HOST_GPU_TARGET_USAGE=input), where offered.
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local_read_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    const bool local_read = OfferLocalRead(gpu_, &local_read_features, &device_extensions);
+    if (local_read) chain.Add(&local_read_features, &local_read_features.pNext);
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &features;
     dci.queueCreateInfoCount = 1;
@@ -792,6 +872,8 @@ bool VulkanDisplay::Init(const char* title, int width, int height) {
     VkFloorUse(path, device_api);
     g_dynamic_blend = dynamic_blend;
     g_pipeline_stats = pipeline_stats;
+    g_feedback_loop = feedback_loop;
+    g_local_read = local_read;
     // Device functions stay the loader's: see gpu.cpp.
     vkGetDeviceQueue(device_, family_, 0, &queue_);
 
@@ -908,6 +990,7 @@ bool VulkanDisplay::CreateSwapchain() {
 }
 
 void VulkanDisplay::DestroySwapchain() {
+    ++chain_epoch_;                 // (PRESENT REUSE: the next present runs its post chain)
     if (!device_) return;
     {
         std::lock_guard<std::mutex> hold(g_queue_lock);
@@ -1102,7 +1185,9 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
         if (present_stamped_[slot_]) {
             TakeStamp(2 * std::uint32_t(slot_), g_display_present_ns);
             g_display_presents.fetch_add(1, std::memory_order_relaxed);
+            if (slot_reused_[slot_]) g_display_reused.fetch_add(1, std::memory_order_relaxed);
         }
+        slot_reused_[slot_] = false;        // (FinishPresent sets it; the black turn in PresentLoop does not)
         present_stamped_[slot_] = false;
         vkCmdResetQueryPool(cmd_, stamps_, 2 * std::uint32_t(slot_), 2);
         vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stamps_, 2 * std::uint32_t(slot_));
@@ -1199,6 +1284,7 @@ void VulkanDisplay::DrawOverlay(VkImage target) {
 }
 
 void VulkanDisplay::DestroyPostImages() {
+    ++chain_epoch_;                 // (PRESENT REUSE: a kept result may be one of these)
     if (!device_) return;
     if (post_in_view_) vkDestroyImageView(device_, post_in_view_, nullptr);
     if (post_out_view_) vkDestroyImageView(device_, post_out_view_, nullptr);
@@ -1305,7 +1391,7 @@ bool VulkanDisplay::EnsurePost(std::uint32_t width, std::uint32_t height, std::u
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
         ici.usage = m.usage;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (!Check(vkCreateImage(device_, &ici, nullptr, m.image), "vkCreateImage (FXAA)")) return false;
+        if (!Check(CreateEffectImage(device_, ici, m.image), "vkCreateImage (FXAA)")) return false;
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(device_, *m.image, &req);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -1369,6 +1455,7 @@ void VulkanDisplay::RecordPost(VkImage source, std::uint32_t width, std::uint32_
 }
 
 void VulkanDisplay::DestroyFsr() {
+    ++chain_epoch_;                 // (PRESENT REUSE: a kept result may be one of these)
     if (!device_) return;
     for (int i = 0; i < kFsrImages; ++i) {
         if (fsr_view_[i]) vkDestroyImageView(device_, fsr_view_[i], nullptr);
@@ -1467,6 +1554,7 @@ bool VulkanDisplay::EnsureFsr(std::uint32_t width, std::uint32_t height, std::ui
         std::lock_guard<std::mutex> hold(g_queue_lock);
         vkDeviceWaitIdle(device_);
     }
+    ++chain_epoch_;                 // (PRESENT REUSE: a kept result may be one of these)
     for (int i = 0; i < kFsrImages; ++i) {
         if (fsr_view_[i]) vkDestroyImageView(device_, fsr_view_[i], nullptr);
         if (fsr_image_[i]) vkDestroyImage(device_, fsr_image_[i], nullptr);
@@ -1493,7 +1581,7 @@ bool VulkanDisplay::EnsureFsr(std::uint32_t width, std::uint32_t height, std::ui
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
         ici.usage = made[i].usage;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (!Check(vkCreateImage(device_, &ici, nullptr, &fsr_image_[i]), "vkCreateImage (FSR)")) return false;
+        if (!Check(CreateEffectImage(device_, ici, &fsr_image_[i]), "vkCreateImage (FSR)")) return false;
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(device_, fsr_image_[i], &req);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -1534,7 +1622,7 @@ bool VulkanDisplay::EnsureFsr(std::uint32_t width, std::uint32_t height, std::ui
 }
 
 VkImage VulkanDisplay::RecordScale(VkImage source, std::uint32_t width, std::uint32_t height, Scale scale,
-                                   bool sharpen) {
+                                   bool sharpen, float stops) {
     // The last present's reads of the images (RCAS's / the shader passes' in compute, the window's blit in a
     // transfer) done before they are written.
     constexpr VkPipelineStageFlags kLastReads = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -1590,7 +1678,7 @@ VkImage VulkanDisplay::RecordScale(VkImage source, std::uint32_t width, std::uin
     if (!sharpen) return fsr_image_[1];
     // SHARPENING: RCAS from [1] into [2] at the shown size.
     struct { float in_view[2], in_size[2], out_size[2], sharpness, pad; } params{
-        {float(ow), float(oh)}, {float(ow), float(oh)}, {float(ow), float(oh)}, sharpening_.load(), 0.0f};
+        {float(ow), float(oh)}, {float(ow), float(oh)}, {float(ow), float(oh)}, stops, 0.0f};
     Barrier(cmd_, fsr_image_[2], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[1]);
@@ -1604,6 +1692,7 @@ VkImage VulkanDisplay::RecordScale(VkImage source, std::uint32_t width, std::uin
 }
 
 void VulkanDisplay::DestroyBloomImages() {
+    ++chain_epoch_;                 // (PRESENT REUSE: a kept result may be one of these)
     if (!device_) return;
     for (int i = 0; i < kBloomImages; ++i) {
         if (bloom_view_[i]) vkDestroyImageView(device_, bloom_view_[i], nullptr);
@@ -1700,7 +1789,7 @@ bool VulkanDisplay::EnsureBloom(std::uint32_t width, std::uint32_t height) {
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
         ici.usage = made[i].usage;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (!Check(vkCreateImage(device_, &ici, nullptr, &bloom_image_[i]), "vkCreateImage (bloom)")) return false;
+        if (!Check(CreateEffectImage(device_, ici, &bloom_image_[i]), "vkCreateImage (bloom)")) return false;
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(device_, bloom_image_[i], &req);
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -1741,7 +1830,7 @@ bool VulkanDisplay::EnsureBloom(std::uint32_t width, std::uint32_t height) {
     return true;
 }
 
-void VulkanDisplay::RecordBloom(VkImage source, std::uint32_t width, std::uint32_t height) {
+void VulkanDisplay::RecordBloom(VkImage source, std::uint32_t width, std::uint32_t height, int strength) {
     const std::uint32_t qw = std::max(1u, (width + 3) / 4), qh = std::max(1u, (height + 3) / 4);
     struct { float texel[2]; std::int32_t size[2]; std::int32_t mode; float strength; } params{};
     const auto run = [&](int pass, std::uint32_t in_w, std::uint32_t in_h, std::uint32_t out_w, std::uint32_t out_h) {
@@ -1750,7 +1839,7 @@ void VulkanDisplay::RecordBloom(VkImage source, std::uint32_t width, std::uint32
         params.size[0] = std::int32_t(out_w);
         params.size[1] = std::int32_t(out_h);
         params.mode = pass;
-        params.strength = float(bloom_.load());
+        params.strength = float(strength);
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bloom_layout_, 0, 1, &bloom_sets_[pass], 0, nullptr);
         vkCmdPushConstants(cmd_, bloom_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
         vkCmdDispatch(cmd_, (out_w + 7) / 8, (out_h + 7) / 8, 1);
@@ -1893,6 +1982,7 @@ void VulkanDisplay::ShotWrite() {
 
 bool VulkanDisplay::MakeLabelImage(int which, std::uint32_t w, std::uint32_t h, VkFormat format,
                                    VkImageUsageFlags usage) {
+    ++chain_epoch_;                 // (PRESENT REUSE: a kept result may be [1])
     if (label_view_[which]) vkDestroyImageView(device_, label_view_[which], nullptr);
     if (label_image_[which]) vkDestroyImage(device_, label_image_[which], nullptr);
     if (label_memory_[which]) vkFreeMemory(device_, label_memory_[which], nullptr);
@@ -2112,6 +2202,7 @@ bool VulkanDisplay::RecordLabel(VkImage source, std::uint32_t& width, std::uint3
 }
 
 void VulkanDisplay::DestroyLabel() {
+    ++chain_epoch_;                 // (PRESENT REUSE: a kept result may be label_image_[1])
     if (!device_) return;
     for (int i = 0; i < 3; ++i) {
         if (label_view_[i]) vkDestroyImageView(device_, label_view_[i], nullptr);
@@ -2139,7 +2230,7 @@ bool VulkanDisplay::MakeSmaaImage(int which, VkFormat format, std::uint32_t widt
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (!Check(vkCreateImage(device_, &ici, nullptr, &smaa_image_[which]), "vkCreateImage (SMAA)")) return false;
+    if (!Check(CreateEffectImage(device_, ici, &smaa_image_[which]), "vkCreateImage (SMAA)")) return false;
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(device_, smaa_image_[which], &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -2156,6 +2247,7 @@ bool VulkanDisplay::MakeSmaaImage(int which, VkFormat format, std::uint32_t widt
 }
 
 void VulkanDisplay::DestroySmaa() {
+    ++chain_epoch_;                 // (PRESENT REUSE: the chain's images as made, all of them)
     if (!device_) return;
     for (int i = 0; i < kSmaaImages; ++i) {
         if (smaa_view_[i]) vkDestroyImageView(device_, smaa_view_[i], nullptr);
@@ -2381,7 +2473,76 @@ void VulkanDisplay::RecordSmaa(VkImage source, std::uint32_t width, std::uint32_
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 }
 
-bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint32_t width, std::uint32_t height) {
+namespace {
+/* PS2HOST_PRESENT_REUSE=0: every present runs the post chain (the A/B against the reuse; default on). */
+bool PresentReuse() {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_PRESENT_REUSE");
+        return !(e && *e == '0');
+    }();
+    return on;
+}
+}  // namespace
+
+VkImage VulkanDisplay::RecordPostChain(VkImage source, std::uint32_t& width, std::uint32_t& height, bool& rgba,
+                                       AntiAliasing mode, int bloom, float sharpening, Upscaling upscaling,
+                                       std::int32_t dw, std::int32_t dh) {
+    // Anti-aliasing: FXAA or SMAA at the picture's size.
+    PostMark(0);
+    bool smaa_marked = false;
+    if (mode == AntiAliasing::kFxaa && EnsurePost(width, height, width, height)) {
+        RecordPost(source, width, height, fxaa_pipeline_);
+        source = post_out_;
+    } else if (mode == AntiAliasing::kSmaa && EnsurePost(width, height, width, height) && EnsureSmaa(width, height)) {
+        RecordSmaa(source, width, height);
+        source = post_out_;
+        smaa_marked = true;
+    }
+    if (!smaa_marked) {                 // (SMAA's own two marks: none without it, the steps then of no length)
+        PostMark(1 + kPostAaEdges);
+        PostMark(1 + kPostAaWeights);
+    }
+    PostMark(1 + kPostAa);
+    SayEffectOff(0, post_failed_);
+    SayEffectOff(1, smaa_failed_);
+    // BLOOM: the bright parts' glow added, after the anti-aliasing, at the picture's size (before it is scaled).
+    rgba = source == post_out_;
+    if (bloom > 0 && width && height && EnsureBloom(width, height)) {
+        RecordBloom(source, width, height, bloom);
+        source = bloom_image_[3];
+        rgba = true;
+    }
+    PostMark(1 + kPostBloom);
+    SayEffectOff(2, bloom_failed_);
+    // A port's label in the picture (SetPictureLabel): after the post effects, before the scaling.
+    if (RecordLabel(source, width, height, std::uint32_t(dw), std::uint32_t(dh))) {
+        source = label_image_[1];
+        rgba = true;
+    }
+    PostMark(1 + kPostLabel);
+    // To the shown size (RecordScale), then copied 1:1: a picture drawn larger averaged down (downsample.comp -
+    // what SSAA did, for every render size above the window); smaller, FSR 1's EASU for a picture at most as
+    // large each way (UPSCALING FSR) or bilinear; then SHARPENING (RCAS) whatever came before. Nothing to do -
+    // bilinear or the same size, no sharpening - or its images not made: the window's blit (bilinear) alone.
+    const bool sharpen = sharpening >= 0.0f;
+    const bool larger = width > std::uint32_t(dw) || height > std::uint32_t(dh);
+    const bool smaller = !larger && (width < std::uint32_t(dw) || height < std::uint32_t(dh));
+    const bool easu = smaller && upscaling == Upscaling::kFsr;
+    if (dw > 0 && dh > 0 && (larger || easu || sharpen) &&
+        EnsureFsr(width, height, std::uint32_t(dw), std::uint32_t(dh))) {
+        const Scale scale = larger ? Scale::kDown : easu ? Scale::kEasu : smaller ? Scale::kBlit : Scale::kCopy;
+        source = RecordScale(source, width, height, scale, sharpen, sharpening);
+        width = std::uint32_t(dw);
+        height = std::uint32_t(dh);
+        rgba = true;
+    }
+    PostMark(1 + kPostScale);
+    SayEffectOff(3, fsr_failed_);
+    return source;
+}
+
+bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint32_t width, std::uint32_t height,
+                                  PresentInputs inputs) {
     const VkImage target = images_[index];
     Barrier(cmd_, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2415,54 +2576,59 @@ bool VulkanDisplay::FinishPresent(std::uint32_t index, VkImage source, std::uint
     shown_w_.store(std::max(dw, 1));
     shown_seen_.store(true);
     shown_h_.store(std::max(dh, 1));
-    // Anti-aliasing: FXAA or SMAA at the picture's size.
-    PostMark(0);
-    bool smaa_marked = false;
+    // The post settings, each read once here and the chain run with these (a setting changed meanwhile is the next
+    // present's): PRESENT REUSE knows the chain's result by them.
     const AntiAliasing mode = AntiAliasing(anti_aliasing_.load());
-    if (mode == AntiAliasing::kFxaa && EnsurePost(width, height, width, height)) {
-        RecordPost(source, width, height, fxaa_pipeline_);
-        source = post_out_;
-    } else if (mode == AntiAliasing::kSmaa && EnsurePost(width, height, width, height) && EnsureSmaa(width, height)) {
-        RecordSmaa(source, width, height);
-        source = post_out_;
-        smaa_marked = true;
+    const int bloom = bloom_.load();
+    const float sharpening = sharpening_.load();
+    const Upscaling upscaling = Upscaling(upscaling_.load());
+    inputs.shown_w = std::uint32_t(std::max(dw, 0));
+    inputs.shown_h = std::uint32_t(std::max(dh, 0));
+    inputs.anti_aliasing = int(mode);
+    inputs.bloom = bloom;
+    inputs.sharpening = sharpening;
+    inputs.upscaling = int(upscaling);
+    {
+        // Read before the chain (RecordLabel reads the label later, under the lock again): a label changed in
+        // between leaves this older number with the newer label drawn - the next present differs and runs the
+        // chain; never the other way round.
+        std::lock_guard<std::mutex> hold(label_lock_);
+        inputs.label_generation = label_generation_;
+        inputs.failed = (label_failed_ ? 16u : 0u);
     }
-    if (!smaa_marked) {                 // (SMAA's own two marks: none without it, the steps then of no length)
-        PostMark(1 + kPostAaEdges);
-        PostMark(1 + kPostAaWeights);
+    inputs.failed |= (post_failed_ ? 1u : 0u) | (smaa_failed_ ? 2u : 0u) | (bloom_failed_ ? 4u : 0u) |
+                     (fsr_failed_ ? 8u : 0u);
+    inputs.chain_epoch = chain_epoch_;
+    // PRESENT REUSE: the same picture (its serial, image, size, crop) with the same settings and sizes as the last
+    // present that ran the chain - that chain's result, still in its image, shown again: the steps' marks written
+    // (the profile's steps then of no length), only the window's blit and the overlay below run.
+    const bool reuse = PresentReuse() && kept_valid_ && SamePresentInputs(inputs, kept_inputs_);
+    slot_reused_[slot_] = reuse;
+    bool rgba = false;
+    if (reuse) {
+        for (int mark = 0; mark <= 1 + kPostScale; ++mark) PostMark(mark);
+        source = kept_image_;
+        width = kept_width_;
+        height = kept_height_;
+        rgba = kept_rgba_;
+    } else {
+        const VkImage chain_in = source;
+        source = RecordPostChain(source, width, height, rgba, mode, bloom, sharpening, upscaling, dw, dh);
+        // Kept for the presents after it (PRESENT REUSE) - when a step wrote an image of the chain's own: with none
+        // on, `source` is still the picture handed over (a paced copy, the crop's picture_, the renderer's target),
+        // which the next present's copy or the renderer may write over - nothing kept, and nothing to save there
+        // either. Its epoch as it is now: the images the chain just made (EnsurePost, EnsureFsr...) are the ones it
+        // holds.
+        kept_valid_ = source != chain_in;
+        if (kept_valid_) {
+            kept_inputs_ = inputs;
+            kept_inputs_.chain_epoch = chain_epoch_;
+            kept_image_ = source;
+            kept_width_ = width;
+            kept_height_ = height;
+            kept_rgba_ = rgba;
+        }
     }
-    PostMark(1 + kPostAa);
-    // BLOOM: the bright parts' glow added, after the anti-aliasing, at the picture's size (before it is scaled).
-    bool rgba = source == post_out_;
-    if (bloom_.load() > 0 && width && height && EnsureBloom(width, height)) {
-        RecordBloom(source, width, height);
-        source = bloom_image_[3];
-        rgba = true;
-    }
-    PostMark(1 + kPostBloom);
-    // A port's label in the picture (SetPictureLabel): after the post effects, before the scaling.
-    if (RecordLabel(source, width, height, std::uint32_t(dw), std::uint32_t(dh))) {
-        source = label_image_[1];
-        rgba = true;
-    }
-    PostMark(1 + kPostLabel);
-    // To the shown size (RecordScale), then copied 1:1: a picture drawn larger averaged down (downsample.comp -
-    // what SSAA did, for every render size above the window); smaller, FSR 1's EASU for a picture at most as
-    // large each way (UPSCALING FSR) or bilinear; then SHARPENING (RCAS) whatever came before. Nothing to do -
-    // bilinear or the same size, no sharpening - or its images not made: the window's blit (bilinear) alone.
-    const bool sharpen = sharpening_.load() >= 0.0f;
-    const bool larger = width > std::uint32_t(dw) || height > std::uint32_t(dh);
-    const bool smaller = !larger && (width < std::uint32_t(dw) || height < std::uint32_t(dh));
-    const bool easu = smaller && Upscaling(upscaling_.load()) == Upscaling::kFsr;
-    if (dw > 0 && dh > 0 && (larger || easu || sharpen) &&
-        EnsureFsr(width, height, std::uint32_t(dw), std::uint32_t(dh))) {
-        const Scale scale = larger ? Scale::kDown : easu ? Scale::kEasu : smaller ? Scale::kBlit : Scale::kCopy;
-        source = RecordScale(source, width, height, scale, sharpen);
-        width = std::uint32_t(dw);
-        height = std::uint32_t(dh);
-        rgba = true;
-    }
-    PostMark(1 + kPostScale);
     ShotRecord(source, width, height, rgba);
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -2529,8 +2695,15 @@ bool VulkanDisplay::Present(const std::uint32_t* pixels, std::uint32_t width, st
 }
 
 bool VulkanDisplay::PresentImage(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height) {
+    const std::uint64_t serial = picture_serial_.exchange(0);       // SetPictureSerial's, for this call alone
     if (!width || !height || !image) return !closed_;
     Remember(image, layout, width, height);
+    return ShowImage(image, layout, width, height, serial);
+}
+
+bool VulkanDisplay::ShowImage(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height,
+                              std::uint64_t serial) {
+    if (!width || !height || !image) return !closed_;
     std::lock_guard<std::mutex> hold(present_lock_);
     std::uint32_t index = 0;
     bool ok = true;
@@ -2542,6 +2715,11 @@ bool VulkanDisplay::PresentImage(std::uint64_t image, int layout, std::uint32_t 
     Barrier(cmd_, source, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT,
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     const std::uint32_t cx = std::min(crop_x_.load(), width / 8), cy = std::min(crop_y_.load(), height / 8);
+    PresentInputs picture;
+    picture.serial = serial;
+    picture.image = image;
+    picture.crop_x = cx;
+    picture.crop_y = cy;
     if ((cx || cy) && EnsurePicture(width - cx, height - cy)) {
         // SetPictureCrop's edge left out: the rest copied into the picture image first (the queue's earlier
         // reads of it - a present before - go first by the barrier's scope).
@@ -2559,9 +2737,15 @@ bool VulkanDisplay::PresentImage(std::uint64_t image, int layout, std::uint32_t 
         Barrier(cmd_, picture_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT);
-        FinishPresent(index, picture_, width - cx, height - cy);
+        picture.width = width - cx;
+        picture.height = height - cy;
+        FinishPresent(index, picture_, width - cx, height - cy, picture);
     } else {
-        FinishPresent(index, source, width, height);
+        // (A crop asked for but picture_ not made: the whole image - told apart from the cropped by its size.)
+        picture.crop_x = picture.crop_y = 0;
+        picture.width = width;
+        picture.height = height;
+        FinishPresent(index, source, width, height, picture);
     }
     Barrier(cmd_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept, VK_ACCESS_TRANSFER_READ_BIT,
             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -2615,6 +2799,34 @@ bool VulkanDisplay::EnsurePaced(std::uint32_t width, std::uint32_t height) {
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         if (!Check(vkCreateFence(device_, &fci, nullptr, &p.copied), "vkCreateFence (paced)")) return false;
     }
+    {
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_B8G8R8A8_UNORM;
+        ici.extent = {width, height, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(device_, &ici, nullptr, &paced_mid_) == VK_SUCCESS) {
+            VkMemoryRequirements req;
+            vkGetImageMemoryRequirements(device_, paced_mid_, &req);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (vkAllocateMemory(device_, &mai, nullptr, &paced_mid_memory_) == VK_SUCCESS) {
+                vkBindImageMemory(device_, paced_mid_, paced_mid_memory_, 0);
+            } else {
+                vkDestroyImage(device_, paced_mid_, nullptr);     // (without it: the copy at full size, as before)
+                paced_mid_ = VK_NULL_HANDLE;
+                paced_mid_memory_ = VK_NULL_HANDLE;
+            }
+        } else {
+            paced_mid_ = VK_NULL_HANDLE;
+        }
+    }
     paced_width_ = width;
     paced_height_ = height;
     if (!present_thread_.joinable()) present_thread_ = std::thread([this] { PresentLoop(); });
@@ -2630,11 +2842,16 @@ void VulkanDisplay::DestroyPaced() {
         if (p.memory) vkFreeMemory(device_, p.memory, nullptr);
         p = PacedPicture{};
     }
+    if (paced_mid_) vkDestroyImage(device_, paced_mid_, nullptr);
+    if (paced_mid_memory_) vkFreeMemory(device_, paced_mid_memory_, nullptr);
+    paced_mid_ = VK_NULL_HANDLE;
+    paced_mid_memory_ = VK_NULL_HANDLE;
     paced_width_ = paced_height_ = 0;
 }
 
 bool VulkanDisplay::PresentImageAt(std::uint64_t image, int layout, std::uint32_t width, std::uint32_t height,
                                    std::uint64_t due_ns) {
+    const std::uint64_t serial = picture_serial_.exchange(0);       // SetPictureSerial's, for this call alone
     if (!width || !height || !image) return !closed_;
     if (closed_) return false;
     Remember(image, layout, width, height);
@@ -2702,10 +2919,60 @@ bool VulkanDisplay::PresentImageAt(std::uint64_t image, int layout, std::uint32_
     region.srcOffsets[0] = {std::int32_t(cx), std::int32_t(cy), 0};
     region.srcOffsets[1] = {std::int32_t(width), std::int32_t(height), 1};
     region.dstOffsets[1] = {std::int32_t(width - cx), std::int32_t(height - cy), 1};
-    vkCmdBlitImage(p.copy, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, p.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                   1, &region, VK_FILTER_NEAREST);
     width -= cx;
     height -= cy;
+    // The copy straight at the shown size (P 2026-12-16; PS2HOST_PACED_SCALED=0: as before): a picture drawn larger
+    // than it is shown, by no more than ~4x each way, with nothing in the post chain that works at the picture's
+    // size (no anti-aliasing, no bloom) and no sharpening - one bilinear blit, whose four texels at up to 2x are
+    // the average the chain's downsample takes. The chain then finds the picture at the shown size: no scaling
+    // step, the label at that size. God of War II's fight at 5x in a 1080 window: the copy 0.6 ms + the label 0.65
+    // + the downsample 0.53 ms a shown picture, ~10 % of the GPU; with no window the fight ran 64-68 pictures a
+    // second against ~60.
+    static const bool paced_scaled = [] {
+        const char* e = std::getenv("PS2HOST_PACED_SCALED");
+        return !(e && *e == '0');
+    }();
+    VkFilter copy_filter = VK_FILTER_NEAREST;
+    if (paced_scaled && shown_seen_.load() && anti_aliasing_.load() == int(AntiAliasing::kOff) && bloom_.load() <= 0 &&
+        sharpening_.load() < 0.0f) {
+        const std::uint32_t dw = std::uint32_t(std::max(shown_w_.load(), 1)), dh = std::uint32_t(std::max(shown_h_.load(), 1));
+        // An axis shown at under ~half its size: halved first (a bilinear blit at exactly 2:1 averages each pair),
+        // then the rest - up to ~4x in all; beyond that the chain's downsample, as before.
+        const bool half_x = std::uint64_t(width) * 10 > std::uint64_t(dw) * 21, half_y = std::uint64_t(height) * 10 > std::uint64_t(dh) * 21;
+        const std::uint32_t mw = half_x ? width / 2 : width, mh = half_y ? height / 2 : height;
+        const bool fits = dw <= width && dh <= height && (dw < width || dh < height) && mw >= dw && mh >= dh &&
+                          std::uint64_t(mw) * 10 <= std::uint64_t(dw) * 21 && std::uint64_t(mh) * 10 <= std::uint64_t(dh) * 21;
+        if (fits && (half_x || half_y) && paced_mid_) {
+            Barrier(p.copy, paced_mid_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageBlit first = region;
+            first.srcOffsets[1] = {std::int32_t(cx + (half_x ? mw * 2 : mw)), std::int32_t(cy + (half_y ? mh * 2 : mh)), 1};
+            first.dstOffsets[1] = {std::int32_t(mw), std::int32_t(mh), 1};
+            vkCmdBlitImage(p.copy, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, paced_mid_,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &first, VK_FILTER_LINEAR);
+            Barrier(p.copy, paced_mid_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageBlit second{};
+            second.srcSubresource = region.srcSubresource;
+            second.dstSubresource = region.srcSubresource;
+            second.srcOffsets[1] = {std::int32_t(mw), std::int32_t(mh), 1};
+            second.dstOffsets[1] = {std::int32_t(dw), std::int32_t(dh), 1};
+            vkCmdBlitImage(p.copy, paced_mid_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, p.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &second, VK_FILTER_LINEAR);
+            width = dw;
+            height = dh;
+            copy_filter = VK_FILTER_MAX_ENUM;               // (done)
+        } else if (fits && !half_x && !half_y) {
+            region.dstOffsets[1] = {std::int32_t(dw), std::int32_t(dh), 1};
+            copy_filter = VK_FILTER_LINEAR;
+            width = dw;
+            height = dh;
+        }
+    }
+    if (copy_filter != VK_FILTER_MAX_ENUM)
+        vkCmdBlitImage(p.copy, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, p.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, copy_filter);
     Barrier(p.copy, p.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2731,6 +2998,13 @@ bool VulkanDisplay::PresentImageAt(std::uint64_t image, int layout, std::uint32_
     p.width = width;
     p.height = height;
     p.due_ns = due_ns;
+    p.picture = PresentInputs{};
+    p.picture.serial = serial;
+    p.picture.image = image;
+    p.picture.width = width;
+    p.picture.height = height;
+    p.picture.crop_x = cx;
+    p.picture.crop_y = cy;
     {
         std::lock_guard<std::mutex> hold(paced_lock_);
         ready_.push_back(slot);
@@ -2841,7 +3115,8 @@ void VulkanDisplay::PresentLoop() {
         }
         {
             if (began) {
-                FinishPresent(index, paced_[slot].image, paced_[slot].width, paced_[slot].height);
+                FinishPresent(index, paced_[slot].image, paced_[slot].width, paced_[slot].height,
+                              paced_[slot].picture);
                 Submit(index);
                 PresentObserver observer;
                 {

@@ -2,13 +2,20 @@
 """Compare two directories of frame dumps (--frames) picture by picture.
 
     python engine/tools/framediff.py out/soft out/gpu [--slack 8] [--diff-dir out/diff]
+    python engine/tools/framediff.py out/soft out/gpu --panel-dir out/panels [--top 3]
 
 Two runs of the same scripted input under --virtual-time draw the same frames,
 so their dumps can be laid side by side: the software GS against the GPU
 renderer (--gpu), or one build against the next. For each frame both have, it
-prints the share of pixels whose channels all lie within --slack of each other
-and the largest difference; with --diff-dir, a PNG per frame marking the pixels
-that differ (red) over a dimmed copy of the first picture.
+prints the share of pixels whose channels all lie within --slack of each other,
+the largest difference and the box the differing pixels lie in; with
+--diff-dir, a PNG per frame marking the pixels that differ (red) over a dimmed
+copy of the first picture.
+
+With --panel-dir, one PNG for each of the --top most different frames (none
+for a frame without a differing pixel): the first picture, the second and the
+marked one in a row - the three to look at, not a PNG per frame. (ZOE's
+tools/m3/compare_frames.py, taken in here.)
 
 Exits 1 when any frame falls below --min (default 0: report only).
 """
@@ -62,14 +69,18 @@ def write_png(path: str, width: int, height: int, pixels: bytearray) -> None:
         handle.write(chunk(b"IEND", b""))
 
 
-def compare(a: str, b: str, slack: int, diff_path: str | None):
-    """(share of pixels within slack, largest channel difference)."""
+def compare(a: str, b: str, slack: int, diff_path: str | None, panel_path: str | None = None):
+    """(share of pixels within slack, largest channel difference, the differing pixels' box or None).
+
+    The box is (left, top, right, bottom), its edges included. diff_path: the marked picture as a PNG;
+    panel_path: the first picture, the second and the marked one in a row."""
     wa, ha, sa, ra = read_bmp(a)
     wb, hb, sb, rb = read_bmp(b)
     width, height = min(wa, wb), min(ha, hb)
     close = 0
     worst = 0
-    marked = bytearray(width * height * 3) if diff_path else None
+    box = None
+    marked = bytearray(width * height * 3) if diff_path or panel_path else None
     for y in range(height):
         row_a, row_b = ra[y], rb[y]
         for x in range(width):
@@ -83,14 +94,27 @@ def compare(a: str, b: str, slack: int, diff_path: str | None):
                 if marked is not None:
                     at = (y * width + x) * 3
                     marked[at:at + 3] = bytes((row_a[pa] // 3, row_a[pa + 1] // 3, row_a[pa + 2] // 3))
-            elif marked is not None:
+                continue
+            box = (x, y, x, y) if box is None else (min(box[0], x), box[1], max(box[2], x), y)
+            if marked is not None:
                 at = (y * width + x) * 3
                 marked[at:at + 3] = b"\0\0\xff"
-    if marked is not None:
+    if diff_path:
         write_png(diff_path, width, height, marked)
+    if panel_path:
+        panels = bytearray()
+        for y in range(height):
+            for row, step in ((ra[y], sa), (rb[y], sb)):
+                if step == 3:
+                    panels += row[:width * 3]
+                else:
+                    for x in range(width):
+                        panels += row[x * step:x * step + 3]
+            panels += marked[y * width * 3:(y + 1) * width * 3]
+        write_png(panel_path, 3 * width, height, panels)
     if (wa, ha) != (wb, hb):
         print("  %s: sizes differ, %dx%d against %dx%d" % (os.path.basename(a), wa, ha, wb, hb))
-    return close / float(width * height or 1), worst
+    return close / float(width * height or 1), worst, box
 
 
 def main(argv=None) -> int:
@@ -100,6 +124,8 @@ def main(argv=None) -> int:
     parser.add_argument("--slack", type=int, default=8, help="largest channel difference that still agrees")
     parser.add_argument("--min", type=float, default=0.0, help="fail below this share of agreeing pixels (0-100)")
     parser.add_argument("--diff-dir", help="write a PNG per frame marking the pixels that differ")
+    parser.add_argument("--panel-dir", help="write first | second | marked as one PNG for the --top most different frames")
+    parser.add_argument("--top", type=int, default=3, help="how many frames --panel-dir shows (default 3)")
     args = parser.parse_args(argv)
     names = sorted(n for n in os.listdir(args.first)
                    if n.endswith(".bmp") and os.path.exists(os.path.join(args.second, n)))
@@ -110,16 +136,27 @@ def main(argv=None) -> int:
         os.makedirs(args.diff_dir, exist_ok=True)
     failed = 0
     total = 0.0
+    differing = []
     for name in names:
         diff = os.path.join(args.diff_dir, name[:-4] + ".png") if args.diff_dir else None
-        share, worst = compare(os.path.join(args.first, name), os.path.join(args.second, name), args.slack, diff)
+        share, worst, box = compare(os.path.join(args.first, name), os.path.join(args.second, name), args.slack, diff)
         total += share
         flag = ""
         if share * 100 < args.min:
             failed += 1
             flag = "  BELOW %.1f%%" % args.min
-        print("%s  %6.2f%% agree  largest difference %3d%s" % (name, share * 100, worst, flag))
+        where = "  in x %d-%d, y %d-%d" % (box[0], box[2], box[1], box[3]) if box else ""
+        print("%s  %6.2f%% agree  largest difference %3d%s%s" % (name, share * 100, worst, where, flag))
+        if box:
+            differing.append((share, name))
     print("%d frames, %.2f%% of pixels agree on average" % (len(names), 100 * total / len(names)))
+    if args.panel_dir:
+        # The pictures of the few frames shown are read once more: no run's frames are all kept in memory.
+        os.makedirs(args.panel_dir, exist_ok=True)
+        for share, name in sorted(differing)[:max(args.top, 0)]:
+            panel = os.path.join(args.panel_dir, name[:-4] + ".png")
+            compare(os.path.join(args.first, name), os.path.join(args.second, name), args.slack, None, panel)
+            print("wrote %s (%.2f%% agree)" % (panel, share * 100))
     return 1 if failed else 0
 
 

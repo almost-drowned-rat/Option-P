@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "ps2host/stage2_split.h"
 #include "ps2host/vu.h"
 #include "ps2rt/vu_math.h"
 
@@ -62,6 +63,16 @@ void VuNoteSteadyArm(const char* name, int arm);
 #define PS2HOST_VU_STEADY_RAN(passes) ((void)0)
 #endif
 
+/* A block's call of a steady loop's function (vurecomp.py's add_steady_calls). PS2HOST_STAGE2_SPLIT times it apart
+   from the blocks (stage2_split.h); without the switch a thread-local load and a branch a call - a call runs a
+   loop's passes, not a pair. */
+#define PS2HOST_VU_STEADY_CALL(call)                                                \
+    do {                                                                            \
+        ::ps2host::Stage2Scope steady_split(::ps2host::Stage2Split::kSteady);       \
+        if (steady_split.split()) steady_split.split()->Add(::ps2host::Stage2Split::kSteadyCalls); \
+        call;                                                                       \
+    } while (0)
+
 /* What the lower instruction of a pair leaves for the end of the pair. */
 struct Vu::Pending {
     PS2HOST_VU_INLINE Pending() {}  // (MSVC called the implicit one, not inlined)
@@ -94,7 +105,24 @@ inline void Vu::LandNow() {
 }
 
 PS2HOST_VU_INLINE void Vu::PushFlags(const FlagWrite& write) {
-    if (flag_count_ < 8) flag_queue_[(flag_head_ + flag_count_++) & 7] = write;
+    if (flag_count_ < 8) {
+        flag_queue_[(flag_head_ + flag_count_++) & 7] = write;
+        if (write.sets_clip) SortLastFlag();
+    }
+}
+
+/* A CLIP's entry, queued with a shorter wait than the FMAC entries before it (g_vu_clip_latency < 4), moved before
+   those landing later - the queue stays in landing order, as LandFlags and ClipAt take it. With the default 4 every
+   entry lands no earlier than the one before: nothing moves. */
+PS2HOST_VU_INLINE void Vu::SortLastFlag() {
+    for (int k = flag_count_ - 1; k > 0; --k) {
+        FlagWrite& later = flag_queue_[(flag_head_ + k) & 7];
+        FlagWrite& before = flag_queue_[(flag_head_ + k - 1) & 7];
+        if (before.ready <= later.ready) break;
+        const FlagWrite moved = later;
+        later = before;
+        before = moved;
+    }
 }
 
 PS2HOST_VU_INLINE void Vu::Land() {
@@ -118,6 +146,15 @@ struct VuRunState {
     bool stopping = false;          // the pair before had E: this one is the last
     std::uint64_t count = 0;        // pairs run
     bool done = false;              // the program has ended
+    /* For a block that goes straight on at a jump to a register's address (PS2HOST_VU_JUMP, VuCoreT::JumpOn):
+       the block table of the program the run is in (Vu::RunCompiled sets it as it enters one), and what
+       RunCompiled must know of the programs entered without it - how many, and where and at which pair count
+       the last began - to count and to end the run as if it had entered each itself. */
+    const void* table = nullptr;    // const VuBlock*, a block (or none) for each pair address
+    const void* program = nullptr;  // const VuCompiled*
+    std::uint32_t hops = 0;         // programs entered straight on since RunCompiled last looked
+    std::uint32_t hop_pc = 0;       // the last of them: where it was entered...
+    std::uint64_t hop_count = 0;    // ...and the pairs run by then
 };
 
 /* A block of a compiled program: pairs run in a line from its first, the
@@ -137,11 +174,35 @@ using VuBlock = void (PS2HOST_VU_BLOCK*)(Vu& vu, VuRunState& state, std::uint64_
    loop would have called it next - it starts only with as many pairs left
    as it has, and returns to that loop otherwise. 2.5 frames of a race's VU1
    work entered 700,000 blocks, each through the loop and a call it could
-   not foresee. Without clang the loop calls it. */
-#if defined(__clang__) && defined(__x86_64__)
+   not foresee. Without clang the loop calls it (PS2HOST_VU_NO_CHAIN defined
+   where the blocks are compiled: with clang too - the other builds' way,
+   for a test on this one). */
+#if defined(__clang__) && defined(__x86_64__) && !defined(PS2HOST_VU_NO_CHAIN)
 #define PS2HOST_VU_NEXT(block) [[clang::musttail]] return block(v, s, limit)
 #else
 #define PS2HOST_VU_NEXT(block) return
+#endif
+/* Before PS2HOST_VU_NEXT into a block's variant made for a pipeline state (vurecomp.py's Region): what a build
+   that does not go straight on must do first - the driver's loop calls the plain block there, which knows
+   nothing of that state, so the ready cycles the state stood for are stored (C::StampReady). Nothing where the
+   variant is entered. */
+#if defined(__clang__) && defined(__x86_64__) && !defined(PS2HOST_VU_NO_CHAIN)
+#define PS2HOST_VU_UNCHAINED(...)
+#else
+#define PS2HOST_VU_UNCHAINED(...) __VA_ARGS__
+#endif
+/* Where a block returns to Vu::RunCompiled's loop with the run not over and the target not known at generation
+   - after the delay slot of a jump to a register's address (JR, JALR), or of a branch pending from before the
+   block: straight on into the block the loop would have called next (VuCoreT::JumpOn finds it as the loop
+   does, or says no - then the loop does everything, as ever). God of War II's renderers call their routines by
+   JALR and each target was recorded as a program of its own: 22 returns to the loop and program lookups a run
+   (stage 2's split, 2026-12-15). After the block's state is written back, before its `return`. Builds that do
+   not go straight on (PS2HOST_VU_NEXT): nothing - the loop, as ever. */
+#if defined(__clang__) && defined(__x86_64__) && !defined(PS2HOST_VU_NO_CHAIN)
+#define PS2HOST_VU_JUMP() \
+    do { if (const ::ps2host::VuBlock on = C::JumpOn(v, s, limit)) [[clang::musttail]] return on(v, s, limit); } while (0)
+#else
+#define PS2HOST_VU_JUMP() ((void)0)
 #endif
 
 /* A microprogram compiled ahead of time. `code` is what it was compiled
@@ -183,6 +244,10 @@ void RegisterVuProgramRelaxed(const VuCompiled* program);
 /* The generated code's VuCore: the exact one, or (VU FLOAT's second compile, or the PS2_VU_RELAXED test build) the
    relaxed. A template, so the two are two types and their inline steps two sets of functions. */
 #define PS2HOST_VU_CORE ps2host::VuCoreT<(PS2HOST_VU_RELAXED_VARIANT || PS2_VU_RELAXED) ? 1 : 0>
+
+/* The host tests' choice of JumpsMode (VuJumpsStraightOn: fast runs with and without the straight-on jumps side by
+   side); -1, never set outside the tests: the environment's. */
+inline int g_vu_jumps_for_tests = -1;
 
 template <int Relaxed>
 struct VuCoreT {
@@ -226,6 +291,36 @@ struct VuCoreT {
         (void)t, (void)v, (void)reg, (void)lane;
 #else
         t = std::max(t, v.vf_ready_[reg][lane]);
+#endif
+    }
+    /* The stalls vurecomp.py works out itself (stall_plan, 2026-12-15) - the same waits as Wait's, without the
+       look at vf_ready_. Stall: the pair waits `cycles` for certain - a field (or Q, or P) the block's own pair
+       set a known number of cycles before. WaitUntil: a field the block's pair N wrote, against that pair's issue
+       cycle kept in a local (`ready` = it + 4), where a stall in between leaves the distance open. */
+    static PS2HOST_VU_INLINE void Stall(u64& t, int cycles) {
+#if PS2_VU_WHATIF_NOPIPE
+        (void)t, (void)cycles;
+#else
+        t += u64(cycles);
+#endif
+    }
+    static PS2HOST_VU_INLINE void WaitUntil(u64& t, u64 ready) {
+#if PS2_VU_WHATIF_NOPIPE
+        (void)t, (void)ready;
+#else
+        t = std::max(t, ready);
+#endif
+    }
+    /* A field's ready cycle put back into the Vu (vurecomp.py's Region, PS2_VU_ENTRY_STATES): a block entered
+       with a pipeline state the generator worked out has no ready cycle here for the fields that state lists in
+       flight - where it leaves that knowledge behind (to the driver, a steady loop, a block made without it, or
+       before it returns without starting) it stores what the pair that wrote the field left out. */
+    static PS2HOST_VU_INLINE void StampReady(Vu& v, int reg, u32 dest, u64 ready) {
+#if PS2_VU_WHATIF_NOPIPE
+        (void)v, (void)reg, (void)dest, (void)ready;
+#else
+        for (int lane = 0; lane < 4; ++lane)
+            if (dest & (8u >> lane)) v.vf_ready_[reg][lane] = ready;
 #endif
     }
     static PS2HOST_VU_INLINE void WaitQ(u64& t, const Vu& v) { if (v.q_busy_) t = std::max(t, v.q_ready_); }
@@ -316,6 +411,21 @@ struct VuCoreT {
                 v.regs.vf[it][lane] = q[lane];
                 v.vf_ready_[it][lane] = ready;
             }
+    }
+    /* LoadNow without the ready cycles: where vurecomp.py finds that nothing can check them before the fields
+       have landed (ready_stores with a stall_plan: no check on memory within three pairs, no way out of the
+       block) - an older ready cycle left in place is a landed one too. */
+    static PS2HOST_VU_INLINE void LoadOnly(Vu& v, u32 address, int it, u32 dest) {
+        if (it <= 0) return;
+        const u32* q = Quad(v, address);
+#if PS2RT_VU_SSE
+        __m128i* to = reinterpret_cast<__m128i*>(v.regs.vf[it]);
+        const __m128i value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+        _mm_storeu_si128(to, dest == 15 ? value : Blend(LaneMask(dest), value, _mm_loadu_si128(to)));
+#else
+        for (int lane = 0; lane < 4; ++lane)
+            if (dest & (8u >> lane)) v.regs.vf[it][lane] = q[lane];
+#endif
     }
     /* Whether Clean leaves all four fields as they are: no infinity or NaN
        exponent, and no denormal (a zero exponent with a mantissa). */
@@ -563,12 +673,13 @@ struct VuCoreT {
         if (v.flag_count_ == 8) LandFlags(v, at);
         if (v.flag_count_ < 8) {
             Vu::FlagWrite& f = v.flag_queue_[(v.flag_head_ + v.flag_count_++) & 7];
-            f.ready = at + kFmacLatency;
+            f.ready = at + (sets_clip ? u64(g_vu_clip_latency) : u64(kFmacLatency));
             f.mac = mac;
             f.status = status;
             f.clip = clip;
             f.sets_mac = sets_mac;
             f.sets_clip = sets_clip;
+            if (sets_clip && g_vu_clip_latency != kFmacLatency) v.SortLastFlag();
         }
     }
 
@@ -1013,6 +1124,11 @@ struct VuCoreT {
             f.clip = v.clip_latest_;
             f.sets_mac = sets_mac;
             f.sets_clip = sets_clip;
+            // A CLIP lands g_vu_clip_latency cycles after its issue (vu.h), to its place in the queue.
+            if (sets_clip && g_vu_clip_latency != kFmacLatency) {
+                f.ready = cycle + u64(g_vu_clip_latency);
+                v.SortLastFlag();
+            }
         }
     }
     static PS2HOST_VU_INLINE void End(Vu& v, u64& cycle) {
@@ -1024,6 +1140,56 @@ struct VuCoreT {
        - nothing else writes VI0 (SetVi leaves it out, Mtir copies it). */
     static PS2HOST_VU_INLINE void Next(u64& cycle) { ++cycle; }
 
+    /* PS2HOST_VU_JUMP's: the block Vu::RunCompiled's loop would call next for the state a block has just written
+       back, or null where the loop must do it. As that loop, in its order:
+       - the run goes on only with pairs left under the limit;
+       - the program the run is in has a block at s.pc: that one (whatever is pending - its first pair sees to
+         a branch or an E bit from before it, as when the loop calls it);
+       - else another program, where the loop would look one up - nothing pending - and only by what the loop
+         itself keeps per address (entered_): found before, instruction memory unchanged since, the same kind
+         (fast or not). No entry there, a stale one, none compiled, no block: the loop's (its lookup, the
+         recording, the interpreter).
+       A program entered at every pair (every_pair: an image from the game's files, a recording with several
+       entries) is looked up again by the loop after each of its blocks with no branch pending - a program
+       recorded from that address is found before the image. The same here: from such a program, nothing
+       pending, its own table is not asked first; with a branch pending, its own table alone (the loop goes on
+       in it, and ends the compiled part where it has no block).
+       What the loop counts per program entered is left in the state (hops, hop_pc, hop_count) for it.
+       PS2HOST_VU_JUMPS=0: always null (every such return to the loop, as before 2026-12-15); =1: null from and
+       into a program entered at every pair (the first form of 2026-12-15, to measure the rest apart). */
+    static int JumpsMode() {
+        static const int mode = [] {
+            const char* e = std::getenv("PS2HOST_VU_JUMPS");
+            return e && *e == '0' ? 0 : e && *e == '1' ? 1 : 2;
+        }();
+        const int test = g_vu_jumps_for_tests;
+        return test >= 0 ? test : mode;
+    }
+    static PS2HOST_VU_INLINE VuBlock JumpOn(Vu& v, VuRunState& s, u64 limit) {
+        const int mode = JumpsMode();
+        if (!mode || s.done || s.count >= limit) return nullptr;
+        const u32 size = u32(v.micro.size());
+        const u32 index = (s.pc & (size - 1)) / 8;
+        const bool pending = s.delayed != kNone;
+        const bool everywhere = static_cast<const VuCompiled*>(s.program)->every_pair;
+        if (everywhere && mode < 2) return nullptr;
+        if (pending || !everywhere)
+            if (const VuBlock here = static_cast<const VuBlock*>(s.table)[index]) return here;
+        if (pending || s.stopping || s.pc >= size) return nullptr;
+        const Vu::Entered& entered = v.entered_[s.pc / 8];
+        if (entered.generation != v.micro_generation_ || entered.fast != v.fast || !entered.program) return nullptr;
+        const VuCompiled* program = static_cast<const VuCompiled*>(entered.program);
+        if (program->every_pair && mode < 2) return nullptr;
+        const VuBlock* table = static_cast<const std::vector<VuBlock>*>(entered.table)->data();
+        const VuBlock on = table[index];
+        if (!on) return nullptr;
+        ++s.hops;
+        s.hop_pc = s.pc;
+        s.hop_count = s.count;
+        s.program = program;
+        s.table = table;
+        return on;
+    }
     /* A loop whose pass goes one of several ways (vurecomp.py's steady_arms: God of War II's clipping loop 0x0CD8,
        P1 2026-12-13): PS2HOST_VU_STEADY_ARMS=0 runs its one-path steady function instead (as before), or none.
        Outside the SSE gate: the generated dispatcher calls it on every build; on ARM (sse2neon) the steady

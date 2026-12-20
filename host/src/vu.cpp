@@ -27,6 +27,7 @@
 #include "ps2host/memory.h"
 #include "ps2host/profile.h"
 #include "ps2host/run.h"
+#include "ps2host/stage2_split.h"
 #include "ps2host/vu_core.h"
 #include "ps2rt/generated.h"
 #include "ps2rt/lifted.h"
@@ -436,6 +437,133 @@ void UseRelaxedVuPrograms() {
     if (!(mode && std::strcmp(mode, "exact") == 0)) lifted::g_efu_exact = false;
 }
 
+// ---------------------------------------------------------------- PS2HOST_STAGE2_SPLIT (stage2_split.h)
+
+namespace {
+Stage2Split* g_stage2_split = nullptr;      // stage 2's, for the readers (the thread itself has t_stage2_split)
+std::chrono::steady_clock::time_point g_split_began;
+std::uint64_t g_split_began_ticks = 0;
+
+const char* const kSplitCats[Stage2Split::kCats] = {
+    "idle", "record loop", "apply", "unpack", "MPG words", "DIRECT", "functions", "Vu::Run frame", "program lookup",
+    "driver loop", "blocks", "steady loops", "interpreter", "kick: walk + copy", "kick: ring reserve",
+    "kick: PATH1 filter", "kick: ring publish", "waiting for the GS"};
+const char* const kSplitCounts[Stage2Split::kCounts] = {
+    "records", "apply words", "unpack words", "MPG words", "MPG words changed", "DIRECT words", "runs", "pairs",
+    "program entries", "slow lookups", "block entries (driver)", "returns to the driver", "blocks not started",
+    "programs entered straight on", "interpreter runs", "interpreted pairs", "steady calls", "kicks", "kick words", "kicks on the old path",
+    "GS waits", "counter reads"};
+
+// Nanoseconds a tick, against the steady clock since the split began.
+double SplitNsPerTick() {
+    const std::uint64_t ticks = ps2rt::Ticks() - g_split_began_ticks;
+    const double ns = double(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - g_split_began).count());
+    return ticks ? ns / double(ticks) : 1.0;
+}
+}  // namespace
+
+bool Stage2SplitOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_STAGE2_SPLIT");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+
+void StartStage2Split() {
+    if (!Stage2SplitOn() || g_stage2_split) return;
+    static Stage2Split split;
+    g_split_began = std::chrono::steady_clock::now();
+    g_split_began_ticks = ps2rt::Ticks();
+    split.last = g_split_began_ticks;
+    t_stage2_split = &split;
+    g_stage2_split = &split;
+}
+
+std::string Stage2SplitReport() {
+    const Stage2Split* s = g_stage2_split;
+    if (!s) return "";
+    const double ns_tick = SplitNsPerTick();
+    // What one counter read costs here: a scratch split switched a few thousand times.
+    double read_ns = 0;
+    {
+        Stage2Split scratch;
+        scratch.last = ps2rt::Ticks();
+        const std::uint64_t began = ps2rt::Ticks();
+        for (int i = 0; i < 4096; ++i) scratch.Switch(i & 1);
+        read_ns = double(ps2rt::Ticks() - began) * ns_tick / 4096.0;
+    }
+    std::uint64_t all = 0, busy = 0;
+    for (int c = 0; c < Stage2Split::kCats; ++c) {
+        const std::uint64_t t = s->ticks[c].load(std::memory_order_relaxed);
+        all += t;
+        if (c != Stage2Split::kIdle) busy += t;
+    }
+    const auto count = [&](int what) { return s->counts[what].load(std::memory_order_relaxed); };
+    char line[512];
+    std::string out;
+    std::snprintf(line, sizeof line,
+                  "[stage2 split] %.3f ms in all, %.3f ms busy; %llu counter reads at ~%.1f ns = %.3f ms of it (in "
+                  "the categories they were made from)\n", double(all) * ns_tick / 1e6, double(busy) * ns_tick / 1e6,
+                  (unsigned long long)count(Stage2Split::kSwitches), read_ns,
+                  double(count(Stage2Split::kSwitches)) * read_ns / 1e6);
+    out += line;
+    for (int c = 0; c < Stage2Split::kCats; ++c) {
+        const std::uint64_t t = s->ticks[c].load(std::memory_order_relaxed);
+        std::snprintf(line, sizeof line, "[stage2 split]   %-20s %12.3f ms  %5.1f %% of busy\n", kSplitCats[c],
+                      double(t) * ns_tick / 1e6,
+                      c == Stage2Split::kIdle || !busy ? 0.0 : 100.0 * double(t) / double(busy));
+        out += line;
+    }
+    for (int c = 0; c < Stage2Split::kCounts; ++c) {
+        std::snprintf(line, sizeof line, "[stage2 split]   %-24s %14llu\n", kSplitCounts[c],
+                      (unsigned long long)count(c));
+        out += line;
+    }
+    // The blocks the driver's loop called most, and how many of those calls were a block coming back to it.
+    std::vector<std::pair<std::uint64_t, int>> order;
+    for (int i = 0; i < Stage2Split::kPcs; ++i)
+        if (const std::uint64_t n = s->entered_at[i].load(std::memory_order_relaxed)) order.push_back({n, i});
+    std::sort(order.rbegin(), order.rend());
+    for (std::size_t i = 0; i < order.size() && i < 24; ++i) {
+        std::snprintf(line, sizeof line, "[stage2 split]   driver -> block %04X: %12llu (%llu after a return)\n",
+                      unsigned(order[i].second * 8), (unsigned long long)order[i].first,
+                      (unsigned long long)s->returned_at[order[i].second].load(std::memory_order_relaxed));
+        out += line;
+    }
+    return out;
+}
+
+std::string Stage2SplitWindow() {
+    const Stage2Split* s = g_stage2_split;
+    if (!s) return "";
+    static std::uint64_t last_ticks[Stage2Split::kCats] = {}, last_counts[Stage2Split::kCounts] = {};
+    const double ns_tick = SplitNsPerTick();
+    std::string out = "[stage2 split] window ms:";
+    char one[96];
+    bool any = false;
+    for (int c = 0; c < Stage2Split::kCats; ++c) {
+        const std::uint64_t t = s->ticks[c].load(std::memory_order_relaxed);
+        std::snprintf(one, sizeof one, " %s %.2f,", kSplitCats[c], double(t - last_ticks[c]) * ns_tick / 1e6);
+        out += one;
+        last_ticks[c] = t;
+    }
+    out += " counts:";
+    for (int c = 0; c < Stage2Split::kCounts; ++c) {
+        const std::uint64_t n = s->counts[c].load(std::memory_order_relaxed);
+        if (n != last_counts[c]) {
+            std::snprintf(one, sizeof one, " %s %llu,", kSplitCounts[c], (unsigned long long)(n - last_counts[c]));
+            out += one;
+            any = true;
+        }
+        last_counts[c] = n;
+    }
+    if (!any) return "";
+    out.pop_back();
+    return out;
+}
+
 void Vu::RecordPrograms(const std::string& path) {
     g_record = std::fopen(path.c_str(), "a");
     if (!g_record) std::fprintf(stderr, "vu: cannot write %s\n", path.c_str());
@@ -504,8 +632,46 @@ const std::map<Vu::u32, Vu::u64>& Vu::starts() const {
 
 void Vu::Kick(u32 address) {
     ++kicks_;
+    // PS2HOST_STAGE2_SPLIT: the kick's own time (the tag walk, the copy), apart from the blocks' it is called from;
+    // the ring's room, the filter and the publish each their own below and in devices.cpp / gs_thread.cpp.
+    Stage2Scope split(Stage2Split::kKick);
+    if (split.split()) split.split()->Add(Stage2Split::kKicks);
     // whole_kicks (a port's PATH1 filter set): the whole XGKICK - its packets up to the one with EOP - in one block,
     // so the filter sees a primitive whose vertices go on across GIF tags whole. Else run by run, as always.
+    if (whole_kicks && on_kick_reserve && on_kick_commit) {
+        // The kick's length first (its tags alone), then its words straight to where on_kick_reserve gives room.
+        u32 total = 0, at = address;
+        for (int packets = 0; packets < 4096; ++packets) {
+            const u32* tag = Quad(at);
+            const u64 low = u64(tag[0]) | u64(tag[1]) << 32;
+            const u32 nloop = u32(low & 0x7FFF), eop = u32(low >> 15) & 1, flg = u32(low >> 58) & 3;
+            const u32 nreg = u32(low >> 60) ? u32(low >> 60) : 16;
+            const u32 qwords = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+            total += 1 + qwords;
+            at = (at + 1 + qwords) & data_mask_;
+            if (eop) break;
+        }
+        u32* to;
+        {
+            Stage2Scope reserving(Stage2Split::kKickReserve);
+            to = on_kick_reserve(total * 4);
+        }
+        if (to) {
+            if (split.split()) split.split()->Add(Stage2Split::kKickWords, total * 4);
+            u32* out = to;
+            for (u32 left = total; left;) {
+                const u32 run = std::min(left, data_mask_ + 1 - (address & data_mask_));
+                std::memcpy(out, Quad(address), std::size_t(run) * 16);
+                out += run * 4;
+                address = (address + run) & data_mask_;
+                left -= run;
+            }
+            Stage2Scope committing(Stage2Split::kKickCommit);
+            on_kick_commit(to, total * 4);
+            return;
+        }
+    }
+    if (split.split()) split.split()->Add(Stage2Split::kKicksOldPath);
     thread_local std::vector<u32> kicked;
     kicked.clear();
     for (int packets = 0; packets < 4096; ++packets) {
@@ -535,7 +701,11 @@ void Vu::Kick(u32 address) {
         }
         if (eop) return;
     }
-    if (on_kick_block && !kicked.empty()) on_kick_block(kicked.data(), u32(kicked.size()));
+    if (on_kick_block && !kicked.empty()) {
+        if (split.split()) split.split()->Add(Stage2Split::kKickWords, kicked.size());
+        Stage2Scope committing(Stage2Split::kKickCommit);
+        on_kick_block(kicked.data(), u32(kicked.size()));
+    }
 }
 
 // The upper instruction, run on the registers; says which vector register and
@@ -1182,6 +1352,9 @@ void Vu::LoadFlags(u32 mac_flags, u32 status_flags, u32 clip_flags) {
 }
 
 Vu::u64 Vu::Run(u32 pc, u64 limit) {
+    // (PS2HOST_STAGE2_SPLIT: the run's frame - what is here outside RunCompiled and Interpret - a category of its
+    // own; first, so that the section clock and the rounding mode's switch below are in it.)
+    Stage2Scope split(Stage2Split::kRun);
     Timed timed(data_mask_ == 0x3FF ? Section::Vu1 : Section::Vu0);
     VuRounding rounding;
     const int unit = data_mask_ == 0x3FF ? 1 : 0;
@@ -1208,6 +1381,7 @@ Vu::u64 Vu::Run(u32 pc, u64 limit) {
     }
     VuRunState state;
     state.pc = pc;
+    const u64 kicks_before = kicks_;
     unclean_ = ~1u;                     // nothing known about the registers yet
     acc_unclean_ = true;
     RunCompiled(state, limit);
@@ -1224,12 +1398,29 @@ Vu::u64 Vu::Run(u32 pc, u64 limit) {
     if (!state.done) {
         const u32 took_over = state.pc & u32(micro.size() - 1);
         const u64 count_before = state.count, compiled_before = compiled_pairs_;
-        Interpret(state, limit);
+        {
+            Stage2Scope interpreting(Stage2Split::kInterpret);
+            Interpret(state, limit);
+        }
         // (the compiled code the interpreter's jumps went back to left out)
         interpreted_from_[took_over / 8] += (state.count - count_before) - (compiled_pairs_ - compiled_before);
+        if (split.split()) {
+            split.split()->Add(Stage2Split::kInterpretRuns);
+            split.split()->Add(Stage2Split::kInterpretPairs,
+                               (state.count - count_before) - (compiled_pairs_ - compiled_before));
+        }
     }
 #endif
     LandAll();
+    // The run's kicks, where their receiver takes them a run at a time (on_kicks_end).
+    if (on_kicks_end && kicks_ != kicks_before) {
+        Stage2Scope committing(Stage2Split::kKickCommit);
+        on_kicks_end();
+    }
+    if (split.split()) {
+        split.split()->Add(Stage2Split::kRuns);
+        split.split()->Add(Stage2Split::kPairs, state.count);
+    }
     resume = state.pc;
     pairs_ += state.count;
     start_pairs_[pc / 8] += state.count;
@@ -1240,9 +1431,15 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
     if (!use_compiled || Compiled().empty()) return false;
     const int unit = data_mask_ == 0x3FF ? 1 : 0;
     bool ran = false;
+    // PS2HOST_STAGE2_SPLIT (stage 2's thread only, else null): finding the program, the loop between blocks and
+    // the blocks themselves each a category; the scope puts the caller's back however the function leaves.
+    Stage2Scope split_scope(Stage2Split::kLookup);
+    Stage2Split* const split = split_scope.split();
+    bool split_first = true;            // the run's first block through this loop (the rest: returns to it)
     // From program to program (a jump to a register's address may go to
     // another), as long as one starts here and its code is in memory.
     while (!state.done && state.count < limit && state.delayed == kNone && !state.stopping) {
+        if (split) split->Switch(Stage2Split::kLookup);
         Entered* entered = state.pc < micro.size() ? &entered_[state.pc / 8] : nullptr;
         const VuCompiled* program = nullptr;
         const std::vector<VuBlock>* blocks = nullptr;
@@ -1254,6 +1451,7 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
             program = static_cast<const VuCompiled*>(entered->program);
             blocks = static_cast<const std::vector<VuBlock>*>(entered->table);
         } else {
+            if (split) split->Add(Stage2Split::kSlowLookups);
             const auto found = Compiled().find(std::uint64_t(unit) << 32 | state.pc);
             if (found == Compiled().end()) {
                 if (g_record && ran) RecordProgram(micro, unit, state.pc, micro_generation_);
@@ -1322,13 +1520,58 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
             if (entered) *entered = Entered{program, blocks, micro_generation_, fast};
         }
         ++compiled_entries_;
-        const std::vector<VuBlock>& table = *blocks;
-        const u64 before = state.count;
-        const u32 started = state.pc;
+        if (split) {
+            split->Add(Stage2Split::kProgramEntries);
+            split->Switch(Stage2Split::kDriver);
+        }
+        // (the table in the state: a block that goes straight on at a jump to a register's address looks there
+        // first, as this loop does - PS2HOST_VU_JUMP)
+        state.table = blocks->data();
+        state.program = program;
+        u64 before = state.count;
+        u32 started = state.pc;
+        // After a block came back: the programs it went straight on into (VuCoreT::JumpOn) taken as if this loop
+        // had entered each - counted, the pairs before the last one's entry added as the loop would have at each
+        // entry, and the last one this loop's program from where it was entered (`at`: a block of it that would
+        // not start there ends the run's compiled part, as it does below).
+        const auto hopped = [&](u64& at) {
+            if (!state.hops) return;
+            compiled_entries_ += state.hops;
+            jumps_on_ += state.hops;
+            if (split) split->Add(Stage2Split::kJumpsOn, state.hops);
+            state.hops = 0;
+            compiled_pairs_ += state.hop_count - before;
+            before = at = state.hop_count;
+            started = state.hop_pc;
+            program = static_cast<const VuCompiled*>(state.program);
+        };
         while (!state.done && state.count < limit) {
-            const VuBlock block = table[(state.pc & u32(micro.size() - 1)) / 8];
+            const VuBlock block = static_cast<const VuBlock*>(state.table)[(state.pc & u32(micro.size() - 1)) / 8];
             if (!block) break;
-            const u64 at = state.count;
+            u64 at = state.count;
+            if (split) {
+                // The block (and whatever it goes straight on into) timed apart from this loop; counted by where
+                // it starts, and again where it is not the run's first: a block came back here with the run not
+                // over - a jump to a register's address, a branch pending, a hand-on of an unchained build.
+                const u32 index = ((state.pc & u32(micro.size() - 1)) / 8) & (Stage2Split::kPcs - 1);
+                split->Add(Stage2Split::kBlockEntries);
+                Stage2Split::Bump(split->entered_at[index], 1);
+                if (!split_first) {
+                    split->Add(Stage2Split::kDriverReturns);
+                    Stage2Split::Bump(split->returned_at[index], 1);
+                }
+                split_first = false;
+                split->Switch(Stage2Split::kBlocks);
+                block(*this, state, limit);
+                split->Switch(Stage2Split::kDriver);
+                hopped(at);
+                if (state.count == at) {
+                    split->Add(Stage2Split::kNotStarted);
+                    break;
+                }
+                if (program->every_pair && state.delayed == kNone) break;
+                continue;
+            }
             if (g_block_times) {
                 const u32 pc = state.pc;
                 const auto began = std::chrono::steady_clock::now();
@@ -1340,11 +1583,13 @@ bool Vu::RunCompiled(VuRunState& state, u64 limit) {
                 b.pairs += state.count - at;
                 b.entry = program->entry;
                 b.pc = pc;
+                hopped(at);
                 if (state.count == at) break;
                 if (program->every_pair && state.delayed == kNone) break;
                 continue;
             }
             block(*this, state, limit);
+            hopped(at);
             if (state.count == at) break;   // it would not start here: the interpreter goes on
             // An image from the game's files: its blocks chain to the next pair and to their branches' targets,
             // and return at a jump to a register's address (or the end). Looked up again there - a program
@@ -1529,9 +1774,11 @@ void Vu::Interpret(VuRunState& state, u64 limit) {
         if (written > 0)
             for (int lane = 0; lane < 4; ++lane)
                 if (lanes & (8u >> lane)) vf_ready_[written][lane] = cycle_ + kFmacLatency;
-        if (set_flags)
-            PushFlags({cycle_ + kFmacLatency, mac_latest_, status_latest_, clip_latest_, (upper & 0x7FF) != 0x1FF,
-                       (upper & 0x7FF) == 0x1FF});
+        if (set_flags) {
+            const bool is_clip = (upper & 0x7FF) == 0x1FF;        // CLIP: g_vu_clip_latency (vu.h)
+            PushFlags({cycle_ + u64(is_clip ? g_vu_clip_latency : kFmacLatency), mac_latest_, status_latest_,
+                       clip_latest_, !is_clip, is_clip});
+        }
         if (pending.q_latency) {
             // (A quotient equal to the Q before changes no register: it is that Q.)
             q_next_ = pending.vc ? pending.vc_after[kRegQ] : regs.vc[kRegQ];
@@ -1588,6 +1835,14 @@ void Vu::Interpret(VuRunState& state, u64 limit) {
     state.stopping = stopping;
 }
 #endif  // !PS2HOST_NO_TIER_E
+
+int g_vu_clip_latency = 4;
+
+void SetVuClipLatency(int cycles) {
+    if (cycles < 1 || cycles > 4) return;
+    g_vu_clip_latency = cycles;
+    if (cycles != 4) std::fprintf(stderr, "[vu] CLIP flag latency %d (game.json vu_clip_latency)\n", cycles);
+}
 
 Vu& Vu1() {
     static Vu vu(1);

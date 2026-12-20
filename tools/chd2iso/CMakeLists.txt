@@ -1,4 +1,4 @@
-# chd2iso: a CHD disc image as an .iso (chd2iso.c). Part of option-p's Android standard: a port's jni build adds
+# chd2iso: a CHD disc image as an .iso (chd2iso.c). Part of Option-P's Android standard: a port's jni build adds
 #
 #   set(CHD2ISO_OUTPUT_NAME "libchd2iso_exe")      # an app execs only from nativeLibraryDir: lib*.so
 #   add_subdirectory(<engine>/tools/chd2iso ${CMAKE_BINARY_DIR}/chd2iso)

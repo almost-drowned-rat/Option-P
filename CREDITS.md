@@ -1,6 +1,6 @@
 # Credits and licences
 
-ps2recomp-option-p (Option P) is licensed under the **GNU General Public License v3.0 or later** (`LICENSE`).
+Option-P (formerly ps2recomp-option-p) is licensed under the **GNU General Public License v3.0 or later** (`LICENSE`).
 It contains or adapts code from the projects below. Their licence texts are kept in `LICENSES/`.
 
 | Part | Origin | Version | Licence | Where |

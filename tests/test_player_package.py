@@ -39,6 +39,8 @@ class TestRefsRoundTrip(unittest.TestCase):
             words = [0x1000 + i for i in range(12)]
             with open(os.path.join(d, "extracted", "GAME.ELF"), "wb") as f:
                 f.write(b"\xEE" * 40 + struct.pack("<6I", *words[:6]) + b"\xAA" * 8 + struct.pack("<6I", *words[6:]))
+            with open(os.path.join(d, "game.json"), "w") as f:     # (vu_refs reads "vu_not_on_disc", 1053a1c)
+                f.write("{}")
             manifest = os.path.join(d, "build", "vu_programs.txt")
             line = "vu1 10 10:" + ",".join("%X" % w for w in words)
             with open(manifest, "w") as f:

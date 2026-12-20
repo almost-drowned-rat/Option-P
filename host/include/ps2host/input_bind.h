@@ -22,6 +22,7 @@
 #ifndef PS2HOST_INPUT_BIND_H
 #define PS2HOST_INPUT_BIND_H
 
+#include <functional>
 #include <string>
 
 #include "ps2rt/types.h"
@@ -66,7 +67,8 @@ struct Map {
 int Controls(Kind kind);
 /* A port's own default layout: controls a and b (DualShock 2 inputs, 0 select ... 3 start) trade their default
    sources on the keyboard and every controller (ZOE: Start and Select - SELECT's menu on the Start button, the
-   game's pause on Select; the maintainer 2026-11-21). Before the bindings are first read. */
+   game's pause on Select; the maintainer 2026-11-21). Any time: the maps are made again with it (once a pair; a
+   second call changes nothing) - God of War I swaps R1 / R2 once its settings are read. */
 void SwapDefaults(int a, int b);
 void KeyboardDefault(Map* m);
 void PadDefault(Map* m);
@@ -92,6 +94,17 @@ void StorePad(const std::string& controller, const Map& m);
 void ApplyPad(const Map& m, u16* buttons, u8 pressure[16], u8 extra = 0);
 /* A controller extra's name in a binding's text ("l4" ...). */
 const char* PadExtraName(int extra);
+
+/* What a port's own menu pages read (dbc.cpp BoundButtonsNow / StickDpadNow; the rules A.13 tests): */
+/* The keyboard's inputs held through its binding (bit n: input n), `down` telling whether a source is down. */
+u16 KeyboardHeld(const Map& keyboard, const std::function<bool(u16 source)>& down);
+/* A controller's inputs held through its binding - rebound buttons move the menu's confirm and back with them. */
+u16 ControllerHeld(const Map& pad, u16 buttons, u8 extra = 0);
+/* A left stick tilted past ~60 % (0x50 of 0x80) as d-pad bits: 0x10 up, 0x20 right, 0x40 down, 0x80 left. */
+constexpr int kStickMenuTilt = 0x50;
+u16 StickDpad(u8 x, u8 y);
+/* The keyboard's left-stick keys (kStickUp ...: W A S D by default) as d-pad bits. */
+u16 KeyboardStickDpad(const Map& keyboard, const std::function<bool(u16 source)>& down);
 
 }  // namespace bind
 }  // namespace ps2host

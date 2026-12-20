@@ -43,6 +43,7 @@ endif()
 add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/host.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/memory.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/guest_window.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/kernel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/devices.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/ipu.cpp
@@ -60,8 +61,17 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/dma.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/loadfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dbc.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/iop_poll.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/input_bind.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/mc2.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/mc2_bind.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/menu_draw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/menu_exit.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/wide_picture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/scene_state.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/game_time.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/sm_container.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/libkernel_bindings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/mcserv.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/iop_vm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/iop_libs.cpp
@@ -75,8 +85,15 @@ add_library(ps2host STATIC
     ${CMAKE_CURRENT_LIST_DIR}/src/timers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pc_menu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/recomp_options.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/conformance.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/flp_menu.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/flp_font.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/window.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/settings.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/logic_rate.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/frame_pacing.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/log_queue.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/diag.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/timeline.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/gs_thread.cpp
@@ -114,6 +131,37 @@ target_include_directories(ps2host PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PS2_ENGINE_DIR}/data/iop_exports.csv)
 target_include_directories(ps2host PUBLIC ${CMAKE_CURRENT_LIST_DIR}/include)
 target_link_libraries(ps2host PUBLIC ps2rt)
+# The lifted code's guest calls through the host's call lines (runtime/include/ps2rt/lifted.h): the port's code and
+# the host itself. A verification harness (liftcheck.py, equivalence.py) defines lifted::Call itself, without it.
+target_compile_definitions(ps2host PUBLIC PS2RT_HOST_CALLS=1)
+# The same code's guest memory accessors on the host's RAM (generated.h): RAM and the scratchpad inline without a
+# null test (the host gives both before main), stores without a ram_watched test (ram_store_base). A harness keeps
+# its null ram_base and the plain forms. PS2_PLAIN_ACCESSORS=on (port.py PS2_PLAIN_ACCESSORS=on): the plain forms
+# in the port too - the A/B against an exe built so (P 2026-12-15).
+option(PS2_PLAIN_ACCESSORS "The port's guest memory accessors as the verification's (an A/B)" OFF)
+if(NOT PS2_PLAIN_ACCESSORS)
+    target_compile_definitions(ps2host PUBLIC PS2RT_HOST_MEMORY=1)
+endif()
+# The guest window (host/src/guest_window.cpp, generated.h PS2RT_HOST_FASTMEM): the EE's address space reserved
+# once, RAM and its mirrors views of one shared object, the scratchpad at 0x70000000 - an access one instruction,
+# no compare; the rest faults into a handler that makes it as the checked accessors do. Clang or GCC (the
+# accessors' inline assembly), x86-64 on Windows, x86-64 and AArch64 on Linux and Android. PS2_FASTMEM=off
+# (port.py PS2_FASTMEM=off): the checked accessors above - the speed A/B against an exe built so (P 2026-12-15).
+# OFF for now (P 2026-12-16): on Windows the window never built before (clang-cl's file-scope asm) and, built, the
+# host tests end in a fail-fast at the relocatables' call-site test - PS2_FASTMEM=ON to work on it.
+option(PS2_FASTMEM "The port's guest memory accessors through the guest window" OFF)
+set(ps2_fastmem_target OFF)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        set(ps2_fastmem_target ON)
+    elseif(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$" AND
+           CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
+        set(ps2_fastmem_target ON)
+    endif()
+endif()
+if(PS2_FASTMEM AND NOT PS2_PLAIN_ACCESSORS AND ps2_fastmem_target)
+    target_compile_definitions(ps2host PUBLIC PS2RT_HOST_FASTMEM=1)
+endif()
 # The operating system under the host (engine/platform: fibers, timers, threads, paths, dialogs, keys).
 if(NOT TARGET ps2platform)
     add_subdirectory(${PS2_ENGINE_DIR}/platform ${CMAKE_BINARY_DIR}/ps2platform)
@@ -246,6 +294,31 @@ if(MSVC)
     endif()
 endif()
 
+# No multiply-add fused into one rounding, on every compiler (MSVC fuses none): the game's floats - its VU programs,
+# the software GS - as the build the lift verified has them. Set on ps2rt PUBLIC, so the host and every port's own
+# sources get it whatever their CMakeLists says. Before 2026-12-14 only the ports' clang-cl block set it: the player's
+# llvm-mingw build and the Linux / Android clang builds fused (clang's C++ default -ffp-contract=on, next to -mfma;
+# aarch64 always): God of War II's MinGW build had fused instructions in every vu_blocks_* file and 34 in gs_draw,
+# its clang-cl build none (llvm-objdump count, P's check after P2's finding).
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(ps2rt PUBLIC /clang:-ffp-contract=off)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(ps2rt PUBLIC -ffp-contract=off)
+endif()
+# ps2gpu and ps2platform do not link ps2rt, so its PUBLIC flag never reached them: L's aarch64 build of 2026-12-14
+# had 46 fused instructions in gs_renderer.cpp (DrawCore's vertex math, InteriorsOverlap: batching decisions), 21 in
+# vulkan_display.cpp, 50 in platform_linux.cpp - the Linux / Android GPU side could decide differently from
+# Windows', where the ports' block covers every folder. The same flag on both, on every compiler that fuses.
+foreach(fp_target ps2gpu ps2platform)
+    if(TARGET ${fp_target})
+        if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+            target_compile_options(${fp_target} PRIVATE /clang:-ffp-contract=off)
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+            target_compile_options(${fp_target} PRIVATE -ffp-contract=off)
+        endif()
+    endif()
+endforeach()
+
 if(MSVC)
     # Translated code throws lifted::Abort; its chunks are large.
     target_compile_options(ps2rt PUBLIC /EHsc /bigobj /W3 /wd4100 /wd4189)
@@ -331,8 +404,11 @@ endif()
 # --corpus as the build goes, which VuCompiledIsTheInterpreter runs both ways.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(PS2HOST_VURECOMP ${CMAKE_CURRENT_LIST_DIR}/../tools/vurecomp.py)
+# The CLIP flag latency the corpus and the tests run with (game.json vu_clip_latency; 4 as the games without one).
+set(PS2HOST_TEST_VU_CLIP_LATENCY 4 CACHE STRING "ps2host_tests: CLIP flag latency, 1-4 (vurecomp --clip-latency)")
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/vu_corpus.cpp
     COMMAND ${Python3_EXECUTABLE} ${PS2HOST_VURECOMP} --corpus --count 120 --seed 1
+            --clip-latency ${PS2HOST_TEST_VU_CLIP_LATENCY}
             --out ${CMAKE_CURRENT_BINARY_DIR}/vu_corpus.cpp
     DEPENDS ${PS2HOST_VURECOMP}
     COMMENT "vurecomp: the VU test corpus")
@@ -354,6 +430,7 @@ if(PS2HOST_VULKAN)
 endif()
 # The IOP interpreter's internals, for its instruction tests (and the corpus's compiled code).
 target_include_directories(ps2host_tests PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src)
+target_compile_definitions(ps2host_tests PRIVATE PS2HOST_TEST_VU_CLIP_LATENCY=${PS2HOST_TEST_VU_CLIP_LATENCY})
 endif()
 
 # ps2_add_port(<target>
@@ -415,19 +492,21 @@ function(ps2_add_port target)
         get_filename_component(game_dir ${PORT_GAME} ABSOLUTE)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${game_dir}/game.json)
         file(READ ${game_dir}/game.json game_json)
-        string(JSON game_name GET ${game_json} name)
-        string(JSON game_executable GET ${game_json} executable)
-        string(JSON game_title ERROR_VARIABLE no_title GET ${game_json} title)
+        # ("${game_json}" quoted: unquoted, a ';' in any of its texts split it into two arguments - God of War II's
+        #  runkit comment, 2026-12-15: "failed parsing json string")
+        string(JSON game_name GET "${game_json}" name)
+        string(JSON game_executable GET "${game_json}" executable)
+        string(JSON game_title ERROR_VARIABLE no_title GET "${game_json}" title)
         if(no_title)
             set(game_title ${game_name})
         endif()
-        string(JSON game_version ERROR_VARIABLE no_version GET ${game_json} version)
+        string(JSON game_version ERROR_VARIABLE no_version GET "${game_json}" version)
         if(no_version)
             set(game_version "0.0.0")
         endif()
         # The crash report's (crash_report.cpp): its zip's name (the target) and the GitHub repository a report goes
         # to (game.json "release": {"github": "owner/repository"}; none: no GitHub button).
-        string(JSON game_github ERROR_VARIABLE no_github GET ${game_json} release github)
+        string(JSON game_github ERROR_VARIABLE no_github GET "${game_json}" release github)
         if(no_github)
             set(game_github "")
         endif()
@@ -440,7 +519,7 @@ function(ps2_add_port target)
         # VU FLOAT (ps2host/vu_core.h): game.json "vu_float_option": true - the generated VU files (vurecomp.py's
         # vu_programs.cpp, vu_blocks_N.cpp) compiled a second time, PS2HOST_VU_RELAXED_VARIANT=1: the PCSX2-like
         # float's VU1 programs beside the exact ones, the setting vu_float choosing at start.
-        string(JSON vu_float_option ERROR_VARIABLE no_vu_float_option GET ${game_json} vu_float_option)
+        string(JSON vu_float_option ERROR_VARIABLE no_vu_float_option GET "${game_json}" vu_float_option)
         if(NOT no_vu_float_option AND vu_float_option)
             file(GLOB vu_generated CONFIGURE_DEPENDS ${PORT_GENERATED}/vu_*.cpp)
             if(vu_generated)

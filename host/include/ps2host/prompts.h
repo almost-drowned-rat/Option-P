@@ -77,9 +77,12 @@ void MapTexture(const std::string& name, int input);
 /* A button symbol that is a cell of a texture (an atlas: God of War II's shell texture): the rectangle x, y, w, h
    (texels) of the texture `name` stands for `input`. In a template other than the game's IconFor(input) is drawn
    there instead, scaled to the cell (texture_pack::SetCells); the rest of the texture stays the game's. `over`:
-   painted over the game's texels by the icon's alpha (they show through), not in their place. */
+   painted over the game's texels by the icon's alpha (they show through), not in their place. `gain`: for a texture
+   the game draws dimmed by its vertex colour (God of War I's mash disc, vertex 404040: 2) - texture_pack::Cell::gain. */
 void MapCell(const std::string& name, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, int input,
-             bool over = false);
+             bool over = false, float gain = 1.0f, bool upright = false);
+/* `upright` (texture_pack::Cell::upright): the icon kept upright on screen where the game turns the texture (a
+   spinning disc) - each draw of the texture turned back about the cell's centre, so the rest of it turns less. */
 /* A part of a prompt drawn in the game's colour by its vertices alone (God of War II's orange ring around its 3D
    Circle sign, P1 2026-12-11): in a template other than the game's, while it has an icon for `input`, the draws of
    the texture `name` take that icon's colour (TintOf) - each vertex's brightness (its largest channel, `reference`
@@ -111,6 +114,21 @@ void ClearTextures();
 struct SymbolColour {
     std::uint32_t rgb;
     int input;
+    // The largest draw of it taken (GS pixels, either way; 0: 40 - the size gate against a screen's quad in a
+    // symbol's colour). God of War I's QTE glyphs: single triangles up to ~42 tall (P2 2026-12-20).
+    float max_size = 0;
+    // Taken under a depth test too (a sign drawn in the world over an enemy - God of War I's minigame Circle ring,
+    // C9530B, no base under it; P2 2026-12-20: "kreissymbol entfernen und an selbe stelle das symbol ... setzen").
+    // Base, edge and other colours stay 2D only.
+    bool world = false;
+    // The icon stretched to the place's own width and height (times the scale), not a square: it narrows and widens
+    // with a symbol that turns about its axis (God of War I's Circle-mash disc, his 2026-12-20: "auf die 3d scheibe
+    // die rotiert drauf kleben").
+    bool stretch = false;
+    // Dropped, no icon, where it lies on a draw of a texture with MapCell's cells (this frame or the one before): the
+    // icon is painted into that texture already - God of War I's Circle on its mash disc; the same colour elsewhere
+    // (the QTE Circle over an enemy) still an icon of its own (P2 2026-12-20).
+    bool on_cell_drop = false;
 };
 /* `base_rgb`: the colour of an untextured base the game draws under each symbol (God of War II's dark disc of
    points, 0x141414 - not concentric with the symbol): such draws touching a symbol are dropped too and taken into
@@ -128,10 +146,36 @@ bool SymbolVetoed(float lx, float ly, float hx, float hy);
 struct SymbolBase {
     std::uint32_t rgb;
     bool textured;
+    // The largest draw of it taken (GS pixels either way; 0: 40), and a place it grows may reach that too - God of
+    // War I's mash disc, ~55 x 68 (P2 2026-12-20; his wish: our icons as large as the game's dark discs).
+    float max_size = 0;
+    // Drawn as the game drew it, not dropped - it still sizes and centres the place: God of War I's dark QTE disc
+    // (262626) as a thin rim round the icon (his 2026-12-20: "bei qte fehlt der schwarz rand der scheibe").
+    bool keep = false;
+    // The icon's size to such a base's box where the base sized the place (0: SetSymbolColours' scale) - God of War
+    // I's QTE and mash discs at 0.9 while its legend icons keep 1.15 (his 2026-12-20: "beide symbole sind zu groß").
+    float scale = 0;
+    // How far each channel may differ (6: a fade's steps). God of War I's mash face is exactly 404040; at 6 the
+    // Power-Up legend's dimmed row base 424242 matched it too (a tiny icon on a dark disc, his 2026-12-20 20:39).
+    int tolerance = 6;
+    // A symbol's place of its own for this input (-1: none - a base only grows a colour symbol's place): dropped
+    // (unless kept) and taken in as that input's symbol, the game's glyph on it merging in - no glyph needed.
+    int input = -1;
+    // Its place not drawn by the toolkit but handed to the port (PortPlace): the port draws its own icon there -
+    // God of War I's mash disc as God of War II's, our icon pulsing on a dark rim (his 2026-12-20: "ja bau a").
+    bool port = false;
 };
 void SetSymbolBases(const std::vector<SymbolBase>& bases);
+/* The lines of the game's picture the symbols are placed against (their y over it): 0, the default, as the window
+   shows them - DISPLAY's, or the frame buffer's where that is shorter (God of War I PAL: 448 of 512, found by
+   itself); a port's own where its picture is drawn shorter still (the maintainer 2026-12-20: "eine Option ... die
+   variable Höhen erlaubt"). */
+void SetShownHeight(std::uint32_t lines);
 /* The bridge's: whether a draw of this colour is a symbols' base (textured: one a textured base may be). */
-bool SymbolBaseOf(bool textured, std::uint8_t r, std::uint8_t g, std::uint8_t b);
+/* The bridge's: the base a draw of this colour is (the first that matches), false for none. */
+bool SymbolBaseFind(bool textured, std::uint8_t r, std::uint8_t g, std::uint8_t b, SymbolBase* out);
+bool SymbolBaseOf(bool textured, std::uint8_t r, std::uint8_t g, std::uint8_t b, float* max_size = nullptr,
+                  bool* keep = nullptr, float* scale = nullptr);
 
 /* A game's LETTERED plates (God of War II, P1 2026-12-09: the tutorial's inline [L1], the colossus' "L1 + R1",
    "R1 HALTEN"): an untextured plate of one colour, a rim (a small texture) round it, and on it white letters - cells
@@ -199,7 +243,13 @@ float PlateScale(int rule);
    this colour is (-1 none, -2 a symbol's black edge); a frame's symbols, where they were drawn (GS pixels, after
    XYOFFSET), handed over at its end. -3: the symbols' base's colour. */
 bool SymbolsWanted();
-int SymbolInputOf(std::uint8_t r, std::uint8_t g, std::uint8_t b);
+/* `depth_tested`: a draw under a depth test - only a `world` colour then; `max_size`: that colour's (0: none set). */
+int SymbolInputOf(std::uint8_t r, std::uint8_t g, std::uint8_t b, bool depth_tested = false, float* max_size = nullptr,
+                  bool* on_cell_drop = nullptr);
+/* The largest a place of that input may grow (its pieces and bases together, GS pixels either way): 48, or more where
+   a colour of it allows a larger draw (SymbolColour::max_size) or a base does (SymbolBase::max_size) - God of War I's
+   Hydra Triangle, 31 x 50, its mash disc ~55 x 68 (P2 2026-12-20). */
+float SymbolPlaceMax(int input);
 struct SymbolPlace {
     int input;
     float x0, y0, x1, y1;
@@ -209,8 +259,19 @@ struct SymbolPlace {
        shape in a square canvas) fitted into the box, its shape kept, times `scale` (P1 2026-12-09: in a square the
        scroll's RB showed at half the plate). */
     bool fit = false;
+    float base_scale = 0;       // a base that grew a colour symbol's place: its SymbolBase::scale (0: none)
+    bool port = false;          // a SymbolBase::port base's: handed to the port (PortPlace), not drawn here
 };
+/* The last frame's place of `input` from a SymbolBase::port base: its box as fractions of the picture as shown (as
+   GameText's x / y - the same lines as the icons: SetShownHeight), its alpha (0x80 opaque) and a count bumped at
+   each new frame's places; false while there is none (the port draws nothing then). */
+bool PortPlace(int input, float* x0, float* y0, float* x1, float* y1, std::uint8_t* alpha = nullptr,
+               std::uint64_t* frame = nullptr);
 void PublishSymbols(std::vector<SymbolPlace> places);
+/* The bridge's, at each GS frame's end (drawn or shown again): Update clears the places when none came for 250 ms -
+   a movie draws no GS frames, and the last picture's icons stayed over it (P2 2026-12-20, God of War I: the mash
+   disc's B over the FMV after it). */
+void NoteSymbolFrame();
 
 /* Each window pump (window.cpp): follows the device and the bindings, sets or clears the overrides. */
 void Update();

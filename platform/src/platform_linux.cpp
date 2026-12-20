@@ -13,11 +13,13 @@
 #include <dirent.h>
 #ifdef __ANDROID__
 #include <android/choreographer.h>
+#include <dlfcn.h>
 #include <android/looper.h>
 #else
 #include <drm/drm.h>
 #endif
 #include <fcntl.h>
+#include <iconv.h>
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
@@ -31,6 +33,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -522,10 +525,24 @@ std::filesystem::path ExePath() {
     // No executable of the game's own (the app's process): its folder is the app's external files dir (saves,
     // settings, logs, the unpacked discs - reachable by adb and file managers), the name the game library's
     static std::filesystem::path path = [] {
+        // The name: the game library's own (lib<port>.so -> <port>), which this code is linked into. It was a fixed
+        // "zoe_us": every other port's log (data/logs/<name>.log) and crash report carried ZOE's name. Only those
+        // use it - saves and settings live in the external files dir itself, so nothing moves (L, 2026-12-14).
+        std::string name = "game";
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<void*>(&ExePath), &info) && info.dli_fname) {
+            std::string file = std::filesystem::path(info.dli_fname).filename().string();
+            if (file.rfind("lib", 0) == 0) file.erase(0, 3);
+            if (const std::size_t dot = file.find(".so"); dot != std::string::npos) file.erase(dot);
+            // (The APK packaging may name it in upper case with a suffix: GoW II's libGOW2_game.so -> gow2, L 12-14.)
+            for (char& c : file) c = char(std::tolower(static_cast<unsigned char>(c)));
+            if (file.size() > 5 && file.compare(file.size() - 5, 5, "_game") == 0) file.erase(file.size() - 5);
+            if (!file.empty()) name = file;
+        }
         // (PS2HOST_HOME: a folder of its own for a run outside the app - adb shell tests, replays)
-        if (const char* home = std::getenv("PS2HOST_HOME"); home && *home) return std::filesystem::path(home) / "zoe_us";
+        if (const char* home = std::getenv("PS2HOST_HOME"); home && *home) return std::filesystem::path(home) / name;
         const char* dir = SDL_GetAndroidExternalStoragePath();
-        return std::filesystem::path(dir && *dir ? dir : "/sdcard") / "zoe_us";
+        return std::filesystem::path(dir && *dir ? dir : "/sdcard") / name;
     }();
     return path;
 #endif
@@ -715,6 +732,20 @@ std::tm UtcTime(std::time_t when) {
 }
 
 // ---- Dialogs: SDL3's (the desktop's own dialog by its portal, zenity / kdialog where there is none).
+std::string ToUtf8(const std::string& bytes, TextEncoding from) {
+    if (bytes.empty()) return {};
+    iconv_t cd = iconv_open("UTF-8", from == TextEncoding::kEucJp ? "EUC-JP" : "SHIFT_JIS");
+    if (cd == iconv_t(-1)) return {};
+    std::string in = bytes, out(bytes.size() * 2 + 16, '\0');     // a two-byte character is at most three in UTF-8
+    char* src = in.data();
+    char* dst = out.data();
+    std::size_t left = in.size(), room = out.size();
+    iconv(cd, &src, &left, &dst, &room);    // an invalid byte ends the text there: what came before stays (as ZOE's)
+    iconv_close(cd);
+    out.resize(out.size() - room);
+    return out;
+}
+
 void ShowMessage(const char* title, const std::string& text, bool error) {
     if (!SDL_ShowSimpleMessageBox(error ? SDL_MESSAGEBOX_ERROR : SDL_MESSAGEBOX_WARNING, title, text.c_str(), nullptr))
         std::fprintf(stderr, "%s: %s\n", title, text.c_str());

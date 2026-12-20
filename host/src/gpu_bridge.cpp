@@ -72,6 +72,7 @@
 #include "game_text.h"
 #include "ps2host/profile.h"
 #include "ps2host/prompts.h"
+#include "ps2host/scene_state.h"
 #include "ps2host/run.h"
 #include "ps2host/timeline.h"
 #include "ps2host/settings.h"
@@ -202,6 +203,10 @@ struct Cached {
     texture_pack::Name pack_name;
     std::int32_t tint = -1;         // texture_pack::TintFor's, as named (-1 none): its draws' vertex colour
     u32 tint_reference = 0x80;
+    bool cells = false;             // MapCell's icons painted into it (its draws' boxes: SymbolColour::on_cell_drop)
+    float cell_gain = 1.0f;         // texture_pack::Cell::gain: its draws' vertex RGB times it
+    bool cell_upright = false;      // texture_pack::Cell::upright: its draws turned back about (cell_cx, cell_cy)
+    float cell_cx = 0, cell_cy = 0; // (texels)
     u64 replacement = 0;           // the renderer's image for it (texture_pack::Image::id)
     u64 pack_generation = 0;
     u32 begin = 0, end = 0;
@@ -447,6 +452,9 @@ bool g_present_at_blank_end = false;
 bool g_present_waits = false;
 u64 g_present_frame = 0;
 void PresentWaiting();
+/* The GPU's frame end (--gpu): the GS thread's frame handler, and GpuFrameEndNow's for a frame the CPU reads the GS
+   in. Set by StartGpuRenderer. */
+void (*g_frame_end)(u64 frame, const std::string& dump_dir) = nullptr;
 
 namespace {
 
@@ -833,6 +841,7 @@ u64 g_cover_no[10] = {};
 // converting fewer rows is the lever for the ~12 % of God of War II's GPU at 5x. [.][2]: neither (a shuffle's or a
 // depth view's own Use) - g_sampling tells a texture read (Sample) from those.
 u64 g_zconv[2][3] = {};
+u64 g_depth_clear_strips = 0, g_depth_clear_rects = 0;   // DEPTH CLEAR STRIPS: batches, rectangles
 u64 g_depth_pointwise = 0;      // batches into a CT24 view made on the depth buffer itself (PointwiseDepth)
 u64 g_shuffles_from_depth = 0;  // Z16 shuffles read from the depth buffer itself (Shuffle: src_kind 3)
 bool g_sampling = false;
@@ -1962,7 +1971,9 @@ struct PlateBox {
 struct SymbolFrame {
     u64 frame = ~0ull;
     std::vector<prompts::SymbolPlace> now, before;
-    std::vector<std::array<float, 4>> bases;        // the frame's base pieces dropped (SetSymbolColours' base_rgb)
+    std::vector<std::array<float, 5>> bases;        // the frame's base pieces (box, SymbolBase::scale)
+    // Draws of textures with MapCell's cells, this frame's and the one before's (SymbolColour::on_cell_drop).
+    std::vector<std::array<float, 4>> cell_draws, cell_draws_before;
     std::vector<PlatePiece> pieces;                 // the frame's plate pieces, rims, letters
     std::vector<PlateBox> plates_before;            // the frame before's plates that spelled a label (dropped now)
     bool ended = false;                             // GpuSymbolsFrameEnd ended this frame already
@@ -2027,7 +2038,9 @@ int PlateOf(const gs::Gs::DrawCall& call, bool textured, PlatePiece* out) {
 // Whether `call` is a symbol's (its input, -2 a black edge, -3 a base, -4 a plate's piece, rim or letter, -5 a base
 // known by its texture - dropped, not taken in; its
 // rectangle) - no state changed.
-int SymbolOf(const gs::Gs::DrawCall& call, float* lx, float* ly, float* hx, float* hy, PlatePiece* plate = nullptr) {
+int SymbolOf(const gs::Gs::DrawCall& call, float* lx, float* ly, float* hx, float* hy, PlatePiece* plate = nullptr,
+             bool* on_cell_drop = nullptr) {
+    if (on_cell_drop) *on_cell_drop = false;
     if (!call.count) return -1;
     const gs::Context& c = *call.context;
     const bool textured = Bits(call.prim, 4, 1) != 0;
@@ -2052,15 +2065,20 @@ int SymbolOf(const gs::Gs::DrawCall& call, float* lx, float* ly, float* hx, floa
             return -6;
         }
     }
-    if (Bits(c.test, 16, 1) && Bits(c.test, 17, 2) != 1) return -1;        // a depth test: the world's, not a symbol
+    // A depth test: the world's, not a symbol - but a port's world colour (SymbolColour::world: God of War I's minigame
+    // Circle ring over an enemy, untextured, P2 2026-12-20).
+    const bool depth_tested = Bits(c.test, 16, 1) && Bits(c.test, 17, 2) != 1;
+    if (depth_tested && textured) return -1;
     // (A symbol is never textured; a base may be - SetSymbolBases' textured ones, by their vertex colour.)
     // (A textured base never from a 4-bit 256-wide page: that is a font's - God of War II's power-up legend letters,
     //  grey 525252 at TBP 3500 T4 256x256, within a base's colour tolerance; at 32:9 with the UI centred they sit
     //  within 3 px of the squeezed disc and the place grew over the text - P1 2026-12-12, his F12 3900. The discs
     //  are 64x64 T8/T8H.)
     const bool font_page = textured && Bits(c.tex0, 20, 6) == 0x14 && Bits(c.tex0, 26, 4) >= 8;
-    int input = textured ? (!font_page && prompts::SymbolBaseOf(true, v0.r, v0.g, v0.b) ? -3 : -1)
-                         : prompts::SymbolInputOf(v0.r, v0.g, v0.b);
+    float max_size = 0;                     // the colour's own size gate (SymbolColour::max_size), 0 the usual
+    int input = textured ? (!font_page && prompts::SymbolBaseOf(true, v0.r, v0.g, v0.b, &max_size) ? -3 : -1)
+                         : prompts::SymbolInputOf(v0.r, v0.g, v0.b, depth_tested, &max_size, on_cell_drop);
+    if (depth_tested && input < 0) return -1;
     // A base known by its texture (SetSymbolBaseTextures): -5, dropped where it touches a symbol, never taken in.
     if (textured && input == -1) {
         const u32 tw = 1u << std::min<u32>(Bits(c.tex0, 26, 4), 10), th = 1u << std::min<u32>(Bits(c.tex0, 30, 4), 10);
@@ -2078,7 +2096,10 @@ int SymbolOf(const gs::Gs::DrawCall& call, float* lx, float* ly, float* hx, floa
     // A size gate (his session 2026-12-09, God of War II underwater: a screen-wide bluish quad in X's colour was
     // taken as a symbol - the water effect gone, a huge icon over the picture): a symbol, its base or edge is a
     // small thing (8-15 GS pixels, discs up to ~45); a draw larger than 40 either way is the game's picture.
-    if (input != -1 && (*hx - *lx > 40 || *hy - *ly > 40)) input = -1;
+    // A port's colour may allow more (SymbolColour::max_size: God of War I's QTE glyphs, triangles ~42 tall).
+    // A base may too (SymbolBase::max_size: God of War I's mash disc, ~55 x 68).
+    const float gate = (input >= 0 || input == -3) && max_size > 0 ? max_size : 40.0f;
+    if (input != -1 && (*hx - *lx > gate || *hy - *ly > gate)) input = -1;
     // A port's veto on a colour match (prompts::SetSymbolVeto - God of War II's rage helmet fill, P1 2026-12-13).
     if (input >= 0 && prompts::SymbolVetoed(*lx, *ly, *hx, *hy)) input = -1;
     if (input == -2) {                      // black: only inside (a little around) a symbol of the frame before -
@@ -2100,6 +2121,9 @@ int SymbolOf(const gs::Gs::DrawCall& call, float* lx, float* ly, float* hx, floa
     if (input == -3 || input == -5) {       // the base: where it touches a symbol (its place the frame before - the
                                             // base itself taken in since, so it grows over it in a few frames)
         bool touches = false;
+        // (A base with a place of its own - SymbolBase::input - needs none: it is the symbol.)
+        prompts::SymbolBase own{};
+        if (input == -3 && prompts::SymbolBaseFind(textured, v0.r, v0.g, v0.b, &own) && own.input >= 0) return -3;
         for (const prompts::SymbolPlace& p : g_symbols.before)
             touches = touches || (p.scale == 0 && *lx <= p.x1 + 2 && *hx >= p.x0 - 2 && *ly <= p.y1 + 2 &&
                                   *hy >= p.y0 - 2);
@@ -2119,10 +2143,13 @@ int SymbolOf(const gs::Gs::DrawCall& call, float* lx, float* ly, float* hx, floa
     return input;
 }
 // The frame's base pieces into the places they touch (again while one grows: a disc of points, piece by piece).
-void MergeBases(std::vector<prompts::SymbolPlace>* places, const std::vector<std::array<float, 4>>& bases) {
+void MergeBases(std::vector<prompts::SymbolPlace>* places, const std::vector<std::array<float, 5>>& bases) {
+    std::vector<float> most(places->size());      // (each place's own limit: SymbolPlaceMax)
+    for (std::size_t i = 0; i < places->size(); ++i) most[i] = prompts::SymbolPlaceMax((*places)[i].input);
     for (bool grew = true; grew;) {
         grew = false;
-        for (prompts::SymbolPlace& p : *places)
+        for (std::size_t i = 0; i < places->size(); ++i) {
+            prompts::SymbolPlace& p = (*places)[i];
             for (const auto& r : bases)
                 if (p.scale == 0)           // (a colour symbol's place only: a plate's is its own box)
                 if (r[0] <= p.x1 + 3 && r[2] >= p.x0 - 3 && r[1] <= p.y1 + 3 && r[3] >= p.y0 - 3 &&
@@ -2131,12 +2158,14 @@ void MergeBases(std::vector<prompts::SymbolPlace>* places, const std::vector<std
                     // screen with the UI centred at 32:9 (P1 2026-12-12, his F12 3900): its legend text (grey
                     // 525252, a base's colour within tolerance) sits within 3 px of the squeezed disc - the place
                     // grew letter by letter over both lines, one huge icon for both prompts.
-                    std::max(p.x1, r[2]) - std::min(p.x0, r[0]) <= 48 &&
-                    std::max(p.y1, r[3]) - std::min(p.y0, r[1]) <= 48) {
+                    std::max(p.x1, r[2]) - std::min(p.x0, r[0]) <= most[i] &&
+                    std::max(p.y1, r[3]) - std::min(p.y0, r[1]) <= most[i]) {
                     p.x0 = std::min(p.x0, r[0]), p.y0 = std::min(p.y0, r[1]);
                     p.x1 = std::max(p.x1, r[2]), p.y1 = std::max(p.y1, r[3]);
+                    if (r[4] > 0) p.base_scale = r[4];     // (the base sized it: its icon scale)
                     grew = true;
                 }
+        }
     }
 }
 // The first of calls [from, count) that is a symbol's (count: none) - where a batch's fast runs must stop.
@@ -2179,6 +2208,52 @@ void SpellPlates(SymbolFrame* f) {
                     joined = true;
                 }
             }
+    }
+    // Rims with no plate piece under them: a plate of their own (God of War I's door prompt while he mashed R2,
+    // 2026-12-20 21:20, capture 212100-frame21985: in the pressed pictures the game draws no dark face, only the rim
+    // and a red glow of it - nothing spelled, the game's "R2" and our icon taking turns). Rims touching a plate stay
+    // that plate's (its box, the icon's, as before).
+    {
+        std::vector<PlateBox> rims;
+        std::vector<u8> rim_alphas;
+        for (const PlatePiece& p : f->pieces) {
+            if (p.kind != 2) continue;
+            bool joined = false;
+            for (std::size_t i = 0; i < rims.size() && !joined; ++i) {
+                PlateBox& b = rims[i];
+                if (b.rule == p.rule && p.x0 <= b.x1 + 1 && p.x1 >= b.x0 - 1 && p.y0 <= b.y1 + 1 && p.y1 >= b.y0 - 1) {
+                    b.x0 = std::min(b.x0, p.x0), b.y0 = std::min(b.y0, p.y0);
+                    b.x1 = std::max(b.x1, p.x1), b.y1 = std::max(b.y1, p.y1);
+                    rim_alphas[i] = std::max(rim_alphas[i], p.alpha);
+                    joined = true;
+                }
+            }
+            if (!joined && rims.size() < 64) rims.push_back({p.rule, p.x0, p.y0, p.x1, p.y1}), rim_alphas.push_back(p.alpha);
+        }
+        for (bool joined = true; joined;) {
+            joined = false;
+            for (std::size_t i = 0; i < rims.size() && !joined; ++i)
+                for (std::size_t j = i + 1; j < rims.size() && !joined; ++j) {
+                    PlateBox &a = rims[i], &b = rims[j];
+                    if (a.rule == b.rule && b.x0 <= a.x1 + 1 && b.x1 >= a.x0 - 1 && b.y0 <= a.y1 + 1 && b.y1 >= a.y0 - 1) {
+                        a.x0 = std::min(a.x0, b.x0), a.y0 = std::min(a.y0, b.y0);
+                        a.x1 = std::max(a.x1, b.x1), a.y1 = std::max(a.y1, b.y1);
+                        rim_alphas[i] = std::max(rim_alphas[i], rim_alphas[j]);
+                        rims.erase(rims.begin() + std::ptrdiff_t(j)), rim_alphas.erase(rim_alphas.begin() + std::ptrdiff_t(j));
+                        joined = true;
+                    }
+                }
+        }
+        const std::size_t plates = boxes.size();
+        for (std::size_t r = 0; r < rims.size(); ++r) {
+            const PlateBox& rim = rims[r];
+            bool on_plate = false;
+            for (std::size_t i = 0; i < plates && !on_plate; ++i) {
+                const PlateBox& b = boxes[i];
+                on_plate = rim.x0 <= b.x1 + 1 && rim.x1 >= b.x0 - 1 && rim.y0 <= b.y1 + 1 && rim.y1 >= b.y0 - 1;
+            }
+            if (!on_plate && boxes.size() < 64) boxes.push_back(rim), alphas.push_back(rim_alphas[r]);
+        }
     }
     f->plates_before.clear();
     for (std::size_t i = 0; i < boxes.size(); ++i) {
@@ -2303,6 +2378,7 @@ void SpellPlates(SymbolFrame* f) {
 // The frame's symbols and plates read and published (at the next frame's first draw - or GpuSymbolsFrameEnd).
 void EndSymbolFrame(SymbolFrame& f) {
     f.ended = true;
+    prompts::NoteSymbolFrame();
     // PS2HOST_SYMBOL_LOG=frames: a line a frame (P1 2026-12-10, his Colossus "L1 + R1": old and new swapping fast -
     // "es ist das schnelle flickern"): drawn or shown again, its plate pieces dropped / kept by kind (1 plate,
     // 2 rim, 3 letter, 4 shadow), the plates it spelled (input @ x) and the places published. 20000 lines.
@@ -2318,15 +2394,24 @@ void EndSymbolFrame(SymbolFrame& f) {
                       (unsigned long long)f.frame, f.drew ? "drawn" : "again", f.dropped[1], f.dropped[2],
                       f.dropped[3], f.dropped[4], f.kept[1], f.kept[2], f.kept[3], f.kept[4], f.plates_before.size());
     for (int k = 0; k < 8; ++k) f.dropped[k] = f.kept[k] = 0;
-    if (!f.drew && f.now.empty() && f.pieces.empty()) {         // a frame shown again: everything as it was
+    // A frame shown again: everything as it was - but not a movie's picture (a big textured copy too: God of War I's
+    // movie kept the last play frame's icons over its first pictures, a squashed B, his 2026-12-20 21:20): there the
+    // places go, as in a frame with no symbols.
+    if (!f.drew && f.now.empty() && f.pieces.empty() && !scene::MoviePlaying(2)) {
         f.bases.clear();
         return;
     }
     MergeBases(&f.now, f.bases);
     f.bases.clear();
-    // (A colour symbol's place grown past 48 GS pixels is not a symbol's: no icon for it.)
+    f.cell_draws_before.swap(f.cell_draws);
+    f.cell_draws.clear();
+    // (A colour symbol's place grown past 48 GS pixels - or its colour's own SymbolColour::max_size - is not a
+    // symbol's: no icon for it.)
     f.now.erase(std::remove_if(f.now.begin(), f.now.end(),
-                               [](const prompts::SymbolPlace& p) { return p.x1 - p.x0 > 48 || p.y1 - p.y0 > 48; }),
+                               [](const prompts::SymbolPlace& p) {
+                                   const float most = prompts::SymbolPlaceMax(p.input);
+                                   return p.x1 - p.x0 > most || p.y1 - p.y0 > most;
+                               }),
                 f.now.end());
     SpellPlates(&f);
     if (say) {
@@ -2397,7 +2482,8 @@ bool SymbolDrawSlow(Bridge& b, const gs::Gs::DrawCall& call) {
     if (!f.wanted) return false;
     float lx = 0, ly = 0, hx = 0, hy = 0;
     PlatePiece piece{};
-    const int input = SymbolOf(call, &lx, &ly, &hx, &hy, &piece);
+    bool on_cell_drop = false;
+    const int input = SymbolOf(call, &lx, &ly, &hx, &hy, &piece, &on_cell_drop);
     // (Anything but a big textured copy - a frame drawn, not one shown again: see SymbolFrame::drew.)
     if (!f.drew && !(Bits(call.prim, 4, 1) && (hx - lx >= 256 || hy - ly >= 256))) f.drew = true;
     if (input == -1) return false;
@@ -2433,15 +2519,65 @@ bool SymbolDrawSlow(Bridge& b, const gs::Gs::DrawCall& call) {
     }
     if (input == -2 || input == -5) return true;
     if (input == -3) {
-        if (f.bases.size() < 8192) f.bases.push_back({lx, ly, hx, hy});
-        return true;
+        // A base kept (SymbolBase::keep): into the place, and drawn as the game drew it; its own icon scale.
+        prompts::SymbolBase base{};
+        const gs::Vertex& b0 = call.vertices[0];
+        prompts::SymbolBaseFind(Bits(call.prim, 4, 1) != 0, b0.r, b0.g, b0.b, &base);
+        if (base.input >= 0) {
+            // A place of its own (SymbolBase::input): that input's, the glyph on it merging in; the port's to draw
+            // where SymbolBase::port.
+            for (prompts::SymbolPlace& p : f.now)
+                if (p.input == base.input && lx <= p.x1 + 3 && hx >= p.x0 - 3 && ly <= p.y1 + 3 && hy >= p.y0 - 3) {
+                    p.x0 = std::min(p.x0, lx), p.y0 = std::min(p.y0, ly), p.x1 = std::max(p.x1, hx), p.y1 = std::max(p.y1, hy);
+                    p.alpha = std::max(p.alpha, b0.a);
+                    p.port = p.port || base.port;
+                    if (base.scale > 0) p.base_scale = base.scale;
+                    return !base.keep;
+                }
+            if (f.now.size() < 64) {
+                prompts::SymbolPlace p{base.input, lx, ly, hx, hy, b0.a};
+                p.port = base.port;
+                p.base_scale = base.scale;
+                f.now.push_back(p);
+            }
+            return !base.keep;
+        }
+        if (f.bases.size() < 8192) f.bases.push_back({lx, ly, hx, hy, base.scale});
+        return !base.keep;
+    }
+    // On a draw of a texture with cells (SymbolColour::on_cell_drop): its icon is in that texture - dropped only.
+    if (on_cell_drop) {
+        auto on = [&](const std::vector<std::array<float, 4>>& boxes) {
+            for (const auto& r : boxes)
+                if (lx <= r[2] && hx >= r[0] && ly <= r[3] && hy >= r[1]) return true;
+            return false;
+        };
+        if (on(f.cell_draws) || on(f.cell_draws_before)) {
+            // PS2HOST_SYMBOL_LOG: each drop on a cell draw (200 lines) - which box took it.
+            static const bool log = std::getenv("PS2HOST_SYMBOL_LOG") != nullptr;
+            static int lines = 0;
+            if (log && lines < 200) {
+                ++lines;
+                std::string boxes;
+                for (const auto* list : {&f.cell_draws, &f.cell_draws_before})
+                    for (const auto& r : *list)
+                        if (lx <= r[2] && hx >= r[0] && ly <= r[3] && hy >= r[1])
+                            boxes += " " + std::to_string(int(r[0])) + "," + std::to_string(int(r[1])) + "-" +
+                                     std::to_string(int(r[2])) + "," + std::to_string(int(r[3])) +
+                                     (list == &f.cell_draws ? "(now)" : "(before)");
+                std::fprintf(stderr, "[symbol] frame %llu: input %d at %.0f,%.0f-%.0f,%.0f dropped on a cell draw:%s\n",
+                             (unsigned long long)f.frame, input, lx, ly, hx, hy, boxes.c_str());
+            }
+            return true;
+        }
     }
     const gs::Vertex& v0 = call.vertices[0];
     // Into the frame's place of that input it touches (a symbol is many triangles and points), else a new one.
     for (prompts::SymbolPlace& p : f.now)
         if (p.input == input && lx <= p.x1 + 3 && hx >= p.x0 - 3 && ly <= p.y1 + 3 && hy >= p.y0 - 3) {
             p.x0 = std::min(p.x0, lx), p.y0 = std::min(p.y0, ly), p.x1 = std::max(p.x1, hx), p.y1 = std::max(p.y1, hy);
-            p.alpha = std::max(p.alpha, v0.a);
+            // (A port place's alpha is its base's: a fading glyph on it does not change it.)
+            if (!p.port) p.alpha = std::max(p.alpha, v0.a);
             return true;
         }
     if (f.now.size() < 64) f.now.push_back({input, lx, ly, hx, hy, v0.a});
@@ -2502,7 +2638,7 @@ void ProbeDraw(Bridge& b, const gs::Gs::DrawCall& call) {
 u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
                   const ps2gpu::GsVertex* vertices = nullptr, std::size_t vertex_count = 0,
                   const Cached** partial = nullptr, bool* palette_out = nullptr, u32* wrap_end_out = nullptr,
-                  const Cached** tinted_out = nullptr) {
+                  const Cached** tinted_out = nullptr, bool* game_texels_out = nullptr) {
     const u32 tbp = Bits(c.tex0, 0, 14), tbw = Bits(c.tex0, 14, 6), psm = Bits(c.tex0, 20, 6);
     // What decides the decoded texels: where and how it is stored (TBP0, TBW,
     // PSM, TW, TH), how a region mode wraps it (CLAMP), TEXA, the CLUT's
@@ -2746,8 +2882,8 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
     const bool pack = texture_pack::Active() && texture_pack::Wanted(Bits(c.tex0, 20, 14));
     if (t.pack_generation != texture_pack::Generation()) {
         t.pack_generation = texture_pack::Generation();
-        if (pack || t.replaced || t.tint >= 0) t.valid = t.decoded = false;
-        if (!pack) t.tint = -1;         // (a tint gone: its class no longer wanted)
+        if (pack || t.replaced || t.tint >= 0 || t.cells) t.valid = t.decoded = false;
+        if (!pack) t.tint = -1, t.cells = false, t.cell_gain = 1.0f, t.cell_upright = false;    // (a tint gone: its class no longer wanted)
     }
     // A partial re-decode: of the part decoded before, the texels in the wrapped pages drawn since; and the
     // part this primitive samples past it (memory there as it is now, the rest unchanged since the decode).
@@ -2953,6 +3089,7 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
         gpu_decode();
         t.replaced = t.pack_pending = false;
         t.tint = -1;                    // (not named)
+        t.cells = false, t.cell_gain = 1.0f, t.cell_upright = false;
         b.Validated(&t);
         t.decoded = false;              // the CPU's copy was not read: no hash to compare
     }
@@ -2964,7 +3101,33 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
         if (!grow_only) redecode_part = false;
         b.cause = 0;
         const u64 before = b.downloads;
+        // PS2HOST_READ_BACK_LOG=<lines>: each texture that brings blocks back from the GPU - where it is, whether
+        // the override filter asked (read_back), and the GPU's images over its blocks as they stand BEFORE the sync.
+        static const int read_back_log = std::getenv("PS2HOST_READ_BACK_LOG") ? std::atoi(std::getenv("PS2HOST_READ_BACK_LOG")) : 0;
+        static int read_back_lines = 0;
+        std::string over;
+        u32 gpu_blocks = 0;
+        if (read_back_log && read_back_lines < read_back_log) {
+            for (u32 i = t.begin; i < std::min(t.end, 16384u); ++i) gpu_blocks += b.blocks[i] == Bridge::kGpuNewer;
+            char text[160];
+            for (const auto& [okey, o] : b.owned)
+                if (o.begin < t.end && t.begin < o.full_end) {
+                    std::snprintf(text, sizeof text, " [%s %X/%u/%02X %ux%u blocks %X-%X%s dirty %X-%X%s]", o.depth ? "Z" : "C",
+                                  unsigned(o.fbp), unsigned(o.fbw), unsigned(o.psm), unsigned(o.width), unsigned(o.height),
+                                  unsigned(o.begin), unsigned(o.end), o.gpu_newer ? " GPU-newer" : "",
+                                  unsigned(o.dirty_begin), unsigned(o.dirty_end), o.stale ? " stale" : "");
+                    over += text;
+                }
+        }
         Sync(b, t.begin, t.end, false);
+        if (read_back_log && read_back_lines < read_back_log && b.downloads != before) {
+            ++read_back_lines;
+            std::fprintf(stderr, "[readback] frame %llu: tbp %X tbw %u psm %02X %ux%u blocks %X-%X, %u of them the GPU's; "
+                         "filter %d, pack %d; %llu blocks brought back; images over it:%s\n", (unsigned long long)b.frame,
+                         unsigned(tbp), unsigned(tbw), unsigned(psm), unsigned(tw), unsigned(th), unsigned(t.begin),
+                         unsigned(t.end), unsigned(gpu_blocks), int(read_back), int(pack),
+                         (unsigned long long)(b.downloads - before), over.empty() ? " none" : over.c_str());
+        }
         if (t.wrap_end) Sync(b, 0, t.wrap_end, false);
         if (b.downloads != before) b.texture_downloads[psm << 16 | tbw] += b.downloads - before;
         // Games send the same texels again and again (Burnout 3 its textures
@@ -3046,12 +3209,18 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
                 std::fprintf(stderr, "[tint] frame %llu: named %s at tbp %X: tint %d\n", (unsigned long long)b.frame,
                              t.pack_name.Text().c_str(), unsigned(tbp), int(t.tint));
             }
-            if (!pack || !Replace(b, t)) {
+            t.cells = false, t.cell_gain = 1.0f, t.cell_upright = false;
+            // A texture with cells is not the pack's to replace: the icons come first (God of War I's QTE discs, his
+            // session 2026-12-20 ~22:00 with his pack SCES-53133, which has both discs: after the icon set changed -
+            // any decode again - the pack's disc came back, unpainted, where the cells had been painted before only
+            // because its file was still being read).
+            std::vector<texture_pack::Cell> cells;
+            const bool has_cells = pack && texture_pack::CellsFor(t.pack_name, &cells);
+            if (!pack || has_cells || !Replace(b, t)) {
                 // Cells painted over (texture_pack::SetCells - keyboard & mouse prompts, the maintainer 2026-12-09):
                 // decoded whole, read back, the cells painted, sent again. Only such a texture (a menu's atlas,
                 // decoded when its memory changes), so the read-back's wait is rare.
-                std::vector<texture_pack::Cell> cells;
-                const bool painted = pack && mips.count == 1 && texture_pack::CellsFor(t.pack_name, &cells);
+                const bool painted = has_cells && mips.count == 1;
                 if (painted) want_w = tw, want_h = th;
                 gpu_decode();
                 std::vector<u32> texels;
@@ -3059,6 +3228,19 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
                 if (painted && b.renderer->ReadTexture(t.renderer_key, &texels, &cw, &ch)) {
                     texture_pack::PaintCells(cells, &texels, cw, ch);
                     b.renderer->UploadTexture(t.renderer_key, texels.data(), cw, ch);
+                    t.cells = !cells.empty();
+                    for (const texture_pack::Cell& cell : cells) {
+                        t.cell_gain = std::max(t.cell_gain, cell.gain);
+                        if (cell.upright && !t.cell_upright)
+                            t.cell_upright = true, t.cell_cx = float(cell.x) + float(cell.w) / 2,
+                            t.cell_cy = float(cell.y) + float(cell.h) / 2;
+                    }
+                    if (tint_log && tint_lines < 200) {     // (PS2HOST_TINT_LOG: which texture took cells, where)
+                        ++tint_lines;
+                        std::fprintf(stderr, "[tint] frame %llu: cells painted into %s at tbp %X (gain %.2f)\n",
+                                     (unsigned long long)b.frame, t.pack_name.Text().c_str(), unsigned(tbp),
+                                     double(t.cell_gain));
+                    }
                 }
             } else {
                 t.dec_w = tw, t.dec_h = th;         // a replacement stands for all of it
@@ -3129,7 +3311,9 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th,
     // Decoded in part: OnDraw's fast path checks each primitive against what the image holds.
     if (partial) *partial = !t.replaced && (t.dec_w < tw || t.dec_h < th) ? &t : nullptr;
     if (wrap_end_out) *wrap_end_out = t.wrap_end;
-    if (tinted_out) *tinted_out = t.tint >= 0 ? &t : nullptr;
+    if (tinted_out) *tinted_out = t.tint >= 0 || t.cells ? &t : nullptr;     // (a tint, or cells: OnDraw's)
+    // (The game's own texels - no texture pack's image, none waiting to come: ALPHA ZERO SKIP's tex_alpha_direct.)
+    if (game_texels_out) *game_texels_out = !t.replaced && !t.pack_pending;
     // Keep the cache bounded: the least recently used go (4,096: a race keeps
     // over 2,048 about, and each one evicted came back decoded again).
     // Diagnostic: PS2HOST_GPU_TEXTURE_CAP=<n> a smaller cap, evictions in a short run (report 191982: glitches
@@ -3183,6 +3367,68 @@ ps2gpu::GsVertex Convert(const gs::Vertex& v, bool fst, u32 tw, u32 th) {
 
 /* A primitive as triangles: sprites as two (the second vertex's colour), lines
    and points as one pixel wide quads. */
+/* texture_pack::Cell::upright: a draw of a texture with an upright cell turned back about the cell's centre (cx, cy,
+   texels), so the texture's up is the screen's up (God of War I's spinning QTE discs, his "ja" 2026-12-20: our A
+   stood on its head). The draw's map from texels to screen fitted (least squares over its vertices - a triangle's
+   exact), its turn (and mirror, seen from behind) taken by the polar decomposition, the texels turned by it:
+   s' = (cx q + m00 (s tw - cx q) + m01 (t th - cy q)) / tw - linear in s, t, q, so perspective stays. One turn a
+   disc a frame (where the cell's centre lands on screen, within 3 pixels): its triangles' fits differ a little
+   under perspective - no seams between them. A degenerate fit (a disc's edge strip): as drawn. */
+void UprightCell(u64 frame, float cx, float cy, u32 tw, u32 th, ps2gpu::GsVertex* v, std::size_t n) {
+    if (n < 3 || !tw || !th) return;
+    struct Turn {
+        float sx, sy;           // where the cell's centre lands on screen
+        float m00, m01, m10, m11;
+    };
+    static u64 turns_frame = ~0ull;
+    static std::vector<Turn> turns;
+    if (turns_frame != frame) turns_frame = frame, turns.clear();
+    // Texels (p) and screen of the vertices, centred.
+    double pu = 0, pv = 0, qx = 0, qy = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double q = v[i].q != 0 ? v[i].q : 1.0;
+        pu += v[i].s / q * tw, pv += v[i].t / q * th, qx += v[i].x, qy += v[i].y;
+    }
+    pu /= double(n), pv /= double(n), qx /= double(n), qy /= double(n);
+    double spp00 = 0, spp01 = 0, spp11 = 0, sqp00 = 0, sqp01 = 0, sqp10 = 0, sqp11 = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double q = v[i].q != 0 ? v[i].q : 1.0;
+        const double du = v[i].s / q * tw - pu, dv = v[i].t / q * th - pv, dx = v[i].x - qx, dy = v[i].y - qy;
+        spp00 += du * du, spp01 += du * dv, spp11 += dv * dv;
+        sqp00 += dx * du, sqp01 += dx * dv, sqp10 += dy * du, sqp11 += dy * dv;
+    }
+    const double det = spp00 * spp11 - spp01 * spp01;
+    if (!(det > 1e-6 * std::max(1.0, spp00 * spp11))) return;      // (collinear texels: no map to fit)
+    // A = SQP * SPP^-1 (texels -> screen).
+    const double i00 = spp11 / det, i01 = -spp01 / det, i11 = spp00 / det;
+    const double a = sqp00 * i00 + sqp01 * i01, b = sqp00 * i01 + sqp01 * i11;
+    const double c = sqp10 * i00 + sqp11 * i01, d = sqp10 * i01 + sqp11 * i11;
+    const float sx = float(qx + a * (cx - pu) + b * (cy - pv)), sy = float(qy + c * (cx - pu) + d * (cy - pv));
+    Turn turn{sx, sy, 1, 0, 0, 1};
+    bool known = false;
+    for (const Turn& t : turns)
+        if (!known && std::abs(t.sx - sx) <= 3 && std::abs(t.sy - sy) <= 3) turn = t, known = true;
+    if (!known) {
+        // The orthogonal part of A: a turn R, or R F where u is mirrored (det < 0; F = diag(-1, 1)).
+        if (a * d - b * c >= 0) {
+            const double r = std::atan2(c - b, a + d);
+            turn.m00 = float(std::cos(r)), turn.m01 = float(-std::sin(r));
+            turn.m10 = float(std::sin(r)), turn.m11 = float(std::cos(r));
+        } else {
+            const double r = std::atan2(-c - b, -a + d);        // (A F's turn)
+            turn.m00 = float(-std::cos(r)), turn.m01 = float(-std::sin(r));
+            turn.m10 = float(-std::sin(r)), turn.m11 = float(std::cos(r));
+        }
+        if (turns.size() < 64) turns.push_back(turn);
+    }
+    const float ftw = float(tw), fth = float(th);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float q = v[i].q, du = v[i].s * ftw - cx * q, dv = v[i].t * fth - cy * q;
+        v[i].s = (cx * q + turn.m00 * du + turn.m01 * dv) / ftw;
+        v[i].t = (cy * q + turn.m10 * du + turn.m11 * dv) / fth;
+    }
+}
+
 std::size_t Triangles(const gs::Gs::DrawCall& call, bool fst, u32 tw, u32 th, ps2gpu::GsVertex* v, bool* gouraud) {
     const u32 type = u32(call.prim & 7);
     auto quad = [&](ps2gpu::GsVertex a, ps2gpu::GsVertex b) {
@@ -3988,6 +4234,56 @@ void OnDrawTimed(const gs::Gs::DrawCall& call) {
     const gs::Vertex& d = call.vertices[2];
     const double area = (double(b.x) - a.x) * (double(d.y) - a.y) - (double(b.y) - a.y) * (double(d.x) - a.x);
     if (area == 0) return;
+    // Upscaled: each edge a band one image pixel wide just outside it, its alpha from the edge's coverage (full) to
+    // none across the band - the PS2's edge pixels (coverage the distance to the edge) as a GS of the picture's own
+    // resolution would draw them, two triangles an edge whatever the scale. As GS pixels (points) every edge pixel
+    // was a block of k x k image pixels: God of War I's button glyphs, squeezed for a wide picture (k 5 x 1.4 at
+    // 32:9), came out as ~8 blocks across (P2 2026-12-20); the same rule per image pixel cost the GS thread 2.4x on
+    // God of War II's menus at 4x (~5000 AA1 triangles a picture). At 1x: the points, as before.
+    const ps2gpu::GsScale k = g_bridge->renderer->Scale();
+    if (k.Upscaled()) {
+        const double kx = k.x / double(ps2gpu::kScaleOne), ky = k.y / double(ps2gpu::kScaleOne);
+        const gs::Vertex* v3[3] = {&a, &b, &d};
+        // An edge pixel's alpha: its coverage, or the primitive's own (blending with an alpha of its own).
+        const auto edge_alpha = [&](u8 own, u8 cov) { return (!abe || own == 0x80) ? cov : own; };
+        for (int i = 0; i < 3; ++i) {
+            const gs::Vertex& p0 = *v3[i];
+            const gs::Vertex& p1 = *v3[(i + 1) % 3];
+            const gs::Vertex& far = *v3[(i + 2) % 3];
+            const double dx = (double(p1.x) - p0.x) * kx, dy = (double(p1.y) - p0.y) * ky;
+            if (dx == 0 && dy == 0) continue;
+            // Outward along the minor axis (the PS2 steps the major one), one image pixel, in GS pixels.
+            const bool step_x = std::fabs(dx) >= std::fabs(dy);
+            // The far vertex's side of the edge: the band goes the other way.
+            const double side = (double(p1.x) - p0.x) * (double(far.y) - p0.y) - (double(p1.y) - p0.y) * (double(far.x) - p0.x);
+            double ox = 0, oy = 0;
+            if (step_x) {
+                // y outward: the far vertex is above or below the edge (by the edge's direction in x).
+                oy = ((side > 0) == (dx > 0) ? -1.0 : 1.0) / ky;
+            } else {
+                ox = ((side > 0) == (dy > 0) ? 1.0 : -1.0) / kx;
+            }
+            gs::Vertex q[4] = {p0, p1, p1, p0};     // edge p0, p1; outside p1, p0
+            for (gs::Vertex& v : q) {
+                if (!iip) v.r = d.r, v.g = d.g, v.b = d.b, v.a = d.a;
+            }
+            for (int j = 0; j < 4; ++j) q[j].a = edge_alpha(q[j].a, j < 2 ? 127 : 0);
+            q[2].x = float(q[2].x + ox), q[2].y = float(q[2].y + oy);
+            q[3].x = float(q[3].x + ox), q[3].y = float(q[3].y + oy);
+            const gs::Vertex tris[2][3] = {{q[0], q[1], q[2]}, {q[0], q[2], q[3]}};
+            for (const auto& t : tris) {
+                gs::Gs::DrawCall e = call;
+                e.generation = 0;
+                e.prim = (call.prim & ~(aa1 | 7)) | abe_bit | 8 | 3;    // a gouraud triangle (the alpha's ramp)
+                e.context = &edge_context;
+                e.vertices = t;
+                e.count = 3;
+                ++g_aa1_points;
+                OnDrawOne(e);
+            }
+        }
+        return;
+    }
     const float vx[3] = {a.x, b.x, d.x}, vy[3] = {a.y, b.y, d.y};
     gs::AaTriangleEdges(vx, vy, int(Bits(c.scissor, 0, 11)), int(Bits(c.scissor, 32, 11)),
                         int(Bits(c.scissor, 16, 11)), int(Bits(c.scissor, 48, 11)),
@@ -4269,6 +4565,224 @@ std::size_t RawLean(Bridge& s, const gs::Gs::DrawCall* calls, std::size_t count)
         fast.last_draw = g_draws;
     }
     return i;
+}
+
+/* The GS's direct triangles (Gs::DirectHooks, PS2HOST_GS_DIRECT; docs/option_p/gs_cpu_design.md step S1, 2026-12-15):
+   a tag of triangles that RawLean would take whole or in part goes without the GS's batch - no DrawCall a triangle,
+   no copy of its vertices into the batch, out of it into the renderer's queue and there into the renderer's vertex
+   form: each triangle's bounds, scissor test, rows and quiet check here as RawLean's (the same expressions), then its
+   three vertices written once, in the renderer's form (Convert's, the Z clamp RawTriangles'), into the open run
+   (RunSpanBegin). The renderer plays a span as RunAdd of each triangle - what RunAddRaw's entries are played as.
+   DirectBegin says yes exactly where OnDrawBatch would have tried RawLean for the tag's first draw and RawLean would
+   not have refused before its loop, and where SymbolDraw does nothing a triangle can change; DirectTriangle says
+   false exactly where RawLean's loop breaks - that triangle and the tag's rest then come through OnDrawBatch as
+   ever. Counters and the run's box as RawLean leaves them (DirectEnd). */
+struct Direct {
+    bool open = false;
+    bool note_drew = false;             // SymbolFrame::drew to set with the first triangle (SymbolDraw's one effect)
+    bool no_span = false;               // RunSpanBegin gave no room: each triangle RunAddRaw's way
+    ps2gpu::GsVertex* out = nullptr;    // the open span's room (RunSpanBegin)
+    u32 room = 0, made = 0;             // ...in triangles, and those written
+    u32 kept = 0;                       // the tag's triangles taken
+    gs::s32 width = 0, height = 0, left_i = 0, top_i = 0, right_i = 0, bottom_i = 0;   // RawLean's fw, fh, left...
+    u32 tw = 1, th = 1;                // Convert's: the texture's size, FST
+    bool fst = false;
+    u32 zmax = 0;
+    const gs::Context* context = nullptr;
+    bool quiet_valid = false;           // RawLean's quiet pages
+    u32 qx0 = 0, qx1 = 0, qy0 = 0, qy1 = 0;
+    u32 ux0 = ~0u, ux1 = 0, uy0 = ~0u, uy1 = 0;
+    ps2gpu::GsRenderer::RawParams params{};
+    // Step S2 (PS2HOST_GS_FINAL_VERTEX, 0 off): the open span's kind - 0 none, 1 GsVertex (`out`), 2 packed
+    // (`packed`: the GPU's vertex form, with the triangles' one alpha fold and their box) - and the run's state
+    // as the renderer has it (GsRenderer::RunState; nullptr: no packed spans for this tag).
+    int kind = 0, fold = 0;
+    ps2gpu::PackedVertex* packed = nullptr;
+    float box[4] = {};
+    const ps2gpu::GsDrawState* state = nullptr;
+};
+Direct g_direct;
+constexpr u32 kDirectSpan = 64;         // triangles a span has room for (6 KB; a longer tag: the next span)
+u64 g_direct_kept = 0, g_direct_spans = 0, g_direct_tags = 0, g_direct_packed = 0;
+
+// The open span handed over (its triangles written), none open after.
+void DirectCloseSpan(Direct& d, Bridge& s) {
+    if (d.kind == 1) s.renderer->RunSpanEnd(d.made);
+    else if (d.kind == 2) s.renderer->RunPackedEnd(d.made, d.fold, d.box);
+    if (d.kind && d.made) ++g_direct_spans;
+    d.kind = 0;
+    d.fold = 0;
+    d.out = nullptr;
+    d.packed = nullptr;
+    d.room = d.made = 0;
+}
+
+int DirectBegin(u64 prim, const gs::Context* context, u64 generation) {
+    if (!g_bridge) return gs::Gs::kDirectNever;
+    Bridge& s = *g_bridge;
+    Direct& d = g_direct;
+    const u32 type = u32(prim & 7);
+    // (PS2HOST_GPU_LEAN_BATCH, a diagnosis: OnDrawBatch tries LeanBatch before RawLean - the batch's way then.)
+    static const bool lean_batch = std::getenv("PS2HOST_GPU_LEAN_BATCH") != nullptr;
+    if (g_draw_probe || lean_batch || !RawOn() || type < 3 || type > 5 || ((prim >> 7) & 1))
+        return gs::Gs::kDirectNever;
+    // OnDrawBatch's condition for the lean ways, then RawLean's own before its loop.
+    if (!(g_lean.on && g_run.active && generation && generation == g_lean.generation && context == g_lean.context &&
+          prim == g_lean.prim && !g_present_waits && !s.Dumping()))
+        return gs::Gs::kDirectLater;
+    FastState& fast = g_fast;
+    if (fast.partial || fast.y_offset || fast.t_offset || fast.mutations != g_mutations) return gs::Gs::kDirectLater;
+    if ((((prim >> 3) & 1) != 0) != g_run.gouraud) return gs::Gs::kDirectLater;
+    // SymbolDraw (asked for every draw of a batch): nothing within a frame that wants no symbols; with symbols
+    // wanted, for a textured draw under a depth test (SymbolOf: -1 before it looks at a vertex) only the frame's
+    // `drew`. A frame not begun yet, or any other draw with symbols wanted: the batch's way.
+    const SymbolFrame& f = g_symbols;
+    if (s.frame != f.frame) return gs::Gs::kDirectLater;
+    d.note_drew = false;
+    if (f.wanted) {
+        const gs::Context& c = *context;
+        if (!((prim >> 4) & 1) || !(Bits(c.test, 16, 1) && Bits(c.test, 17, 2) != 1)) return gs::Gs::kDirectNever;
+        d.note_drew = !f.drew;
+    }
+    d.open = true;
+    d.no_span = false;
+    d.out = nullptr;
+    d.packed = nullptr;
+    d.kind = d.fold = 0;
+    d.room = d.made = d.kept = 0;
+    static const bool final_off = [] {
+        const char* e = std::getenv("PS2HOST_GS_FINAL_VERTEX");
+        return e && *e == '0';
+    }();
+    d.state = final_off ? nullptr : s.renderer->RunState();
+    d.width = gs::s32(g_lean.frame_width), d.height = gs::s32(g_lean.frame_height);
+    d.left_i = std::max(g_lean.sx0, 0), d.top_i = std::max(g_lean.sy0, 0);
+    d.right_i = std::min(g_lean.sx1, int(g_lean.frame_width) - 1);
+    d.bottom_i = std::min(g_lean.sy1, int(g_lean.frame_height) - 1);
+    d.fst = g_lean.fst;
+    d.tw = g_lean.tw, d.th = g_lean.th;
+    d.zmax = fast.zmax;
+    d.context = context;
+    d.quiet_valid = false;
+    d.ux0 = ~0u, d.ux1 = 0, d.uy0 = ~0u, d.uy1 = 0;
+    d.params.words[0] = prim;           // (RawLean's, for a triangle RunAddRaw's way)
+    d.params.words[1] = 3;
+    d.params.words[2] = u64(g_lean.tw) | u64(g_lean.th) << 32;
+    d.params.words[3] = (g_lean.fst ? 1u : 0u) | u64(fast.zmax) << 32;
+    ++g_direct_tags;
+    return gs::Gs::kDirectYes;
+}
+
+bool DirectTake(const gs::Vertex* v, const gs::Gs::DirectBox& box);
+// RawLean's loop body for one triangle: its rectangle from the vertices' floats (Gs::DirectBoxOf: RawLean's
+// expressions), or - DirectTriangleBox, PS2HOST_GS_INT_BOUNDS - from the GS's box in integers (the same answer:
+// Gs::DirectBoxOfFixed), then DirectTake.
+bool DirectTriangle(const gs::Vertex* v) {
+    const Direct& d = g_direct;
+    return DirectTake(v, gs::Gs::DirectBoxOf(v, d.width, d.height, d.left_i, d.top_i, d.right_i, d.bottom_i));
+}
+bool DirectTriangleBox(const gs::Vertex* v, const gs::s32* box) {
+    const Direct& d = g_direct;
+    return DirectTake(v, gs::Gs::DirectBoxOfFixed(box, d.width, d.height, d.left_i, d.top_i, d.right_i, d.bottom_i));
+}
+bool DirectTake(const gs::Vertex* v, const gs::Gs::DirectBox& box) {
+    Direct& d = g_direct;
+    Bridge& s = *g_bridge;
+    FastState& fast = g_fast;
+    if (d.note_drew) g_symbols.drew = true, d.note_drew = false;
+    if (box.outside) return true;       // (as OnDrawOne: wholly outside the scissor, nothing drawn)
+    u32 x0 = box.x0, x1 = box.x1, y0 = box.y0, y1 = box.y1;
+    y0 = std::max(y0, u32(std::max(g_lean.sy0, 0)));
+    x0 = std::max(x0, u32(std::max(g_lean.sx0, 0)));
+    x1 = std::min(x1, u32(g_lean.sx1 + 1));
+    y1 = std::min(y1, u32(g_lean.sy1 + 1));
+    if (!FastRowsCover(fast, *d.context, std::max(1u, y1))) return false;
+    {
+        const u32 qx0 = x0 / 64, qx1 = (std::max(x1, x0 + 1) - 1) / 64;
+        const u32 qy0 = y0 / 32, qy1 = (std::max(y1, y0 + 1) - 1) / 32;
+        if (d.quiet_valid && qx0 >= d.qx0 && qx1 <= d.qx1 && qy0 >= d.qy0 && qy1 <= d.qy1) {
+            ++g_raw_quiet_cached;
+        } else {
+            if (g_run.target && !DrewQuiet(*g_run.target, x0, x1, y1, y0)) return false;
+            if (g_run.depth && !DrewQuiet(*g_run.depth, x0, x1, y1, y0)) return false;
+            d.quiet_valid = true;
+            d.qx0 = qx0, d.qx1 = qx1, d.qy0 = qy0, d.qy1 = qy1;
+        }
+    }
+    d.ux0 = std::min(d.ux0, x0), d.ux1 = std::max(d.ux1, x1), d.uy0 = std::min(d.uy0, y0), d.uy1 = std::max(d.uy1, y1);
+    ++d.kept;
+    if (d.no_span) {                    // (no room in the run that way: as RawLean hands one over)
+        s.renderer->RunAddRaw(v, 3 * sizeof(gs::Vertex), 1, RawTriangles, d.params);
+        return true;
+    }
+    // Its vertices, in the renderer's form (as Triangles makes a triangle's, RawTriangles clamps its Z).
+    ps2gpu::GsVertex t[3];
+    for (u32 k = 0; k < 3; ++k) {
+        t[k] = Convert(v[k], d.fst, d.tw, d.th);
+        t[k].z = std::min(t[k].z, d.zmax);
+    }
+    // Into a packed span (step S2: the GPU's vertex form, the renderer's thread copies the span whole) where the
+    // renderer's quick way can take it by the triangle's own values - not a flat quad's candidate of a textured
+    // state (GsRenderer::RunPackedEnd's terms) - with its alpha fold, a span of one fold; else into a span of
+    // GsVertex (step S1). One span open at a time, in the triangles' order.
+    int kind = 1, fold = 0;
+    if (d.state) {
+        const bool flat = d.state->textured && t[0].z == t[1].z && t[1].z == t[2].z && t[0].q == t[1].q &&
+                          t[1].q == t[2].q;
+        if (!flat) kind = 2, fold = ps2gpu::GsAlphaFold(*d.state, t, 3, false, false);
+    }
+    if (kind != d.kind || fold != d.fold || d.made == d.room) {
+        DirectCloseSpan(d, s);
+        if (kind == 2) {
+            d.packed = s.renderer->RunPackedBegin(kDirectSpan);
+            if (!d.packed) d.state = nullptr, kind = 1, fold = 0;   // (not that way: the tag's rest as GsVertex)
+        }
+        if (kind == 1) {
+            d.out = s.renderer->RunSpanBegin(kDirectSpan);
+            if (!d.out) {
+                d.no_span = true;
+                s.renderer->RunAddRaw(v, 3 * sizeof(gs::Vertex), 1, RawTriangles, d.params);
+                return true;
+            }
+        }
+        d.kind = kind;
+        d.fold = fold;
+        d.room = kDirectSpan;
+        d.box[0] = d.box[1] = 1e30f, d.box[2] = d.box[3] = -1e30f;
+    }
+    if (kind == 2) {
+        ps2gpu::PackedVertex* o = d.packed + 3 * std::size_t(d.made);
+        for (u32 k = 0; k < 3; ++k) {
+            ps2gpu::GsPack(t[k], o + k);
+            d.box[0] = std::min(d.box[0], t[k].x), d.box[1] = std::min(d.box[1], t[k].y);
+            d.box[2] = std::max(d.box[2], t[k].x), d.box[3] = std::max(d.box[3], t[k].y);
+        }
+        ++g_direct_packed;
+    } else {
+        ps2gpu::GsVertex* o = d.out + 3 * std::size_t(d.made);
+        for (u32 k = 0; k < 3; ++k) o[k] = t[k];
+    }
+    ++d.made;
+    return true;
+}
+
+void DirectEnd() {
+    Direct& d = g_direct;
+    if (!d.open) return;
+    d.open = false;
+    Bridge& s = *g_bridge;
+    DirectCloseSpan(d, s);
+    if (d.kept) {                       // (RawLean's, for the triangles taken)
+        g_run_kept += d.kept;
+        g_direct_kept += d.kept;
+        g_draws += d.kept;
+        g_fast_hits += d.kept;
+        g_run.x0 = std::min(g_run.x0, d.ux0), g_run.x1 = std::max(g_run.x1, d.ux1);
+        g_run.y0 = std::min(g_run.y0, d.uy0), g_run.y1 = std::max(g_run.y1, d.uy1);
+        g_last_draw_site = 0;
+        g_fast.last_draw = g_draws;
+        d.kept = 0;
+    }
 }
 
 void OnDraw(const gs::Gs::DrawCall& call);
@@ -4827,7 +5341,15 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
         const u64 test = c.test;
         // Blending refuses only where its equation reads the target: (A - B) * C + D with Cd in A, B or D, or Ad as
         // C - A == B leaves D alone (P1's c5cd77b counts, 2026-12-03: 78 % of the refused were "blending").
-        if ((call.prim >> 6) & 1) {
+        // A depth cover: blending acts on the colour alone - the Z of a pixel drawn is written whatever the blend
+        // (God of War II clears its depth buffer at each picture's start with strips that blend Cd into a frame they
+        // mask whole: refused as "blending", the buffer came back from memory first, rows 0-256 a picture, P
+        // 2026-12-17). PS2HOST_GPU_DEPTH_COVER_BLEND=0: refused as before.
+        static const bool depth_cover_blend = [] {
+            const char* e = std::getenv("PS2HOST_GPU_DEPTH_COVER_BLEND");
+            return !(e && *e == '0');
+        }();
+        if (((call.prim >> 6) & 1) && !(for_depth && depth_cover_blend)) {
             const u32 a = Bits(c.alpha, 0, 2), bb = Bits(c.alpha, 2, 2), cc = Bits(c.alpha, 4, 2), d = Bits(c.alpha, 6, 2);
             const bool same = a == bb;
             if (d == 1 || (!same && (a == 1 || bb == 1 || cc == 1))) return out->no = 2, true;
@@ -5012,6 +5534,83 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
             }
         }
     }
+    // DEPTH CLEAR STRIPS (P 2026-12-17): God of War II zeroes its depth buffer in columns twice a picture with
+    // sprites drawn on the buffer itself as a Z24 frame (colour 0: A Cs, B 0, D 0) whose Z (0, ZTST ALWAYS) goes into
+    // a second depth buffer 224 rows further into the same memory - each strip clears 448 rows of the buffer. Drawn
+    // so, the buffer went stale from its own colour view and from the second one and came back whole from memory
+    // every picture (0.53 ms at 5x). One rectangle clear on the depth buffer per batch, both halves (depth 0 = the
+    // image's 0.0, as local memory's zeros; the stencil holds only DATE's and is not carried). Exact: every pixel of
+    // both rectangles gets 0 in all 24 bits as the GS writes it. PS2HOST_GPU_DEPTH_CLEAR_STRIPS=0: drawn as before.
+    static const bool depth_clear_strips = [] {
+        const char* e = std::getenv("PS2HOST_GPU_DEPTH_CLEAR_STRIPS");
+        return !(e && *e == '0');
+    }();
+    if (depth_clear_strips && s.primary && state.psm == gs::PSMZ24 && type == 6 && call.count == 2 &&
+        call.generation && !x_offset && !y_offset && s.renderer->CanClearDepth()) {
+        const u64 prim = call.prim, test = c.test;
+        const u32 a = Bits(c.alpha, 0, 2), bb = Bits(c.alpha, 2, 2), d = Bits(c.alpha, 6, 2);
+        const u32 zbp = Bits(c.zbuf, 0, 9), zpsm_now = 0x30 | Bits(c.zbuf, 24, 4), fbw = std::max(1u, state.fbw);
+        auto zit = s.owned.find(std::make_tuple(state.fbp, state.fbw, u32(gs::PSMZ32), true));
+        const gs::Vertex& v0 = call.vertices[0];
+        const gs::Vertex& v1 = call.vertices[1];
+        // Untextured, no fog, no antialiasing; the colour 0 whatever the blend (none of A, B, D the destination, the
+        // source 0 - PABE's unblended pixels are the source too); alpha test off or ALWAYS, no DATE; all 24 bits
+        // written; Z tested ALWAYS and written, 0, into a Z24 buffer at the frame's FBW whole page rows further on.
+        const bool ok_state = zit != s.owned.end() && zit->second.psm == gs::PSMZ24 && !((prim >> 4) & 1) &&
+                              !((prim >> 5) & 1) && !((prim >> 7) & 1) && v1.r == 0 && v1.g == 0 && v1.b == 0 &&
+                              (!((prim >> 6) & 1) || (a != 1 && bb != 1 && d == 2)) &&
+                              (!Bits(test, 0, 1) || Bits(test, 1, 3) == 1) && !Bits(test, 14, 1) &&
+                              Bits(test, 16, 1) && Bits(test, 17, 2) == 1 && !Bits(c.zbuf, 32, 1) && v1.z == 0 &&
+                              zpsm_now == gs::PSMZ24 && zbp > state.fbp && (zbp - state.fbp) % fbw == 0 &&
+                              (state.fbmsk & 0xFFFFFFu) == 0;
+        const auto whole = [](float f) { return f == std::floor(f) && f >= 0.0f; };
+        const u32 off = ok_state ? (zbp - state.fbp) / fbw * 32 : 0;
+        const auto fits = [&](const gs::Vertex& p0, const gs::Vertex& p1) {
+            const float lx = std::min(p0.x, p1.x), hx = std::max(p0.x, p1.x), ly = std::min(p0.y, p1.y),
+                        hy = std::max(p0.y, p1.y);
+            return whole(lx) && whole(hx) && whole(ly) && whole(hy) && hx > lx && hy > ly && hy <= float(off) &&
+                   int(lx) >= state.scissor_x0 && int(hx) <= state.scissor_x1 + 1 && int(ly) >= state.scissor_y0 &&
+                   int(hy) <= state.scissor_y1 + 1 && hx <= float(fbw * 64) &&
+                   u32(hy) + off <= zit->second.height;
+        };
+        if (ok_state && fits(v0, v1)) {
+            // The batch: this sprite and the next ones of the same registers that fit as well (up to 8 a call).
+            u32 rects[4 * 16];
+            u32 n = 0;
+            std::size_t used = 0;
+            const auto add = [&](const gs::Vertex& p0, const gs::Vertex& p1) {
+                const u32 x0 = u32(std::min(p0.x, p1.x)), x1 = u32(std::max(p0.x, p1.x)),
+                          y0 = u32(std::min(p0.y, p1.y)), y1 = u32(std::max(p0.y, p1.y));
+                const u32 r[8] = {x0, y0, x1, y1, x0, y0 + off, x1, y1 + off};
+                std::memcpy(rects + 4 * n, r, sizeof r);
+                n += 2;
+            };
+            add(v0, v1);
+            for (std::size_t j = 0; j < g_batch_left && n + 2 <= 16; ++j) {
+                const gs::Gs::DrawCall& next = g_batch_next[j];
+                if (next.generation != call.generation || next.prim != call.prim || next.context != call.context ||
+                    next.count != 2)
+                    break;
+                const gs::Vertex& a1 = next.vertices[1];
+                if (a1.r || a1.g || a1.b || a1.z || !fits(next.vertices[0], a1)) break;
+                add(next.vertices[0], a1);
+                ++used;
+            }
+            u32 rows_needed = 0;
+            for (u32 k = 0; k < n; ++k) rows_needed = std::max(rows_needed, rects[4 * k + 3]);
+            Owned& z = Use(s, zit->second.fbp, zit->second.fbw, zit->second.psm, true, zit->second.width,
+                           zit->second.height, rows_needed);
+            s.renderer->ClearDepthRects(z.fbp, z.width, z.height, n, rects);
+            // (As PointwiseDepth: every other image over those pages stale now.)
+            z.rect_dirty = false;
+            z.gpu_newer = false;
+            for (u32 k = 0; k < n; ++k) Drew(s, z, rects[4 * k], rects[4 * k + 2], rects[4 * k + 3], rects[4 * k + 1]);
+            ++g_depth_clear_strips;
+            g_depth_clear_rects += n;
+            g_batch_skip = used;
+            return;
+        }
+    }
     Cover colour_cover;
     if (s.primary) {
         sprite_cover(false, state.fbp, state.fbw, state.psm, state.height, &colour_cover);
@@ -5107,12 +5706,30 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
         if (!state.texture_target) {
             if (s.primary) {
                 bool palette = false;
+                bool tex_game_texels = false;
                 const Cached* tinted = nullptr;
                 state.texture = CachedTexture(s, c, call.texa, tw, th, v, n, &tex_partial, &palette, &tex_wrap_end,
-                                              &tinted);
+                                              &tinted, &tex_game_texels);
                 // A port's tint (texture_pack::SetTint): the vertices' RGB the tint's, their brightness kept. Never
                 // the fast ways (they take the next primitives' vertices as they come).
-                if (tinted) {
+                // A texture with cells (MapCell): its draws' boxes for the symbols (SymbolColour::on_cell_drop), its
+                // vertices brightened by its gain (texture_pack::Cell::gain - its other texels darkened as much).
+                if (tinted && tinted->cells) {
+                    tex_tinted = true;
+                    float lx = v[0].x, ly = v[0].y, hx = v[0].x, hy = v[0].y;
+                    for (std::size_t i = 1; i < n; ++i)
+                        lx = std::min(lx, v[i].x), ly = std::min(ly, v[i].y), hx = std::max(hx, v[i].x), hy = std::max(hy, v[i].y);
+                    if (g_symbols.frame == s.frame && g_symbols.cell_draws.size() < 256)
+                        g_symbols.cell_draws.push_back({lx, ly, hx, hy});
+                    if (tinted->cell_gain > 1.0f)
+                        for (std::size_t i = 0; i < n; ++i) {
+                            v[i].r = u8(std::min(255.0f, float(v[i].r) * tinted->cell_gain + 0.5f));
+                            v[i].g = u8(std::min(255.0f, float(v[i].g) * tinted->cell_gain + 0.5f));
+                            v[i].b = u8(std::min(255.0f, float(v[i].b) * tinted->cell_gain + 0.5f));
+                        }
+                    if (tinted->cell_upright) UprightCell(s.frame, tinted->cell_cx, tinted->cell_cy, tw, th, v, n);
+                }
+                if (tinted && tinted->tint >= 0) {
                     tex_tinted = true;
                     static const bool tint_log = std::getenv("PS2HOST_TINT_LOG") != nullptr;
                     static int tint_draws = 0;
@@ -5190,6 +5807,9 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
                             if (rows >> r & 1) lo = std::min(lo, row_lo[r]), hi = std::max(hi, row_hi[r]);
                         state.tex_alpha_lo = lo;
                         state.tex_alpha_hi = hi;
+                        // (TEX0's CPSM 0: a CT32 CLUT - its alpha the bytes as loaded, no TEXA in them - and the
+                        // game's own texels, no texture pack's.)
+                        state.tex_alpha_direct = Bits(c.tex0, 51, 4) == 0 && tex_game_texels;
                     }
                 }
             } else {
@@ -5245,6 +5865,27 @@ void OnDrawOne(const gs::Gs::DrawCall& call) {
     state.c = ps2gpu::BlendAlpha(std::min(2u, Bits(c.alpha, 4, 2)));
     state.d = ps2gpu::BlendColour(std::min(2u, Bits(c.alpha, 6, 2)));
     state.fix = Bits(c.alpha, 32, 8);
+    // BLEND IDENTITY (P 2026-12-17, external GPU audit group 3; PS2HOST_GPU_BLEND_IDENTITY=0: off): a blend whose
+    // result is the source colour - C = FIX 128 with B = D ((Cs - X) * 128 >> 7 + X = Cs, exactly: the GS takes
+    // the factor's 128 as 1), or C = FIX 0 with D = Cs - is no blend: drawn opaque, no destination read, one
+    // shader output's work less. The alpha written is As either way (the GS never blends alpha); PABE only picks
+    // which pixels blend, all of them giving Cs. God of War II's fight at 5x: 119 draws a pass (0x64 / 0xA8,
+    // FIX 128), ~0.6 ms a picture of draws' time in RenderDoc (not all of it saved).
+    static const bool blend_identity = [] {
+        const char* e = std::getenv("PS2HOST_GPU_BLEND_IDENTITY");
+        return !(e && *e == '0');
+    }();
+    // (Not under DATE: SOFT DATE - SetSoftDate, an option - works on blended DATE draws only; left to it.)
+    if (blend_identity && state.blend && !state.date && state.c == ps2gpu::BlendAlpha::Fix &&
+        ((state.fix == 0x80 && state.a == ps2gpu::BlendColour::Source && state.b == state.d) ||
+         (state.fix == 0 && state.d == ps2gpu::BlendColour::Source)))
+        state.blend = false;
+    // ALPHA ONLY (P 2026-12-17, audit group 1; same switch): a 32-bit target whose FBMSK keeps every RGB bit gets
+    // only its alpha written - As, never blended - so the blend changes nothing: no blend, no shader blend, no copy
+    // of the target for it to read (God of War II: 14 full-picture draws a pass, blend 0x54 = Cs * Ad by the
+    // shader, each with its target copy). (16-bit targets keep their own mask rules: left as they are.)
+    if (blend_identity && state.blend && !state.date && state.psm == gs::PSMCT32 && (state.fbmsk & 0xFFFFFFu) == 0xFFFFFFu)
+        state.blend = false;
     state.pabe = call.pabe;
     state.fog = (call.prim >> 5) & 1;
     state.fogcol = u32(call.fogcol & 0xFFFFFF);
@@ -5612,6 +6253,11 @@ u32 PresentedLines() {
     return std::min(gs::TheGs().ShownLines(), h <= 480 ? 448u : 576u);
 }
 
+// GamePictureLines: the GS lines of the picture last presented - its frame buffer's where that is shorter than
+// DISPLAY's (God of War I PAL: 448 drawn, DISPLAY 512; P2 2026-12-20), 0 before one or on the software path.
+std::atomic<u32> g_picture_lines{0};
+void NotePictureLines(u32 shown_rows, u32 k) { g_picture_lines = u32((u64(shown_rows) * kOne + k / 2) / std::max(k, 1u)); }
+
 // A GS replay's factor (GpuSetScale): the same both ways.
 ps2gpu::GsScale ScaleFor(u32 q) { return ps2gpu::GsScale{std::max(kOne, q), std::max(kOne, q)}; }
 
@@ -5631,12 +6277,16 @@ ps2gpu::GsScale g_good;                 // the last scale that ran a frame witho
 
 // An FSR preset's size (UPSCALING FSR QUALITY / BALANCED / PERFORMANCE, the maintainer 2026-11-20): the shown
 // picture's size over the preset's ratio, in steps of 16 (a window dragged does not draw anew at each pixel);
-// 0 x 0 for none or before the first picture.
+// 0 x 0 for none or before the first picture. Its width the widest picture's (WidestPictureAspect) at the shown
+// height, whether the screen now is 4:3 or wide: one size for the game's 4:3 and 16:9 screens - a player's GoW II on
+// a 2 GB R7 360 (2026-12-20) had every image re-made four times at launch (custom size, 16:9, the 4:3 title, 16:9)
+// and ran slow until the preset was switched back and forth.
 RenderSize FsrPresetSize() {
     const float ratio = FsrPresetRatio();
     u32 w = 0, h = 0;
     if (ratio > 0.0f) WindowShownSize(&w, &h);
     if (!w || !h) return {};
+    w = std::max(w, u32(float(h) * WidestPictureAspect() + 0.5f));
     auto step = [&](u32 v) { return std::max(16u, (u32(float(v) / ratio + 8.0f) / 16u) * 16u); };
     return {step(w), step(h)};
 }
@@ -5660,6 +6310,9 @@ ps2gpu::GsScale WantedScale() {
 #endif
     const RenderSize preset = FsrPresetSize();
     if (preset.w) return ScaleOfSize(preset);
+    // FSR on, no picture shown yet: the scale as it is (the preset's once the first is shown) - not the custom size
+    // first and the preset's a moment later, every image made twice.
+    if (FsrPresetRatio() > 0.0f && g_bridge) return g_bridge->renderer->Scale();
     const std::vector<RenderSize> sizes = RenderSizes();
     return ScaleOfSize(sizes[RenderSizeIndex(sizes)]);
 }
@@ -5768,15 +6421,20 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
             // What the picture's size takes of the GS's state, now; the rest on the renderer's thread.
             const ps2gpu::GsScale k = g_bridge->renderer->Scale();
             const u32 lines = PresentedLines();
+            ps2gpu::GsRenderer* const renderer = g_bridge->renderer.get();
             g_bridge->renderer->DisplayTargetThen(
-                fbp, fbw, psm, [&display, k, lines, due_ns](bool ok, std::uint64_t image, int layout, u32 w, u32 h) {
+                fbp, fbw, psm, [&display, renderer, k, lines, due_ns](bool ok, std::uint64_t image, int layout, u32 w, u32 h) {
                     if (!ok) {
                         g_present_missed = true;
                         return;
                     }
                     const u32 sw = std::min(w, ps2gpu::ScaleSize(640u, k.x)), sh = std::min(h, ps2gpu::ScaleSize(lines, k.y));
+                    NotePictureLines(sh, k.y);
                     display.SetPictureCrop(k.x > kOne ? (k.x + 2 * kOne - 1) / (2 * kOne) : 0u,
                                            k.y > kOne ? (k.y + 2 * kOne - 1) / (2 * kOne) : 0u);
+                    // The image's content serial, as this DisplayTarget left it: a held picture's present shows the
+                    // post chain's last result again (PS2HOST_PRESENT_REUSE).
+                    display.SetPictureSerial(renderer->DisplayedSerial());
                     if (due_ns) display.PresentImageAt(image, layout, sw, sh, due_ns);
                     else display.PresentImage(image, layout, sw, sh);
                 });
@@ -5792,11 +6450,13 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
             const ps2gpu::GsScale k = g_bridge->renderer->Scale();
             const u32 lines = PresentedLines();    // 224 in field mode
             const u32 sw = std::min(w, ps2gpu::ScaleSize(640u, k.x)), sh = std::min(h, ps2gpu::ScaleSize(lines, k.y));
+            NotePictureLines(sh, k.y);
             // Drawn larger, the first PS2 column and row are only half drawn where a game's picture ends at 0.0
             // (ZOE: its scene's geometry stops there, the rest of the column an earlier picture - 2026-11-20
             // issue 11, a band down the left and top edges): half a PS2 pixel left out of what is shown.
             display.SetPictureCrop(k.x > kOne ? (k.x + 2 * kOne - 1) / (2 * kOne) : 0u,
                                    k.y > kOne ? (k.y + 2 * kOne - 1) / (2 * kOne) : 0u);
+            display.SetPictureSerial(g_bridge->renderer->DisplayedSerial());       // (as above)
             if (due_ns) display.PresentImageAt(image, layout, sw, sh, due_ns);
             else display.PresentImage(image, layout, sw, sh);
             return;
@@ -5804,8 +6464,11 @@ void PresentGpuPicture(ps2gpu::Display& display, u64 due_ns) {
     }
     std::vector<u32> pixels;
     u32 w = 0, h = 0;
+    g_picture_lines = 0;
     if (gs::TheGs().Picture(&pixels, &w, &h)) display.Present(pixels.data(), w, h);
 }
+
+u32 GamePictureLines() { return g_picture_lines.load(); }
 
 /* Texture packs (texture_pack.h; the maintainer 2026-11-17, in place of the boot animation): the "textures" folder
    beside the PC settings - the player's own folder, made at the first start so it can be found - holds one folder
@@ -5953,6 +6616,8 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         };
         GsKeepsBack(RunsOn());                          // (SyncGs asks for runs kept back: gs_thread.cpp)
         if (RunsOn()) g.on_draw_batch = OnDrawBatch;    // (the GS's draws in batches: Gs::on_draw_batch)
+        // (A tag's triangles without the batch where RawLean would take them: Gs::DirectHooks, PS2HOST_GS_DIRECT.)
+        if (RunsOn() && RawOn()) g.direct = {DirectBegin, DirectTriangle, DirectEnd, DirectTriangleBox};
         g.stats = kGsStats;                             // (the GS thread's ring and batch ticks: GpuShadowFrame)
     }
     if (show || bridge.primary) {
@@ -5981,14 +6646,16 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
         });
     }
     if (bridge.primary) {
+        SetFallbackFromGs(true);    // the fallback window takes its picture from the GS thread (HandFallbackPicture)
         // The end of each frame on the GS thread, at its place in the stream:
         // the frame to the GPU, and the window's picture straight from the
         // displayed target (no read-back) - at once, or once the stream has
         // moved past the displayed buffer (SetPresentAtBlankEnd); the EE goes
         // on meanwhile.
-        SetGsFrameHandler([](u64 frame) {
+        // (g_frame_end: the same frame end for a frame the CPU reads the GS in - GpuFrameEndNow, after SyncGs.)
+        g_frame_end = [](u64 frame, const std::string& dump_dir) {
             PresentWaiting();               // the last frame's, nothing having moved it on
-            GpuShadowFrame(frame, std::string());
+            GpuShadowFrame(frame, dump_dir);
             // The internal resolution, between frames (the GS thread's).
             ps2gpu::GsScale scale = WantedScale();
             if (g_bridge->renderer->TakeScaleFailure()) {
@@ -6041,7 +6708,8 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
             g_present_frame = frame;
             g_present_waits = true;
             if (!g_present_at_blank_end || VirtualClock()) PresentWaiting();
-        });
+        };
+        SetGsFrameHandler([](u64 frame) { g_frame_end(frame, std::string()); });
     }
     std::fprintf(stderr, "gpu: drawing on %s %s\n", device->Describe().c_str(),
                  bridge.primary ? "instead of the software GS" : "beside the software GS");
@@ -6074,6 +6742,12 @@ void SetGamePictureRate(double per_second) { g_game_picture_rate = per_second; }
 double GamePictureRate() { return g_game_picture_rate; }
 
 bool GpuPrimary() { return g_bridge && g_bridge->primary; }
+
+bool GpuFrameEndNow(u64 frame, const std::string& dump_dir) {
+    if (!GpuPrimary() || !g_frame_end) return false;
+    g_frame_end(frame, dump_dir);
+    return true;
+}
 
 void GpuSetScale(double factor) {
     g_replay_scale = factor >= 1.0 ? u32(factor * kOne + 0.5) : 0u;
@@ -6145,6 +6819,8 @@ void PresentWaiting() {
     if (ps2gpu::Display* display = WindowDisplay()) {
         const bool pace = !VirtualClock() && FramePacingPaced();    // (FRAME PACING: PACED or IMMEDIATE)
         PresentGpuPicture(*display, pace ? FrameDue(g_present_frame) : 0);
+    } else {
+        HandFallbackPicture();      // no Vulkan display: the GDI fallback window's picture, read here on the GS thread
     }
 }
 
@@ -6459,6 +7135,10 @@ void GpuShadowFrame(u64 frame, const std::string& dump_dir) {
                          (unsigned long long)g_zconv[1][1], (unsigned long long)g_zconv[1][2],
                          (unsigned long long)g_zconv_rows[1], (unsigned long long)g_zconv_all_rows[1],
                          (unsigned long long)g_overwrite_rows, (unsigned long long)g_overwrites);
+        if (frame % 100 == 0 && g_depth_clear_strips)
+            std::fprintf(stderr, "[gpu] frame %llu: depth cleared in strips drawn on itself %llu (%llu rectangles)\n",
+                         static_cast<unsigned long long>(frame), (unsigned long long)g_depth_clear_strips,
+                         (unsigned long long)g_depth_clear_rects);
         if (frame % 100 == 0 && g_depth_pointwise)
             std::fprintf(stderr, "[gpu] frame %llu: depth changed in place through a CT24 view's batch (PointwiseDepth) "
                          "%llu\n", static_cast<unsigned long long>(frame), (unsigned long long)g_depth_pointwise);
@@ -6624,6 +7304,25 @@ std::string GpuShadowSummary() {
                               (unsigned long long)g_raw_quiet_cached);
                 summary += text;
             }
+            if (g_direct_tags) {
+                const gs::Gs& model = gs::TheGs();
+                std::snprintf(text, sizeof text,
+                              "\ngpu: direct (PS2HOST_GS_DIRECT): %llu triangles taken straight from %llu tags in %llu "
+                              "spans (%llu of the triangles in the GPU's vertex form, PS2HOST_GS_FINAL_VERTEX); tags "
+                              "ended by a triangle not taken %llu; asked and not now %llu, not for the generation %llu",
+                              (unsigned long long)g_direct_kept, (unsigned long long)g_direct_tags,
+                              (unsigned long long)g_direct_spans, (unsigned long long)g_direct_packed,
+                              (unsigned long long)model.stats_direct_refused,
+                              (unsigned long long)model.stats_direct_later, (unsigned long long)model.stats_direct_never);
+                summary += text;
+            }
+            if (const u64 dead = gs::TheGs().stats_dead_vertices) {
+                std::snprintf(text, sizeof text,
+                              "\ngpu: vertices no drawn triangle has as a corner, not converted "
+                              "(PS2HOST_GS_DEAD_VERTICES): %llu",
+                              (unsigned long long)dead);
+                summary += text;
+            }
             std::snprintf(text, sizeof text,
                           "\ngpu: GS batches' draws to OnDraw: lean off %llu, no run open %llu, another generation %llu,"
                           " another PRIM/context %llu, display wait/dump %llu, LeanDraw no %llu (partial/offsets/mutations"
@@ -6688,6 +7387,7 @@ void GpuSetFeedbackFast(bool) {}
 std::string RenderResolutionText() { return "640X448"; }
 bool StepRenderScale(int) { return false; }
 void GpuShadowFrame(gs::u64, const std::string&) {}
+bool GpuFrameEndNow(gs::u64, const std::string&) { return false; }
 void GpuSymbolsFrameEnd() {}
 bool GpuWriteFrame(const std::string&) { return false; }
 bool GpuDumpTarget(const std::string&, u32, u32, u32) { return false; }

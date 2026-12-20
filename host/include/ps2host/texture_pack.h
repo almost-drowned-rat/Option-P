@@ -108,11 +108,18 @@ struct Cell {
     // Painted OVER the game's texels by the cell's alpha (the game's shows through where the cell's is clear), not
     // in their place (God of War II's 3D Circle sign: the icon on the game's metal disc, P1 2026-12-13).
     bool over = false;
+    // A draw of it that dims the texture by its vertex colour (God of War I's mash disc: vertex 404040, half): its
+    // vertices' RGB times `gain` and every texel not of a cell divided by it - the game's texels as before, the cell's
+    // icon at its own brightness (P2 2026-12-20: dull red otherwise). 1: none. The texture's: its cells' largest.
+    float gain = 1.0f;
+    // Kept upright on screen however the game turns the texture (God of War I's spinning QTE discs, his "ja"
+    // 2026-12-20: our A stood on its head): each draw of it turned back about the cell's centre (the bridge's).
+    bool upright = false;
 };
 bool SetCells(const std::string& name, std::vector<Cell> cells);
 /* The cells for `name` (the bridge's, after a decode); false for none. */
 bool CellsFor(const Name& name, std::vector<Cell>* out);
-/* The cells painted into `pixels` (width x height, level 0 at the top). */
+/* The cells painted into `pixels` (width x height, level 0 at the top) - the rest divided by their gain first. */
 void PaintCells(const std::vector<Cell>& cells, std::vector<std::uint32_t>* pixels, std::uint32_t width,
                 std::uint32_t height);
 

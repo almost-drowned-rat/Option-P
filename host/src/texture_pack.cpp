@@ -582,7 +582,7 @@ Overrides& TheOverrides() {
 // Wanted's test: a bit per PSM | TW << 6 | TH << 10 an override has.
 std::atomic<u64> g_override_bits[(1u << 14) / 64];
 std::atomic<bool> g_any_override{false};
-// ReadBack's: a bit per class some override reads back at any TBP (cells, unpinned images); and a filter over
+// ReadBack's: a bit per class some override reads back at any TBP (unpinned images, tints, cells); and a filter over
 // (class, TBP) for the pinned ones (P1 2026-12-11: God of War II's 3D Circle sign, a 64x64 T4 at TBP 3D0, mapped -
 // every 64x64 T4 of the world read back, -40 % pictures; a stray hit costs one read-back, no more).
 std::atomic<u64> g_read_back_any[(1u << 14) / 64];
@@ -609,11 +609,11 @@ void IndexOverrides(Overrides& o) {
     };
     for (const auto& entry : o.images) index(entry.first);
     for (const auto& entry : o.tints) index(entry.first);
-    for (const auto& [name, cells] : o.cells) {
-        const u32 bits = name.bits & 0x3FFFu;
-        g_override_bits[bits / 64] |= 1ull << (bits % 64);
-        g_read_back_any[bits / 64] |= 1ull << (bits % 64);
-    }
+    // Cells as images and tints: pinned ones only at their TBPs. (Until 2026-12-15 a cell's class read back at any
+    // TBP whatever its pin: God of War II's Circle sign, an image pinned at 3D0 since 12-11, became a cell on 12-13
+    // - every 64x64 T8H the fight samples, its targets' alpha, was read back again, ~210 a second at 2.4 ms: 68
+    // pictures a second with the icons on, 103 with the game's own.)
+    for (const auto& entry : o.cells) index(entry.first);
     g_any_override = !o.images.empty() || !o.cells.empty() || !o.tints.empty();
     RefreshActive();
     ++g_generation;
@@ -752,6 +752,14 @@ bool CellsFor(const Name& name, std::vector<Cell>* out) {
 }
 
 void PaintCells(const std::vector<Cell>& cells, std::vector<u32>* pixels, u32 width, u32 height) {
+    float gain = 1.0f;
+    for (const Cell& cell : cells) gain = std::max(gain, cell.gain);
+    if (gain > 1.0f)                    // (Cell::gain: the draw's vertices brighten it again)
+        for (u32& p : *pixels) {
+            u32 out = p & 0xFF000000u;
+            for (int k = 0; k < 24; k += 8) out |= u32(float((p >> k) & 0xFFu) / gain + 0.5f) << k;
+            p = out;
+        }
     for (const Cell& cell : cells)
         for (u32 y = 0; y < cell.h && cell.y + y < height; ++y)
             for (u32 x = 0; x < cell.w && cell.x + x < width; ++x) {

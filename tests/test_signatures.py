@@ -59,6 +59,89 @@ class TestSignatures(unittest.TestCase):
         self.assertTrue(sig([JR_RA, NOP]).startswith("2:"))
 
 
+def program(functions, base):
+    """(database, image, base) of functions laid out one after another from `base`."""
+    words, funcs, at = [], [], base
+    for body in functions:
+        funcs.append({"addr": at, "end": at + 4 * len(body)})
+        words += body
+        at += 4 * len(body)
+    return {"functions": funcs}, image(words), base
+
+
+class TestPortFrom(unittest.TestCase):
+    """A sibling game's addresses found in this one (rule 1.1): the same code relinked elsewhere."""
+
+    @staticmethod
+    def worker(call, high, low):          # a function with a loop-ish middle worth finding by window
+        return [lui(4, high), addiu(4, 4, low), jal(call), lw(2, 4, 8), lw(3, 4, 12), addiu(2, 2, 1),
+                lw(5, 4, 16), lw(6, 4, 20), lw(7, 4, 24), lw(8, 4, 28), lw(9, 4, 32), JR_RA, NOP]
+
+    @staticmethod
+    def other(n):
+        return [lw(2, 4, 4 * n), lw(3, 4, 4 * n + 4), addiu(2, 2, n), JR_RA, NOP, NOP]
+
+    def test_function_by_signature_and_a_middle_address_by_window(self):
+        theirs = program([self.other(1), self.worker(0x00200000, 0x48, 0x10)], 0x00100000)
+        ours = program([self.other(2), self.other(3), self.worker(0x00300000, 0x51, -0x400)], 0x00180000)
+        worker_theirs = theirs[0]["functions"][1]["addr"]
+        worker_ours = ours[0]["functions"][2]["addr"]
+        results = signatures.match_addresses(theirs, ours, [worker_theirs, worker_theirs + 12])
+        self.assertEqual(results[0], (worker_theirs, "function", [worker_ours]))
+        self.assertEqual(results[1], (worker_theirs + 12, "window", [worker_ours + 12]))
+
+    def test_two_copies_are_ambiguous_and_data_is_not_code(self):
+        theirs = program([self.worker(0x00200000, 0x48, 0x10)], 0x00100000)
+        ours = program([self.worker(0x00300000, 0x51, 0), self.worker(0x00300000, 0x52, 4)], 0x00180000)
+        results = signatures.match_addresses(theirs, ours, [0x00100000, 0x00500000])
+        self.assertEqual(len(results[0][2]), 2)
+        self.assertEqual(results[1], (0x00500000, "loose window", []))
+
+    def test_copies_in_both_are_taken_by_rank(self):
+        """Three Timer 2 stores alike but for their lui: the sibling's second is our second."""
+        theirs = program([self.other(1), self.worker(0x00200000, 0x48, 0), self.worker(0x00200000, 0x48, 0x10)],
+                         0x00100000)
+        ours = program([self.worker(0x00300000, 0x51, 0), self.other(2), self.worker(0x00300000, 0x51, 0x10)],
+                       0x00180000)
+        second_theirs = theirs[0]["functions"][2]["addr"]
+        second_ours = ours[0]["functions"][2]["addr"]
+        results = signatures.match_addresses(theirs, ours, [second_theirs, second_theirs + 12])
+        self.assertEqual(results[0], (second_theirs, "function by rank", [second_ours]))
+        self.assertEqual(results[1], (second_theirs + 12, "window by rank", [second_ours + 12]))
+
+    def test_a_known_hot_path_is_found_from_its_recorded_form(self):
+        """Rule 8.2: a form recorded from one game (no file of it kept) finds the function and a loop inside it."""
+        theirs = program([self.other(1), self.worker(0x00200000, 0x48, 0x10)], 0x00100000)
+        ours = program([self.other(2), self.other(3), self.worker(0x00300000, 0x51, -0x400)], 0x00180000)
+        start = theirs[0]["functions"][1]["addr"]
+        whole = {"name": "worker", "forms": [signatures.form_of(theirs, start)]}
+        loop = {"name": "its middle", "forms": [signatures.form_of(theirs, start + 12)]}
+        gone = {"name": "absent", "forms": [{"window_hash": signatures.window_hash(self.other(9)[:6])}]}
+        self.assertNotIn("window", whole["forms"][0])          # no code words kept, only hashes
+        worker_ours = ours[0]["functions"][2]["addr"]
+        found = signatures.find_known(ours, [whole, loop, gone])
+        self.assertEqual([(k, h) for _, k, h in found],
+                         [("function", [worker_ours]), ("window", [worker_ours + 12]), ("not found", [])])
+
+    def test_code_in_no_function_is_found_by_a_loose_window(self):
+        body = self.worker(0x00200000, 0x48, 0x10)
+        theirs = program([self.other(1)], 0x00100000)
+        theirs = (theirs[0], theirs[1] + image(body), theirs[2])          # code after it, in no function
+        ours = program([self.other(2), body], 0x00180000)
+        loose = 0x00100000 + 4 * len(self.other(1))
+        results = signatures.match_addresses(theirs, ours, [loose])
+        self.assertEqual(results[0], (loose, "loose window", [ours[0]["functions"][1]["addr"]]))
+
+    def test_changed_code_is_not_found(self):
+        theirs = program([self.worker(0x00200000, 0x48, 0x10)], 0x00100000)
+        changed = self.worker(0x00300000, 0x48, 0x10)
+        changed[3] = lw(2, 4, 40)                 # a field offset differs: not relocation
+        changed[8] = lw(7, 4, 44)
+        ours = program([changed], 0x00180000)
+        results = signatures.match_addresses(theirs, ours, [0x00100000])
+        self.assertEqual(results[0], (0x00100000, "window", []))
+
+
 class TestLibrary(unittest.TestCase):
     def test_conflicting_names_name_nothing(self):
         library = signatures.Library()

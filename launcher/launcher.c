@@ -4,6 +4,7 @@
 
 #include "game_setup_ui.h"
 #include "sha256.h"
+#include "system_check.h"
 #include "zip_read.h"
 
 #include "libchdr/cdrom.h"
@@ -33,6 +34,16 @@
 #define TRAILER_SIZE 48                     /* magic (8), payload offset (8, LE), release (32, NUL padded) */
 #define WRONG_DISC 3                        /* player_build.py's exit code: not the game's disc */
 #define PACKAGE_INCOMPLETE "The package is incomplete - please download it again."
+/* The system check's needs (CMake PS2_LAUNCHER_NEED_RAM_MB / _DISK_MB; a port with a bigger build sets its own):
+ * RAM: one compiler of the largest translated files (2.5 GB, compile_jobs) and the system. Disk: the build alone -
+ * the unpacked compiler, data\build's sources and objects, the game exe and tools (0.2 GB of them stay; the peak
+ * while building is not measured yet, 3 GB is the allowance) - the disc's own size is added where it is checked. */
+#ifndef PS2_LAUNCHER_NEED_RAM_MB
+#define PS2_LAUNCHER_NEED_RAM_MB 6000
+#endif
+#ifndef PS2_LAUNCHER_NEED_DISK_MB
+#define PS2_LAUNCHER_NEED_DISK_MB 3000
+#endif
 
 typedef struct {
     const PsLauncherConfig *cfg;
@@ -1990,6 +2001,34 @@ int ps_launcher_main(const PsLauncherConfig *cfg, int argc, char **argv)
         goto out;
     }
     SDL_free(stamp_have);
+
+    /* what this PC lacks for the build and the game, all of it named at once and before anything is unpacked (the
+     * maintainer's rule R45; consolidation A.14): AVX2, the Vulkan floor (the game's own rule), RAM, free disk */
+    {
+        PsSystemNeeds needs;
+        static char missing[2048], said[2048], msg[2560];
+        needs.need_ram_mb = PS2_LAUNCHER_NEED_RAM_MB;
+        needs.need_disk_mb = PS2_LAUNCHER_NEED_DISK_MB;
+        /* ...and the disc unpacked into game\ - nearly all of an install (measured 2026-12-14: God of War II 8.0 of
+         * 8.3 GB, ZOE 3.7 of 4.0 GB). An image file: its size; a .chd is compressed - twice its size, an estimate.
+         * A folder chosen (an unpacked disc, a backed-up game): counted as there already. */
+        if (is_file(l.iso)) {
+            const size_t k = strlen(l.iso);
+            Uint64 mb = (Uint64)(file_size(l.iso) / (1024 * 1024));
+            if (k > 4 && !SDL_strcasecmp(l.iso + k - 4, ".chd"))
+                mb *= 2;
+            needs.need_disk_mb += mb;
+        }
+        needs.folder = l.root;
+        if (ps_system_check(&needs, missing, sizeof missing, said, sizeof said)) {
+            lg(&l, "%s", said);
+            snprintf(msg, sizeof msg, "%s cannot be built and played on this PC. It needs:\n\n%s", l.cfg->game, missing);
+            lg(&l, "%s", msg);
+            xr_setup_ui_message(l.ui, 1, msg);
+            goto out;
+        }
+        lg(&l, "%s", said);
+    }
 
     /* the payload */
     {

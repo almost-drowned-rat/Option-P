@@ -68,8 +68,8 @@ public:
     void OnRead(u32 address, ReadHook hook);
     void OnWrite(u32 address, WriteHook hook);
 
-    u8* rdram() { return rdram_.data(); }
-    u8* scratchpad() { return scratchpad_.data(); }
+    u8* rdram() { return rdram_; }
+    u8* scratchpad() { return scratchpad_; }
 
     /* Log every store that touches one of these guest addresses (--watch-write),
        with the value and the function storing it. */
@@ -92,7 +92,11 @@ public:
     std::map<u32, u64> RegisterCounts(bool written) const;
 
 private:
-    std::vector<u8> rdram_, scratchpad_, ee_registers_, vu_memory_, gs_registers_, iop_ram_, bios_;
+    std::vector<u8> ee_registers_, vu_memory_, gs_registers_, iop_ram_, bios_;
+    /* RAM and the scratchpad: the guest window's host view (guest_window.h, PS2RT_HOST_FASTMEM), else these. */
+    std::vector<u8> own_rdram_, own_scratchpad_;
+    u8* rdram_ = nullptr;
+    u8* scratchpad_ = nullptr;
     std::vector<ReadHook> read_hooks_;      /* per register word, both windows */
     std::vector<WriteHook> write_hooks_;
     std::vector<u64> read_counts_, write_counts_;   /* per register word, as the hooks */

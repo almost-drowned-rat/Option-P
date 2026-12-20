@@ -126,10 +126,29 @@ def _search(func, machine, want):
     return found
 
 
+# Times a test maps a missing page and runs again (emu.Machine.FAULT_RETRIES is 16) - while verifying a lifted
+# function, which starts from the seeded memory every time (see verify).
+FAULT_RETRIES = 32
+
+
 def verify(func, machine, library, abi=False) -> str:
-    """'verified', or why not."""
+    """'verified', or why not.
+
+    Every function starts from the same memory: the pages as prepare_test_memory left them. Pages a function's test
+    maps on demand used to stay for the functions after it, so where a function faulted - and in principle whether it
+    could be tested at all - depended on which functions that process had verified before: a partial run (another set,
+    another order) gave one remembered verdict another fault text, and safeguard (c) forced a full run (GoW 1,
+    2026-12-14). Without the pages earlier tests left, a test may need more of its own: FAULT_RETRIES."""
+    start = getattr(machine.memory, "test_start", None)
+    if start is not None:
+        machine.memory.unmap_to(start)
+    retries = machine.FAULT_RETRIES
+    machine.FAULT_RETRIES = max(retries, FAULT_RETRIES)
     mark = machine.memory.page_mark()
-    outcome = _verify(func, machine, library, abi)
+    try:
+        outcome = _verify(func, machine, library, abi)
+    finally:
+        machine.FAULT_RETRIES = retries
     if outcome.startswith("untestable"):
         # Nothing was learnt; nothing it mapped should change what comes after.
         machine.memory.unmap_to(mark)

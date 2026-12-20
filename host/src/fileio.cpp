@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -92,6 +93,10 @@ s32 Read(const std::vector<u8>& data) {
     const u32 first = f.position / kSectorSize, last = (f.position + size + kSectorSize - 1) / kSectorSize;
     std::vector<u8> sectors(std::size_t(last - first) * kSectorSize);
     if (size && !GuestDisc().Read(f.file.lsn + first, last - first, sectors.data())) return -5;
+    static const bool log = std::getenv("PS2HOST_CD_LOG") != nullptr;      // (as cdvd.cpp's EE reads: no drive time here)
+    if (log && size)
+        std::fprintf(stderr, "[ee cdread] blank %llu fileio lsn %u sectors %u ms 0\n", (unsigned long long)GuestFrame(),
+                     unsigned(f.file.lsn + first), unsigned(last - first));
     Memory& m = GuestMemory();
     const u32 skip = f.position - first * kSectorSize;
     if (u8* out = m.Translate(buffer, size); out && size) {

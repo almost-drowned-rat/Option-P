@@ -580,4 +580,17 @@ void Cop2Move(Context& c, u32 word, u32 rt) {
     throw Abort{word, 5};
 }
 
+#if PS2RT_VU_SSE
+/* kMacroNearest's FMACs (lifted.h): the plain form, the operation chosen as it runs; a chain's ops one at a time. */
+void MacroFmacNearest(Context& c, u32 word, bool flags) {
+    const FmacForm f = FmacFormOf(word);
+    if (flags) MacroFmacPlain<true>(c, word, f);
+    else MacroFmacPlain<false>(c, word, f);
+}
+
+void MacroChainNearest(Context& c, const u64* ops, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) MacroFmacNearest(c, u32(ops[i]), ((ops[i] >> 32) & 1) == 0);
+}
+#endif
+
 }  // namespace lifted

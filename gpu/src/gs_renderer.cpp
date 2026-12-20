@@ -48,6 +48,7 @@
 #include "date_vert.h"
 #include "swizzle_comp.h"
 #include "swizzle_image_comp.h"
+#include "swizzle_sampled_comp.h"
 #include "swizzle_depth_comp.h"
 #include "depth_load_frag.h"
 #include "decode_comp.h"
@@ -57,11 +58,23 @@
 #include "shuffle16_comp.h"
 #include "shuffle16_depth_comp.h"
 #include "shuffle16_words_comp.h"
+#include "shuffle16_draw_frag.h"
+#include "shuffle16_depth_draw_frag.h"
+#include "shuffle16_input_draw_frag.h"
+#include "shuffle16_chain_draw_frag.h"
+#include "shuffle16_depth_chain_draw_frag.h"
 #include "convert_comp.h"
+#include "convert_sampled_comp.h"
+#include "shuffle16_sampled_comp.h"
+#include "shuffle16_sampled_words_comp.h"
 #include "zconvert_comp.h"
+#include "zconvert_draw_frag.h"
 #include "zload_frag.h"
 #include "zop_frag.h"
 #include "zop_frag_table.h"
+#include "zop_frag_own.h"
+#include "zop_frag_check.h"
+#include "zop_pair_vert.h"
 #include "zop_table_comp.h"
 #include "softdate_comp.h"
 
@@ -75,14 +88,7 @@ namespace {
    of 256 - ClutRingEntry: its low byte free; gs.vert reads both from this one word). A sprite's S, T at its first
    and last pixels (gs.vert's range) apart (PendingVertices::Range): only a textured draw onto a target drawn larger
    reads them (gs.frag's snap), and only such a batch hands them to the GPU (Flush). */
-struct PackedVertex {
-    float x, y;
-    std::uint8_t r, g, b, a;
-    float s, t, q;
-    std::uint32_t z;
-    std::uint32_t fog_clut;
-};
-static_assert(sizeof(PackedVertex) == 32, "gs.vert's vertex: 32 bytes");
+// (PackedVertex itself: gs_renderer.h, since the GS's thread writes a run's triangles in it - step S2.)
 struct VertexRange {
     float v[4];
 };
@@ -210,11 +216,180 @@ struct Image {
     VkImageUsageFlags usage = 0;                 /* as made (MakeImage) */
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkDescriptorSet sampled = VK_NULL_HANDLE;   /* a target read by the DATE setup pass */
+    VkDescriptorSet sampled_linear = VK_NULL_HANDLE;    /* ...by a draw through the GPU's bilinear filter (FAST) */
     VkDescriptorSet storage = VK_NULL_HANDLE;   /* a target as the swizzle's storage image */
     VkDescriptorSet words_storage = VK_NULL_HANDLE;     /* ...its `words` view as one (shuffle16's WORDS build) */
     VkImageView depth_view = VK_NULL_HANDLE;    /* a depth buffer's depth alone, to sample */
     VkDescriptorSet depth_sampled = VK_NULL_HANDLE;     /* ...for the swizzle */
+    /* A target as a shuffle draw's source (ShuffleSourceSet): sampled, and sampled in the feedback-loop layout while
+       it is that draw's own colour attachment. */
+    VkDescriptorSet shuffle_read = VK_NULL_HANDLE, shuffle_loop = VK_NULL_HANDLE;
+    /* ...and as its own input attachment (InputSet, PS2HOST_GPU_TARGET_USAGE=input; from input_pool_). */
+    VkDescriptorSet shuffle_input = VK_NULL_HANDLE;
+    /* When something was last recorded that writes into it, or it was made (Wrote): what the display's present reuse
+       tells a held picture by (DisplayedSerial). */
+    std::uint64_t written = 0;
+    /* THE ZERO SHUFFLES (PS2HOST_GPU_ZERO_SHUFFLES): image pixels [zero_x0, zero_x1) x [zero_y0, zero_y1) hold 0 in
+       every bit - a batch drawing 0 over them (FlushOne's ZeroRect) - while `written` is still zero_serial (nothing
+       recorded into the image since; 0: not known). Kept across a shuffle that leaves them as they are. */
+    std::uint64_t zero_serial = 0;
+    std::uint32_t zero_x0 = 0, zero_y0 = 0, zero_x1 = 0, zero_y1 = 0;
+    /* ZOP PAIR (PointwiseDepth): a depth image's number, new (DepthTouched) whenever something may have written its
+       depth - made, or anything but a draw that writes no depth readied to write (Transition), a draw writing depth or
+       with a destination alpha test (FlushOne). Unchanged: its depth is as it was. */
+    std::uint64_t depth_seq = 0;
 };
+
+/* Image::depth_seq's numbers: counted across every image, from 1. */
+std::atomic<std::uint64_t> g_depth_seqs{0};
+inline void DepthTouched(Image& t) { t.depth_seq = g_depth_seqs.fetch_add(1, std::memory_order_relaxed) + 1; }
+/* FlushOne's draws: their depth image readied without a new number (the batch's own state gives it one). */
+thread_local bool g_depth_quiet = false;
+
+/* Image::written's numbers: counted across every image (one number is never two images'), from 1 (0: not known). */
+std::atomic<std::uint64_t> g_image_writes{0};
+
+/* An image written into (or made): a number of its own. Called wherever a target's image is written - and, more
+   often than needed, where one may be: a mark too many only costs a present's reuse, one too few would show a held
+   picture's post result over a changed picture. */
+inline void Wrote(Image& t) { t.written = g_image_writes.fetch_add(1, std::memory_order_relaxed) + 1; }
+
+/* THE ZERO SHUFFLES (ZeroShuffles): the image pixels a batch surely sets to 0 in every bit, into r (x0, y0, x1, y1,
+   ends exclusive) - where its state writes 0 and nothing else (CT32, FBMSK 0, every vertex's colour 0, no texture,
+   blend, fog, alpha test, destination alpha test, a depth test only ALWAYS: no pixel changed or dropped) and its
+   triangles are axis-aligned rectangles (each two triangles: a rectangle's corners, its halves along one diagonal)
+   that do not overlap and fill their bounding box - which then covers every pixel centre the box does. The box at the
+   scale (gs.vert: GS x at image x (x + 0.5) * scale), an image pixel in from each edge (the raster's rounding at an
+   edge left to it), within the batch's scissor (FlushOne's, at its image edges) and the image. False otherwise. */
+bool ZeroRect(const GsDrawState& s, const PackedVertex* v, std::size_t count, const Image& t,
+              std::uint32_t depth_height, std::uint32_t r[4]) {
+    if (s.psm != 0x00u || s.fbmsk != 0u || s.textured || s.blend || s.fog || s.date ||
+        (s.alpha_test && s.atst != 1u) || (s.depth && s.ztst != 1u) || count < 6 || count % 6 != 0 ||
+        count > 6 * 64)
+        return false;
+    for (std::size_t i = 0; i < count; ++i)
+        if (v[i].r | v[i].g | v[i].b | v[i].a) return false;
+    struct Rect { double x0, y0, x1, y1; };
+    Rect rects[64];
+    const std::size_t n = count / 6;
+    double area = 0;
+    for (std::size_t q = 0; q < n; ++q) {
+        const PackedVertex* p = v + 6 * q;
+        float xa = p[0].x, xb = p[0].x, ya = p[0].y, yb = p[0].y;
+        for (int k = 1; k < 6; ++k) {
+            xa = std::min(xa, p[k].x), xb = std::max(xb, p[k].x);
+            ya = std::min(ya, p[k].y), yb = std::max(yb, p[k].y);
+        }
+        if (!(xa < xb && ya < yb)) return false;
+        int missing[2];
+        for (int tri = 0; tri < 2; ++tri) {
+            unsigned corners = 0;
+            for (int k = 0; k < 3; ++k) {
+                const PackedVertex& c = p[3 * tri + k];
+                if ((c.x != xa && c.x != xb) || (c.y != ya && c.y != yb)) return false;
+                corners |= 1u << ((c.x == xb ? 1 : 0) | (c.y == yb ? 2 : 0));
+            }
+            if (corners == 0x7u) missing[tri] = 3;
+            else if (corners == 0xBu) missing[tri] = 2;
+            else if (corners == 0xDu) missing[tri] = 1;
+            else if (corners == 0xEu) missing[tri] = 0;
+            else return false;              // (two vertices on one corner)
+        }
+        if ((missing[0] ^ missing[1]) != 3) return false;      // (not the two halves along one diagonal)
+        rects[q] = {xa, ya, xb, yb};
+        area += (double(xb) - xa) * (double(yb) - ya);
+    }
+    Rect box = rects[0];
+    for (std::size_t q = 1; q < n; ++q) {
+        box.x0 = std::min(box.x0, rects[q].x0), box.y0 = std::min(box.y0, rects[q].y0);
+        box.x1 = std::max(box.x1, rects[q].x1), box.y1 = std::max(box.y1, rects[q].y1);
+        for (std::size_t o = 0; o < q; ++o)
+            if (rects[q].x0 < rects[o].x1 && rects[o].x0 < rects[q].x1 && rects[q].y0 < rects[o].y1 &&
+                rects[o].y0 < rects[q].y1)
+                return false;               // (overlapping: the areas would not say the box is filled)
+    }
+    if (area != (box.x1 - box.x0) * (box.y1 - box.y0)) return false;
+    // The box's image pixels: centre i + 0.5 within [(x0 + 0.5) k, (x1 + 0.5) k) - an image pixel in each way.
+    const double kx = double(t.scale.x) / kScaleOne, ky = double(t.scale.y) / kScaleOne;
+    const double ix0 = std::ceil((box.x0 + 0.5) * kx - 0.5) + 1, ix1 = std::ceil((box.x1 + 0.5) * kx - 0.5) - 1;
+    const double iy0 = std::ceil((box.y0 + 0.5) * ky - 0.5) + 1, iy1 = std::ceil((box.y1 + 0.5) * ky - 0.5) - 1;
+    // The scissor, as FlushOne sets it.
+    const std::int32_t sx0 = std::max(0, s.scissor_x0), sy0 = std::max(0, s.scissor_y0);
+    const std::int32_t sx1 = std::min(std::int32_t(t.width) - 1, s.scissor_x1);
+    const std::int32_t sy1 = std::min(std::int32_t(std::min(t.height, depth_height)) - 1, s.scissor_y1);
+    if (sx1 < sx0 || sy1 < sy0) return false;
+    const double ex0 = t.EdgeX(std::uint32_t(sx0)), ex1 = t.EdgeX(std::uint32_t(sx1 + 1));
+    const double ey0 = t.EdgeY(std::uint32_t(sy0)), ey1 = t.EdgeY(std::uint32_t(sy1 + 1));
+    // (And inside the viewport - FlushOne's, the GS's pixels at exactly the scale - by an image pixel: a fractional
+    // scale's image ends within a GS pixel, past which nothing is drawn.)
+    const double vx1 = std::floor(double(t.width) * kx) - 1, vy1 = std::floor(double(t.height) * ky) - 1;
+    const double x0 = std::max({ix0, ex0, 0.0}), x1 = std::min({ix1, ex1, vx1, double(t.pw())});
+    const double y0 = std::max({iy0, ey0, 0.0}), y1 = std::min({iy1, ey1, vy1, double(t.ph())});
+    if (!(x0 < x1 && y0 < y1)) return false;
+    r[0] = std::uint32_t(x0), r[1] = std::uint32_t(y0), r[2] = std::uint32_t(x1), r[3] = std::uint32_t(y1);
+    return true;
+}
+
+/* THE OWN PIXEL (FlushOne's feedback copies): whether a batch textured from its own target samples, at every image
+   pixel it draws, that image pixel itself. The rule, from gs.frag's nearest Sample: with u = x + c over the batch (the
+   texture coordinate one texel a GS pixel, c the same at every vertex; v = y + c' alike), image pixel i of GS pixel X
+   (X = ScaleBack(i)) takes texel floor(X + c) = X for c in [0, 1), and inside that texel's image pixels the one under
+   the coordinate, floor(i + 0.5 + k (c - 0.5)) clamped to the texel's - i itself for every i and every scale k up to
+   16 where |c - 0.5| <= 1/64. So: nearest (no bilinear), REPEAT or CLAMP with every texel inside TW x TH and the
+   image (no wrap, no clamp acting), q the same at every vertex, and that c both ways. Out: c. */
+bool OwnPixelTexture(const GsDrawState& s, const PackedVertex* v, std::size_t count, const Image& t, float c[2]) {
+    if (!s.textured || !s.texture_target || s.bilinear || s.wms > 1u || s.wmt > 1u || s.tw == 0u || s.th == 0u ||
+        count < 3)
+        return false;
+    const float q = v[0].q;
+    if (!(q != 0.0f)) return false;
+    float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+    for (std::size_t i = 0; i < count; ++i) {
+        if (v[i].q != q) return false;
+        const float u = v[i].s / q * float(s.tw), w = v[i].t / q * float(s.th);
+        const float cu = u - v[i].x, cv = w - v[i].y;
+        if (i == 0) c[0] = cu, c[1] = cv;
+        if (std::fabs(cu - c[0]) > 1.0f / 1024 || std::fabs(cv - c[1]) > 1.0f / 1024) return false;
+        lo[0] = std::min(lo[0], u), hi[0] = std::max(hi[0], u);
+        lo[1] = std::min(lo[1], w), hi[1] = std::max(hi[1], w);
+    }
+    if (std::fabs(c[0] - 0.5f) > 1.0f / 64 || std::fabs(c[1] - 0.5f) > 1.0f / 64) return false;
+    return lo[0] >= 0.0f && lo[1] >= 0.0f && hi[0] <= float(std::min(s.tw, t.width)) &&
+           hi[1] <= float(std::min(s.th, t.height));
+}
+
+/* Whether no image pixel is drawn twice by a batch - so that reading the target in place gives each fragment the pixel
+   as the batch began, as the copy does: its triangles' bounding boxes pairwise apart, or (a rectangle's two halves,
+   six vertices on four corners) its rectangles apart. Up to 256 boxes; more: not known (false). */
+bool DrawnOnce(const PackedVertex* v, std::size_t count) {
+    if (count < 3) return false;
+    struct Box { float x0, y0, x1, y1; };
+    std::vector<Box> boxes;
+    const bool rects = count % 6 == 0;
+    const std::size_t step = rects ? 6 : 3;
+    if (count / step > 256) return false;
+    boxes.reserve(count / step);
+    for (std::size_t i = 0; i + step <= count; i += step) {
+        Box b{v[i].x, v[i].y, v[i].x, v[i].y};
+        for (std::size_t k = 1; k < step; ++k) {
+            b.x0 = std::min(b.x0, v[i + k].x), b.y0 = std::min(b.y0, v[i + k].y);
+            b.x1 = std::max(b.x1, v[i + k].x), b.y1 = std::max(b.y1, v[i + k].y);
+        }
+        if (rects) {
+            // (Six vertices on the box's four corners alone - else two triangles of their own, as boxes.)
+            for (std::size_t k = 0; k < 6; ++k)
+                if ((v[i + k].x != b.x0 && v[i + k].x != b.x1) || (v[i + k].y != b.y0 && v[i + k].y != b.y1))
+                    return false;
+        }
+        boxes.push_back(b);
+    }
+    for (std::size_t a = 0; a < boxes.size(); ++a)
+        for (std::size_t b = 0; b < a; ++b)
+            if (boxes[a].x0 < boxes[b].x1 && boxes[b].x0 < boxes[a].x1 && boxes[a].y0 < boxes[b].y1 &&
+                boxes[b].y0 < boxes[a].y1)
+                return false;
+    return true;
+}
 
 // Depth with stencil: the stencil carries the destination alpha test.
 /* PS2HOST_GPU_WHATIF_D32=1 (diagnosis only - WRONG pictures where DATE tests): depth buffers D32_SFLOAT without the
@@ -262,12 +437,200 @@ std::uint64_t g_transitions_same = 0;
 std::uint64_t g_vertices = 0, g_state_calls = 0, g_pipeline_binds = 0, g_set_binds = 0;
 // Shuffle triplets done as one swap (FuseShuffles; PS2HOST_GPU_COUNT's line).
 std::uint64_t g_shuffles_fused = 0;
+/* THE SHUFFLE DRAWS (PS2HOST_GPU_SHUFFLE_DRAWS): the shuffles recorded as a draw, and those by a compute pass by why
+   (the profile's "shuffles:" line, GpuProfileReport): kShuffleKinds' order. SetShuffleDrawsForTests' mode (-1: the
+   environment's) - the renderer tests run one shuffle both ways in one process. */
+enum ShuffleComputeWhy { kShOff, kShKind, kShMask, kShSelf, kShNoPipeline, kShWhys };
+std::uint64_t g_shuffles_drawn = 0, g_shuffles_computed[kShWhys] = {};
+std::atomic<int> g_shuffle_draws_test{-1};
+int ShuffleDraws() {
+    const int test = g_shuffle_draws_test.load(std::memory_order_relaxed);
+    return test >= 0 ? test : ShuffleDrawsEnv();
+}
+/* The shuffle draws that read their own target, by how (the "shuffles:" line): the feedback loop, an input
+   attachment, a snapshot of the rectangle (PS2HOST_GPU_TARGET_USAGE) - and the snapshots' pixels copied. */
+enum SelfRead { kSelfLoop, kSelfInput, kSelfSnapshot, kSelfReads };
+std::uint64_t g_self_reads[kSelfReads] = {}, g_snapshot_px = 0;
+/* The shuffle draws by way (COUNT's "shuffle draws" part): a move, a move from the depth's same pixel, a whole swap -
+   how many, and the image pixels drawn. */
+enum DrawnWay { kDrawnMove, kDrawnDepthMove, kDrawnSwap, kDrawnWays };
+std::uint64_t g_drawn_way[kDrawnWays] = {}, g_drawn_way_px[kDrawnWays] = {};
+/* THE ZERO SHUFFLES (PS2HOST_GPU_ZERO_SHUFFLES, P 2026-12-15; COUNT's "zero shuffles" part): God of War II clears its
+   picture to 0 (16 sprites, colour 0, FBMSK 0, no texture or blend) and then moves G into A within it (the comb's
+   first move) and swaps its words' halves (the fused triplet) - on pixels that are all 0, which both leave 0: two
+   whole-picture passes a frame that change nothing but the picture's border (ScaleMid(0) image pixels each way, which
+   no sprite from 0 covers upscaled). A self move or whole swap drawn over pixels known to be 0 (Image::zero_*) that
+   writes 0 for a 0 source (TEXA, FBA: ZeroKeeps) is drawn only over what lies outside them - the strips - or not at
+   all. The same bytes: inside, the draw would write what is there; outside, it is drawn as before.
+   PS2HOST_GPU_ZERO_SHUFFLES=0: every shuffle over its whole rectangle, as before. Counted: zero batches recognised,
+   shuffles left out whole, cut to strips, the image pixels not drawn, and why a self shuffle was not cut (no zero
+   batch since the image was made, written since, no overlap, TEXA / FBA). */
+std::atomic<int> g_zero_shuffles_test{-1};      // (SetZeroShufflesForTests: -1 the environment's)
+bool ZeroShuffles() {
+    const int test = g_zero_shuffles_test.load(std::memory_order_relaxed);
+    if (test >= 0) return test != 0;
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_ZERO_SHUFFLES");
+        // (Not under the what-ifs: their batches may be left out or drawn otherwise - diagnosis only.)
+        return !(e && *e == '0') && std::getenv("PS2HOST_GPU_WHATIF") == nullptr;
+    }();
+    return on;
+}
+/* THE 1:1 COPY ADDRESS (P 2026-12-18; PS2HOST_GPU_COPY11=0: off): a batch of sprites copying a target texel for texel at
+   the same whole scale reads, in gs.frag's GS-exact way, the image pixel itself clamped to the sprite's range at the
+   scale - Copy11Batch finds such a batch (every primitive, the ranges as the neighbours left them), p.textured bit 1
+   tells gs.frag (Copy11Texel: no derivatives, ScaleBack or GS-texel clamp). Exact only where all of it holds: whole
+   scales 2x-5x equal both ways and equal to the target's, nearest, no mip, no replacement, CLAMP both ways, the GS's
+   snap and copy on (kFine, kSnap, blend_ops bit 20 clear, no hardware sampler), Q = 1, whole GS ends, S = X + 0.5 and
+   T = Y + 0.5 in texels exactly at every vertex, the range's lower bound the sprite's start or half a texel in, its
+   upper bound the sprite's end - or half a texel short of it only at the target's outer edge (an isolated sprite's
+   inner end there differs: 5x, column 160 reads 156 the GS-exact way, 157 by the image pixel), and the upper bound
+   inside TEX0's and the image's pixels. Anything else: the GS-exact way. (1-D model of both ways, widths 1-512 at every
+   start, 2x-5x: 0 apart in 5,841,968; 2.8125x 24 apart - fractional scales stay out. God of War II's PSMT8H alpha pass
+   at 5x: 0.62 -> 0.32 ms in RenderDoc, the same bytes.) Counted (g_copy11). */
+std::atomic<int> g_copy11_test{-1};             // (SetCopy11ForTests: -1 the environment's)
+std::uint64_t g_copy11 = 0;
+// 0 off, 1 on; 2 (the renderer tests' counter check only - WRONG pictures): every batch whose state qualifies, its
+// vertices not looked at.
+int Copy11Mode() {
+    const int test = g_copy11_test.load(std::memory_order_relaxed);
+    if (test >= 0) return test;
+    static const int on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_COPY11");
+        return e && *e == '0' ? 0 : 1;
+    }();
+    return on;
+}
+// Whether the batch's every primitive meets THE 1:1 COPY ADDRESS's terms (above), its parameters as gs.frag gets them
+// (after the target sampler's and FAST's choices) and the ranges as the neighbours left them; the target's size in GS
+// pixels and its scale. Cheap tests first: the vertices only for a batch whose state qualifies.
+bool Copy11Batch(const FragmentParams& p, PendingVertices& pending, std::uint32_t target_w, std::uint32_t target_h,
+                 const GsScale& target_scale, bool geometry) {
+    if (!p.textured || (Features(p) & (32u | 64u)) != (32u | 64u)) return false;     // kFine and kSnap
+    if (((p.blend_ops >> 17) & 1u) || ((p.blend_ops >> 20) & 1u)) return false;     // the GPU's sampler; no copy
+    if (p.bilinear != 0u || (p.tex_format & 0x100u) || p.wms != 1u || p.wmt != 1u) return false;
+    const std::uint32_t qx = p.scale & 0xFFFFu, qy = p.scale >> 16;
+    if (qx != qy || qx % kScaleOne || qx < 2 * kScaleOne || qx > 5 * kScaleOne) return false;
+    if (target_scale.x != qx || target_scale.y != qy) return false;
+    const std::uint32_t img_w = p.image_size & 0xFFFFu, img_h = p.image_size >> 16;
+    const std::uint32_t tw = p.tw ? p.tw : img_w, th = p.tw ? p.th : img_h;       // gs.frag's TextureSize
+    if (!tw || !th || !img_w || !img_h) return false;
+    const double k = double(qx / kScaleOne);
+    const double last[2] = {double(std::min(ScaleSize(tw, qx), img_w)) - 1.0,
+                            double(std::min(ScaleSize(th, qy), img_h)) - 1.0};
+    const double edge[2] = {double(target_w), double(target_h)}, size[2] = {double(tw), double(th)};
+    const std::size_t n = pending.size();
+    if (n < 3 || n % 3) return false;
+    if (!geometry) return true;
+    const PackedVertex* v = pending.data();
+    for (std::size_t i = 0; i < n; i += 3) {
+        double a[2] = {1e30, 1e30}, b[2] = {-1e30, -1e30};
+        const float* r = pending.Range(i);                  // flat: the provoking (first) vertex's
+        for (std::size_t j = i; j < i + 3; ++j) {
+            const PackedVertex& u = v[j];
+            if (u.q != 1.0f || u.x != std::floor(u.x) || u.y != std::floor(u.y)) return false;
+            if (double(u.s) * size[0] != double(u.x) + 0.5 || double(u.t) * size[1] != double(u.y) + 0.5) return false;
+            const float* rj = pending.Range(j);
+            if (rj[0] != r[0] || rj[1] != r[1] || rj[2] != r[2] || rj[3] != r[3]) return false;
+            a[0] = std::min(a[0], double(u.x)), b[0] = std::max(b[0], double(u.x));
+            a[1] = std::min(a[1], double(u.y)), b[1] = std::max(b[1], double(u.y));
+        }
+        for (int ax = 0; ax < 2; ++ax) {
+            const double lo = double(std::min(r[ax], r[ax + 2])) * size[ax];
+            const double hi = double(std::max(r[ax], r[ax + 2])) * size[ax];
+            if (a[ax] < 0.0 || b[ax] > edge[ax] || b[ax] <= a[ax]) return false;
+            if (lo != a[ax] && lo != a[ax] + 0.5) return false;
+            if (hi != b[ax] && !(hi == b[ax] - 0.5 && b[ax] == edge[ax])) return false;
+            if (std::floor(hi * k) > last[ax]) return false;
+        }
+    }
+    return true;
+}
+// PointwiseDepth's ping-pongs on part of the image with the other rows drawn in the pass, not copied (COUNT).
+std::uint64_t g_zop_rows_in_pass = 0;
+std::atomic<int> g_zop_rows_test{-1};           // (SetZopRowsInPassForTests: -1 the environment's)
+// PointwiseDepth's passes with each pixel from its own (ZOP_OWN), and the tests' switch (SetZopOwnForTests).
+std::uint64_t g_zop_own = 0;
+std::atomic<int> g_zop_own_test{-1};
+// ...the second inversions of a pair drawn over the strips alone (ZOP PAIR), and the tests' switch (SetZopPairForTests).
+std::uint64_t g_zop_pair = 0;
+std::uint64_t g_zop_pair_checks = 0;            // (the first inversions checked, each a flag slot's)
+std::atomic<int> g_zop_pair_test{-1};
+void* g_zop_flags_mapped = nullptr;             // (ZopPairFlagForTests: the flags, and the last checked pair's slot)
+std::uint32_t g_zop_last_slot = 0;
+std::atomic<bool> g_depth_read_full_test{false};   // (SetDepthReadFullForTests)
+// ALPHA ZERO SKIP (VulkanGsRenderer::VoidBound): triangles collapsed in the uploaded copy, and the tests' switch.
+std::uint64_t g_alpha_zero = 0;
+std::atomic<int> g_alpha_zero_test{-1};
+// BLACK ADD SKIP (VulkanGsRenderer::BlackDrawn): triangles collapsed in the uploaded copy, and the tests' switch.
+std::uint64_t g_black_add = 0;
+std::atomic<int> g_black_add_test{-1};
+// BLACK ALPHA SKIP (VulkanGsRenderer::BlackAlphaDrawn): triangles noted, those collapsed, and the tests' switch.
+std::uint64_t g_black_alpha_noted = 0, g_black_alpha = 0;
+std::atomic<int> g_black_alpha_test{-1};
+// THE OWN PIXEL: feedback copies by what their batch reads (FlushOne's own_kind) - how many, and the image pixels.
+std::uint64_t g_fb_by_read[4] = {}, g_fb_by_read_px[4] = {};
+/* THE SHUFFLE IN THE PASS (P 2026-12-15; PCSX2 keeps its render pass open across such a draw - ideas only, no code):
+   PS2HOST_GPU_SHUFFLE_IN_PASS - 1 (unset): the draws' passes into a target with the input-attachment usage in the
+   local-read layout (the layout the self-reading shuffle draw reads it in - no layout change before and after each),
+   and a self move / whole swap into the target the draws' pass is open on drawn inside that pass (a by-region barrier,
+   not the pass's end and a pass of its own and the draws' pass begun again: on a tiler two loads and stores of the
+   colour, depth and stencil); 2: the layout alone; 0: as before. (SetShuffleInPassForTests: -1 the environment's.) */
+std::atomic<int> g_in_pass_test{-1};
+int ShuffleInPass() {
+    static const int env = [] {
+        const char* e = std::getenv("PS2HOST_GPU_SHUFFLE_IN_PASS");
+        return !e || !*e ? 1 : *e == '0' ? 0 : *e == '2' ? 2 : 1;
+    }();
+    const int test = g_in_pass_test.load(std::memory_order_relaxed);
+    return test >= 0 ? test : env;
+}
+// The shuffles drawn in the draws' pass; and why not, of the self ones through an input attachment: no pass open on
+// the target, its layout not the local-read one, the rectangle outside the pass's render area, no pipeline (COUNT).
+enum InPassWhyNot { kInPassNoPass, kInPassLayout, kInPassArea, kInPassPipeline, kInPassWhys };
+std::uint64_t g_in_pass = 0, g_in_pass_not[kInPassWhys] = {};
+/* THE SHUFFLE CHAINS (P 2026-12-15, G21; RecordShuffle, RecordChain): PS2HOST_GPU_SHUFFLE_CHAIN - 1 (unset) on, 0 off.
+   (SetShuffleChainForTests: -1 the environment's.) Counted: chains drawn, the shuffles in them, with a depth step, in
+   the draws' pass, the image pixels one draw covers instead of several; chains not drawn (no pipeline or set). */
+std::atomic<int> g_chain_test{-1};
+bool ShuffleChain() {
+    static const bool env = [] {
+        const char* e = std::getenv("PS2HOST_GPU_SHUFFLE_CHAIN");
+        return !(e && *e == '0');
+    }();
+    const int test = g_chain_test.load(std::memory_order_relaxed);
+    return test >= 0 ? test != 0 : env;
+}
+enum ChainWhyNot { kChainNoDraw, kChainWhys };
+std::uint64_t g_chains = 0, g_chain_steps = 0, g_chain_depth = 0, g_chain_in_pass = 0, g_chain_saved_px = 0,
+              g_chain_not[kChainWhys] = {};
+enum ZeroWhyNot { kZeroNever, kZeroWritten, kZeroApart, kZeroTexa, kZeroWhys };
+std::uint64_t g_zero_batches = 0, g_zero_skipped = 0, g_zero_cut = 0, g_zero_saved_px = 0, g_zero_why_not[kZeroWhys] = {};
+/* PS2HOST_GPU_ZERO_LOG=1 (diagnosis): the first 40 self shuffles not cut, why - and for "written since", the first
+   batch that wrote the image after its zero batch (its state), to see what else could keep the pixels known. */
+bool ZeroLog() {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_ZERO_LOG");
+        return e && *e == '1';
+    }();
+    return on;
+}
+/* PS2HOST_GPU_TARGET_USAGE's choice (TargetUsageEnv); SetTargetUsageForTests' (-2: the environment's) - the renderer
+   tests make targets each way in one process. */
+std::atomic<int> g_target_usage_test{-2};
+int TargetUsage() {
+    const int test = g_target_usage_test.load(std::memory_order_relaxed);
+    return test >= -1 ? test : TargetUsageEnv();
+}
 std::uint64_t g_pixels[3] = {};     // image pixels drawn: all, textured, filtered from memory in the shader (COUNT)
 std::mutex g_pixels_lock;
 // Whole-image passes (COUNT): Z16 shuffles, 16-bit shuffles, view conversions, depth to colour, colour to depth -
 // how many, and the image pixels each visits.
 std::uint64_t g_compute[5] = {}, g_compute_px[5] = {};
 std::map<std::uint32_t, std::uint64_t> g_pixels_by;     // ... by FBP << 12 | PSM << 6 | sprite 5 | blended 4 | size
+// ... and with PS2HOST_GPU_COUNT=2 by kind (FlushOne's key: those bits, then textured 21, from a target 22, its FBP
+// 23-31, depth tested 32, written 33, may discard 34, additive 35, DATE 36) - the pixels, and the batches.
+std::map<std::uint64_t, std::uint64_t> g_pixels_by_kind, g_batches_by_kind;
 std::uint64_t g_partial_decodes = 0, g_partial_texels = 0;     // GsTextureDecode::part_* kept the image
 // Why each pass ended (RendererCounters): a draw's destination alpha test,
 // its copy of its own target, a source to make readable, another target,
@@ -323,6 +686,7 @@ std::atomic<std::uint32_t> g_soft_date{[] {
     return PackSoftDate(std::uint32_t(fbp), std::uint32_t(std::min(radius, 255ul)), std::uint32_t(std::min(multiply, 128ul)));
 }()};
 std::atomic<int> g_texture_filtering{0};        // SetTextureFiltering: 0 ACCURATE, 1 FAST
+std::uint64_t g_target_sampled = 0;            // batches reading a target through the sampler (FAST)
 std::uint64_t g_hw_filtered = 0;                // batches the sampler filtered (FAST; PS2HOST_GPU_COUNT)
 /* TEXTURE FILTERING FAST's samplers, after samplers_' 8 in Texture::sets: linear, the anisotropy (1, 2, 4, 8, 16:
    the level) and CLAMP's two modes (REPEAT / CLAMP each way) - kHwSampler + level * 4 + (clamp_s << 1 | clamp_t). */
@@ -378,6 +742,38 @@ bool WhatIfNoStorage() {
     }();
     return none;
 }
+/* PS2HOST_GPU_WHATIF_NOSTORAGE=2 (diagnosis only - WRONG pictures): the same passes left out, the targets STILL
+   storage images - the two apart: what the passes cost, and what the usage bit alone costs the draws. */
+bool WhatIfNoPasses() {
+    static const bool none = [] {
+        const char* e = std::getenv("PS2HOST_GPU_WHATIF_NOSTORAGE");
+        return e && *e == '2';
+    }();
+    return none;
+}
+
+/* PS2HOST_GPU_TARGET_STORAGE (P 2026-12-15): 1 - every colour target is a storage image as well, as before; 0 (the
+   default) - the upscaled ones are not (TargetFor): a draw into a storage image cost ~17 % more (God of War II at 5x:
+   ~2.85 ms of a 19.55 ms picture for the usage bit alone; PCSX2's targets are plain colour attachments). The native
+   ones keep it (the 64-wide comb scratch, widths of 320 and less: cheap to draw into). A compute pass that needs a
+   storage-less target as a storage image runs on a twin (TwinIn / TwinOut). SetTargetStorageForTests' value (-1: the
+   environment's) - the renderer tests run the same passes both ways in one process. */
+std::atomic<int> g_target_storage_test{-1};
+bool TargetStorage() {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_TARGET_STORAGE");
+        return e && *e == '1';
+    }();
+    const int test = g_target_storage_test.load(std::memory_order_relaxed);
+    return test >= 0 ? test != 0 : on;
+}
+/* THE TWINS: compute passes run on a storage twin of a storage-less target, by site (the profile's "twins:" line), and
+   the image pixels copied into and out of twins at each site. The 16-bit shuffles' twins also by way (ShuffleTag's:
+   1-7), by why the draw was not taken (ShuffleComputeWhy) and whether the target was its own source - and the
+   sources put on a twin of their own (the SAMPLED_SOURCE builds not made) - so a run's line says which shuffle it is. */
+enum TwinSite { kTwinSwizzleIn, kTwinShuffle, kTwinShuffle16, kTwinConvert, kTwinZConvert, kTwinToMemory, kTwinSites };
+std::uint64_t g_twins[kTwinSites] = {}, g_twin_px[kTwinSites] = {};
+std::uint64_t g_twin16[8][kShWhys][2] = {}, g_twin16_sources = 0;
 
 /* PS2HOST_GPU_WHATIF_SYNC=1 (diagnosis only - WRONG pictures, races): every barrier that changes no layout left
    out - the full ones (MemoryBarrier), those after transfers and compute (BuffersWrittenBarrier, the same-layout
@@ -394,6 +790,13 @@ bool WhatIfSync() {
 
 void Transition(VkCommandBuffer cmd, Image& t, VkImageLayout to, VkAccessFlags dst_access,
                 VkPipelineStageFlags dst_stage) {
+    // Made ready to be drawn or copied into: written next (besides the writers' own marks - a writer missed there
+    // is caught here when it goes through a layout only a write takes; GENERAL is read as well, not marked).
+    if (to == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) Wrote(t);
+    // (A depth image readied for anything but reading: its depth may change - ZOP PAIR's number.)
+    if ((t.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && !g_depth_quiet && to != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
+        to != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && to != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        DepthTouched(t);
     if (t.layout == to && (WhatIfSync() || !(to == VK_IMAGE_LAYOUT_GENERAL && GeneralTargets()))) return;
     ++g_transitions;
     if (t.layout == to) ++g_transitions_same;
@@ -857,6 +1260,8 @@ public:
         // under DrawTop's what-ifs (their statics there).
         const bool quick_off = Is("PS2HOST_GPU_QUICK", '0') || Set("PS2HOST_GPU_WHATIF_SKIP_ADDITIVE") ||
                                Set("PS2HOST_GPU_NOOP_ADDITIVE") || Set("PS2HOST_GPU_WHATIF_SKIP_PASS");
+        const bool span_quick_off = Is("PS2HOST_GPU_SPAN_QUICK", '0');      // DrawQuickMany takes none
+        const bool cpu_stats = Set("PS2HOST_GPU_CPU_STATS");                // FlushOne timed, the spans counted (Kick)
     };
     const Env env_{};
     /* DrawTriangles: the alpha test's fold (DrawTop), then the primitive (DrawCore). `same_input`: the state's bytes
@@ -866,6 +1271,57 @@ public:
        its vertices to the batch being filled - checked first, without a side effect, false where it would do
        anything more (then DrawTop's way); the same effects as theirs where true. */
     bool DrawQuick(const GsDrawState& state, const GsVertex* vertices, std::size_t count);
+    // DrawQuick's effects for a primitive it takes (DrawCore's, in its order): `cs` DrawCore's state, the snap's
+    // answer DrawQuick's.
+    // (`void_bound`: VoidBound of the primitive's own call's state - ALPHA ZERO SKIP.)
+    void QuickEmit(const GsDrawState& cs, const GsVertex* vertices, std::size_t count, bool snap_now, bool snap_later,
+                   int void_bound);
+    /* DrawQuick for a span's triangles (three vertices each), as far as it takes them one after another: what does
+       not depend on the triangle checked once, the rest a triangle at a time in one loop. Returns how many it took
+       (each exactly as DrawQuick would have); the next one, if any, is one DrawQuick declines.
+       PS2HOST_GPU_SPAN_QUICK=0: none (every triangle through DrawTrianglesSame, as RunAdd's). */
+    std::size_t DrawQuickMany(const GsDrawState& state, const GsVertex* vertices, std::size_t triangles);
+    void DrawTrianglesSpan(const GsDrawState& state, const GsVertex* vertices, std::size_t triangles,
+                           bool first_same) override {
+        std::size_t i = 0;
+        if (!first_same && triangles) DrawTriangles(state, vertices, 3), i = 1;
+        while (i < triangles) {
+            const std::size_t took = DrawQuickMany(state, vertices + 3 * i, triangles - i);
+            span_quick_ += took;
+            i += took;
+            if (i < triangles) DrawTrianglesSame(state, vertices + 3 * i, 3), ++i, ++span_slow_;
+        }
+    }
+    /* A packed span (GsRenderer::RunPackedBegin, step S2): PackedQuickMany takes ALL of `triangles` into the batch
+       at once - one copy, no work a triangle but what the state asks (a flat-shaded triangle's colours, a
+       palettized texture's CLUT word) - where DrawQuickMany would have taken every one of them unpacked, with the
+       same effects; else none (0), and the span's next triangle goes unpacked through DrawTrianglesSame, as all of
+       them do with PS2HOST_GPU_SPAN_QUICK=0. `whole_box`: the vertices' box if the caller has it, else nullptr. */
+    std::size_t PackedQuickMany(const GsDrawState& state, const PackedVertex* vertices, std::size_t triangles,
+                                int fold, const float* whole_box);
+    void DrawPackedSpan(const GsDrawState& state, const PackedVertex* vertices, std::size_t triangles, int fold,
+                        const float* box, bool first_same) override {
+        std::size_t i = 0;
+        const auto slow = [&](bool same) {
+            const PackedVertex* p = vertices + 3 * i;
+            const GsVertex v[3] = {GsUnpack(p[0]), GsUnpack(p[1]), GsUnpack(p[2])};
+            if (same) DrawTrianglesSame(state, v, 3);
+            else DrawTriangles(state, v, 3);
+            ++i;
+        };
+        if (!first_same && triangles) slow(false);
+        while (i < triangles) {
+            const std::size_t took = PackedQuickMany(state, vertices + 3 * i, triangles - i, fold, i ? nullptr : box);
+            packed_quick_ += took;
+            i += took;
+            if (i < triangles) slow(true), ++packed_slow_;
+        }
+    }
+    std::uint64_t packed_quick_ = 0, packed_slow_ = 0;      // (PS2HOST_GPU_CPU_STATS, with the spans')
+    // (PS2HOST_GPU_CPU_STATS: a span's triangles taken by DrawQuickMany, and those it left to DrawTrianglesSame;
+    // FlushOne's calls, time and vertices. Said every 600 frames by Kick.)
+    std::uint64_t span_quick_ = 0, span_slow_ = 0;
+    std::uint64_t flush_ns_ = 0, flush_count_ = 0, flush_vertices_ = 0;
     // DrawTop's alpha-test fold of a primitive (0 none, 1 all passing, 2 all failing), without its effects.
     int FoldOf(const GsDrawState& state, const GsVertex* vertices, std::size_t count) const;
     void DrawCore(const GsDrawState& state, const GsVertex* vertices, std::size_t count, bool same_input);
@@ -887,6 +1343,18 @@ public:
         static const bool submit_only = std::getenv("PS2HOST_GPU_KICK_SUBMIT_ONLY") != nullptr;
         if (submit_only) return;
         ++frame_;
+        if (env_.cpu_stats && frame_ % 600 == 0) {
+            std::fprintf(stderr,
+                         "[gpu cpu] last 600 frames, a frame: FlushOne %.1f calls, %.3f ms (%.1f us each), %.0f "
+                         "vertices; span triangles the quick way %.0f, the rest %.0f; packed span triangles copied "
+                         "whole %.0f, the rest %.0f\n",
+                         double(flush_count_) / 600.0, double(flush_ns_) / 600e6,
+                         flush_count_ ? double(flush_ns_) / 1e3 / double(flush_count_) : 0.0,
+                         double(flush_vertices_) / 600.0, double(span_quick_) / 600.0, double(span_slow_) / 600.0,
+                         double(packed_quick_) / 600.0, double(packed_slow_) / 600.0);
+            flush_ns_ = flush_count_ = flush_vertices_ = span_quick_ = span_slow_ = 0;
+            packed_quick_ = packed_slow_ = 0;
+        }
         EvictReplacements();
         SavePipelineCache();
     }
@@ -907,8 +1375,13 @@ public:
         *layout = int(t.layout);
         *width = t.pw();
         *height = t.ph();
+        // Its serial after the Kick (every batch drawn into it recorded, each marking it).
+        displayed_serial_.store(t.written, std::memory_order_relaxed);
         return true;
     }
+    std::uint64_t DisplayedSerial() const override { return displayed_serial_.load(std::memory_order_relaxed); }
+    // DisplayTarget's image's Image::written (atomic: a threaded caller's GS thread may read it after a drain).
+    std::atomic<std::uint64_t> displayed_serial_{0};
     bool ReadDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::vector<std::uint32_t>* z) override;
     GsScale Scale() const override { return scale_; }
     void SetScale(GsScale scale) override;
@@ -1005,6 +1478,7 @@ private:
     void DateSetup(VkCommandBuffer cmd, Image& target, Image& depth, std::uint32_t datm);
     /* A target's descriptor for sampling it. */
     VkDescriptorSet SampledSet(Image& image);
+    VkDescriptorSet SampledLinearSet(Image& image);
     /* Copies of the target being drawn, when it is also the texture: one a
        size, kept (one image resized in turn - the race alternates targets of
        several sizes - waited for the GPU each time: 32 s of a race script). */
@@ -1018,12 +1492,56 @@ private:
        picture before them - a fainter blur). */
     bool drawn_any_ = false;
     bool batch_snap_ = false;       // a primitive of the batch may need gs.frag's snap (kSnap; DrawTriangles)
+    bool batch_copy_ = false;       // ...and one of them may be a copy (else gs.frag skips its copy test, blend_ops bit 20)
     // The batch's triangles (pending_'s vertices first to end) whose snap test waits for FlushOne (SnapAnyFour).
     struct SnapRun {
         std::uint32_t first, end;
         float tw, th;
     };
     std::vector<SnapRun> snap_runs_;
+    /* ALPHA ZERO SKIP (P 2026-12-18; PS2HOST_GPU_ALPHA_ZERO_SKIP=0: off): the batch's triangles (pending_'s vertices
+       first to end) shown to change nothing - every pixel's As = floor(At * Av / 128) = 0 under (Cs - Cd) * As + Cd
+       with alpha, depth and stencil unwritten: RGB = Cd. Decided a primitive at a time when it joins the batch, from
+       its own call's texture alpha bound (VoidBound - not the batch's first: the bound is no part of the batch's
+       state, CLUTs differ within one); FlushOne collapses each one's three positions onto its first in the copy it
+       uploads only - pending_ itself, and every answer read from it (the snap, the box, the copy tests), as before. */
+    struct VoidRun {
+        std::uint32_t first, end;
+        std::uint32_t kind;         // 0 ALPHA ZERO SKIP, 1 BLACK ADD SKIP (each its own count)
+    };
+    std::vector<VoidRun> void_runs_;
+    int void_bound_ = -1;           // DrawTop's call's bound for DrawCore (VoidBound; -1 none)
+    int VoidBound(const GsDrawState& call) const;
+    static bool VoidDrawn(const GsDrawState& drawn);
+    void NoteVoid(std::size_t first, std::size_t count, int bound);
+    /* BLACK ADD SKIP (P 2026-12-18; PS2HOST_GPU_BLACK_ADD_SKIP=0: off) - a rule of its own beside ALPHA ZERO SKIP, on
+       the same runs: under Cs * As + Cd (ALPHA 0x48) with MODULATE, a triangle whose three vertices' RGB are all 0
+       (as stored, after a flat triangle's copy) has Cs = floor(T * 0 / 128) = 0 at every pixel - RGB = Cd for any
+       alpha; nothing else written (BlackDrawn). No texture alpha bound needed. */
+    static bool BlackDrawn(const GsDrawState& drawn);
+    void NoteBlack(std::size_t first, std::size_t count, std::uint32_t kind = 1);
+    /* BLACK ALPHA SKIP (P 2026-12-18; PS2HOST_GPU_BLACK_ALPHA_SKIP=0: off): the same black triangles under Cs * As + Cd
+       with the target's alpha written (FRAME's mask 0 - BlackAlphaDrawn; void_runs_ kind 2): RGB = Cd, and only the
+       alpha changes - which God of War II writes again over the whole picture from its depth buffer (a 16-bit shuffle
+       from the depth, alpha alone) before anything reads it. A batch made of them alone is drawn as it is and noted
+       (alpha_dead_: its target, the recording, its uploaded vertices, its scissor); the depth's alpha draw
+       (RecordShuffle16) collapses them in that upload - still the open recording's, not handed to the GPU - when it
+       writes that alpha, and that alone, at every pixel of the batch's scissor with nothing between them that may
+       have read it: no recording ended (the same recording_id, open), no Record but those that read no target
+       (UnsafeRecords: safe_records_ counts TextureFromMemory, ClutFromMemory, UploadReplacement, MemoryWrite), no
+       batch reading a target as a texture, and none on the same target reading its alpha (DATE, the blend's Ad, a
+       shader blend or feedback copy). Anything else drops the note: the batch stays drawn. */
+    static bool BlackAlphaDrawn(const GsDrawState& drawn);
+    struct AlphaDead {
+        VkImage image;
+        std::uint64_t recording, unsafe;
+        PackedVertex* up;
+        std::uint32_t count;
+        std::uint32_t x0, y0, x1, y1;       // GS pixels, ends exclusive
+    };
+    std::vector<AlphaDead> alpha_dead_;
+    std::uint64_t safe_records_ = 0;
+    std::uint64_t UnsafeRecords() const { return g_.records() - safe_records_; }
     int drawn_x0_ = 0, drawn_y0_ = 0, drawn_x1_ = 0, drawn_y1_ = 0;     /* pixels, inclusive */
     /* The two-pass triangles the batch drew (GS coordinates) and their boxes (M4, 2026-11-13). A two-pass
        primitive must start a batch of its own only where it overlaps one of them: 63 % of ZOE's two-pass breaks
@@ -1225,6 +1743,8 @@ private:
     }
     Image* open_target_ = nullptr;
     Image* open_depth_ = nullptr;
+    VkRect2D open_area_{};                                          // the open pass's render area
+    VkImageLayout open_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;         // ... and its colour attachment's layout
     void EndPass(VkCommandBuffer cmd, PassEnd why = kEndOther) {
         if (!open_target_) return;
         ++g_pass_ends[why];
@@ -1306,7 +1826,9 @@ private:
         PendingVertices pending;
         bool drawn_any = false;
         bool snap = false;
+        bool copy = false;
         std::vector<SnapRun> snap_runs;
+        std::vector<VoidRun> void_runs;
         int drawn_x0 = 0, drawn_y0 = 0, drawn_x1 = 0, drawn_y1 = 0;
         TriSet tris;
         std::vector<SpriteSpan> sprites;
@@ -1504,6 +2026,30 @@ private:
     VkDescriptorSet StorageSet(Image& image);
     VkDescriptorSet WordsStorageSet(Image& image);
     void SwizzleImage(VkCommandBuffer cmd, const SwizzleParams& params, Image& image);
+    /* THE TWINS (PS2HOST_GPU_TARGET_STORAGE=0): a colour target made without STORAGE that a compute pass needs as a
+       storage image - the pass runs on a twin instead: a scratch RGBA8 storage image of the target's pixel size
+       (MakeImage's: its R32_UINT view as well), kept by (pixel width, height, slot) - slot 0 a pass's target, 1 its
+       source - and dropped with the targets (SetScale). TwinIn: the twin, with `copy` (the pixels the pass may read
+       or leave unwritten; empty: none) copied in from the target; TwinOut: the pass's pixels copied back into the
+       target. NeedsTwin: a target without STORAGE (not WhatIfNoStorage's, whose passes are left out). */
+    std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, Image> twins_;
+    static bool NeedsTwin(const Image& t) {
+        return (t.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(t.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+               !WhatIfNoStorage();
+    }
+    Image* Twin(const Image& like, std::uint32_t slot);
+    /* A shuffle draw's snapshot of its own target (no feedback loop or input attachment usage on it): an image of
+       `like`'s pixel size, SAMPLED and TRANSFER only (twins_' slot 2); null if it cannot be made. */
+    Image* Snapshot(const Image& like);
+    Image* TwinIn(VkCommandBuffer cmd, Image& t, const VkRect2D& copy, int site, std::uint32_t slot);
+    void TwinOut(VkCommandBuffer cmd, Image& twin, Image& t, const VkRect2D& region, int site);
+    /* Colour to memory from a storage-less target (swizzle.comp's IMAGE_SAMPLED): the target sampled as set 1
+       (ShuffleSourceSet's set, SHADER_READ_ONLY_OPTIMAL; swizzle_depth_layout_), no twin. Specialised as
+       swizzle_image_specialised_'s to-memory ones (kSpecialisedFormats' index, scale - 1). None: the twin. */
+    VkShaderModule swizzle_sampled_ = VK_NULL_HANDLE;
+    VkPipeline swizzle_sampled_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline swizzle_sampled_specialised_[4][4] = {};
+    void MakeSwizzleSampled();
     /* Depth buffers: to memory sampled (the swizzle's DEPTH_IMAGE), back drawn
        (depth_load.frag) - no copy through a linear buffer either way. */
     VkShaderModule swizzle_depth_ = VK_NULL_HANDLE, depth_load_vert_ = VK_NULL_HANDLE,
@@ -1534,6 +2080,11 @@ private:
     // the RGBA8 build. PS2HOST_GPU_SHUFFLE_WORDS=0: not made (to compare).
     VkShaderModule shuffle16_words_ = VK_NULL_HANDLE;
     VkPipeline shuffle16_words_pipeline_ = VK_NULL_HANDLE;
+    // Its SAMPLED_SOURCE builds (P 2026-12-15, PS2HOST_GPU_TARGET_STORAGE=0): a source that is no storage image sampled
+    // as set 1 (ShuffleSourceSet's, shuffle16_sampled_layout_) - RGBA8 and WORDS targets. None: the source's twin.
+    VkShaderModule shuffle16_sampled_ = VK_NULL_HANDLE, shuffle16_sampled_words_ = VK_NULL_HANDLE;
+    VkPipelineLayout shuffle16_sampled_layout_ = VK_NULL_HANDLE;
+    VkPipeline shuffle16_sampled_pipeline_ = VK_NULL_HANDLE, shuffle16_sampled_words_pipeline_ = VK_NULL_HANDLE;
     /* shuffle16.comp's GS pixels' table (its set 2): two entries a GS pixel of the visit, kShuffleTableW x
        kShuffleTableH, made at the first 16-bit shuffle. */
     static constexpr std::uint32_t kShuffleTableW = 2048, kShuffleTableH = 1024;
@@ -1562,12 +2113,59 @@ private:
     void FuseShuffles(std::vector<QueuedShuffle>& list);
     void RecordOneShuffle(const QueuedShuffle& q);
     void RecordShuffle();
-    void RecordShuffle16(const GsShuffle& s, std::int32_t run, std::int32_t period, bool swap = false);
+    /* THE SHUFFLE CHAINS (PS2HOST_GPU_SHUFFLE_CHAIN): a 16-bit shuffle that would be drawn as a move within its target
+       or a whole swap through the input attachment, or as a move from the depth buffer into a target with that usage
+       - what its draw would be (RecordShuffle16 with `plan`: worked out, nothing recorded, nothing counted). */
+    struct ChainStep {
+        bool ok = false;
+        Image* t = nullptr;
+        Image* src = nullptr;               // (the depth buffer of a depth step)
+        bool depth = false, swap = false;
+        Shuffle16Params params{};
+        std::uint32_t mask = 0;             // the bytes written (R .. A)
+        std::uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;   // the draw's image pixels
+        int zero_state = -1;                // THE ZERO SHUFFLES' state of the target as it was planned
+        bool keeps = false;                 // a 0 word written as 0 (THE ZERO SHUFFLES' keeps)
+        std::uint32_t way = 0, fbp = 0, img = 0;        // (the profile's tag)
+    };
+    void RecordShuffle16(const GsShuffle& s, std::int32_t run, std::int32_t period, bool swap = false,
+                         ChainStep* plan = nullptr);
+    bool RecordChain(const std::vector<ChainStep>& steps);
+    VkPipeline ChainPipeline(bool depth, std::uint32_t mask, bool in_pass);
+    VkShaderModule shuffle_chain_frag_ = VK_NULL_HANDLE, shuffle_depth_chain_frag_ = VK_NULL_HANDLE;
+    VkPipelineLayout shuffle_depth_chain_layout_ = VK_NULL_HANDLE;
+    /* THE SHUFFLE DRAWS (PS2HOST_GPU_SHUFFLE_DRAWS, P 2026-12-15): a 16-bit shuffle's move or whole swap as one
+       fragment draw into the target (shuffle16.comp built as a fragment shader) - the target a colour attachment, the
+       channels written by the pipeline's write mask. Set 0 the source sampled (a colour image, or the depth buffer);
+       the depth build's set 1 local memory (swizzle_set_). Pipelines made at their first use, by key (depth << 5 |
+       feedback loop << 4 | write mask). None made: the compute pass. */
+    VkShaderModule shuffle_draw_frag_ = VK_NULL_HANDLE, shuffle_depth_draw_frag_ = VK_NULL_HANDLE;
+    VkPipelineLayout shuffle_draw_layout_ = VK_NULL_HANDLE, shuffle_depth_draw_layout_ = VK_NULL_HANDLE;
+    std::map<std::uint32_t, VkPipeline> shuffle_draw_pipelines_;
+    VkPipeline ShuffleDrawPipeline(bool depth, bool loop, std::uint32_t mask);
+    VkPipeline FullImageDrawPipeline(VkShaderModule frag, VkPipelineLayout layout, std::uint32_t mask, bool loop,
+                                     bool with_depth = false);
+    VkDescriptorSet ShuffleSourceSet(Image& image, bool loop);
+    /* The target its own source read as an input attachment (PS2HOST_GPU_TARGET_USAGE=input, g_local_read):
+       shuffle16.comp's FRAGMENT INPUT_SELF build, set 0 one input attachment (input_set_layout_, its sets from
+       input_pool_), the pipelines in shuffle_draw_pipelines_ by key 64 | write mask. None: a snapshot. */
+    VkShaderModule shuffle_input_frag_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout input_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool input_pool_ = VK_NULL_HANDLE;
+    VkPipelineLayout shuffle_input_layout_ = VK_NULL_HANDLE;
+    VkPipeline InputDrawPipeline(std::uint32_t mask, bool in_pass = false);
+    VkDescriptorSet InputSet(Image& image);
+    void MakeShuffleDraws();
     /* ConvertTarget (convert.comp): the target brought up to date as storage (set 0), the view it comes from
        (set 1). None if it did not build: from memory then. */
     VkShaderModule convert_ = VK_NULL_HANDLE;
     VkPipelineLayout convert_layout_ = VK_NULL_HANDLE;
     VkPipeline convert_pipeline_ = VK_NULL_HANDLE;
+    // Its SAMPLED_SOURCE build (P 2026-12-15): a source that is no storage image sampled as set 1 (ShuffleSourceSet's).
+    // None: the source's twin.
+    VkShaderModule convert_sampled_ = VK_NULL_HANDLE;
+    VkPipelineLayout convert_sampled_layout_ = VK_NULL_HANDLE;
+    VkPipeline convert_sampled_pipeline_ = VK_NULL_HANDLE;
     void MakeConvertPipeline();
     /* A depth buffer read as a colour target and back at the internal resolution: ConvertDepthToTarget
        (zconvert.comp: the target as storage, set 0; the depth buffer sampled, set 1) and ConvertTargetToDepth
@@ -1575,6 +2173,12 @@ private:
     VkShaderModule zconvert_ = VK_NULL_HANDLE, zload_frag_ = VK_NULL_HANDLE;
     VkPipelineLayout zconvert_layout_ = VK_NULL_HANDLE, zload_layout_ = VK_NULL_HANDLE;
     VkPipeline zconvert_pipeline_ = VK_NULL_HANDLE, zload_pipeline_ = VK_NULL_HANDLE;
+    /* ...into a target that is no storage image (PS2HOST_GPU_TARGET_STORAGE=0): zconvert.comp's FRAGMENT build drawn
+       into it (FullImageDrawPipeline), the depth buffer sampled as set 0; pipelines by write mask - [0] RGB (Z24: the
+       top byte the target's own), [1] RGBA (Z32). None: the compute pass on a twin. */
+    VkShaderModule zconvert_draw_frag_ = VK_NULL_HANDLE;
+    VkPipelineLayout zconvert_draw_layout_ = VK_NULL_HANDLE;
+    VkPipeline zconvert_draw_pipelines_[2] = {};
     /* PointwiseDepth: zop.frag drawn into the depth buffer, its depth before sampled from a copy (zop_copies_, one
        for each depth image's key). */
     VkShaderModule zop_frag_ = VK_NULL_HANDLE;
@@ -1587,6 +2191,43 @@ private:
     VkShaderModule zop_frag_table_ = VK_NULL_HANDLE, zop_table_comp_ = VK_NULL_HANDLE;
     VkPipelineLayout zop_table_layout_ = VK_NULL_HANDLE, zop_table_comp_layout_ = VK_NULL_HANDLE;
     VkPipeline zop_table_pipeline_ = VK_NULL_HANDLE, zop_table_comp_pipeline_ = VK_NULL_HANDLE;
+    /* ...and each pixel from its own (zop.frag's ZOP_OWN): an integer scale over whole pages of rows, where the
+       table's every entry is the pixel's own - its read was a third of the pass (RenderDoc 12-17, God of War II's
+       inverts at 5x: 0.33 / 0.43 ms with it, 0.21 / 0.29 without = a plain depth copy's). PS2HOST_GPU_ZOP_OWN=0: the
+       table always. */
+    VkShaderModule zop_frag_own_ = VK_NULL_HANDLE;
+    VkPipeline zop_own_pipeline_ = VK_NULL_HANDLE;
+    /* ZOP PAIR (P 2026-12-18): God of War II inverts its Z24 depth buffer (Cs - Cd, Cs FFFFFF) and back with only
+       depth tests between - the second draws the whole image again into the image the first read, which still holds
+       the depth before. With ZOP OWN, nothing written into either image between them (Image::depth_seq) and the same
+       operation, the second keeps that image's contents (LOAD) and draws zop.frag over the strips OwnAxis moves alone
+       (zop_pair.vert) - the pixels on their own come back as they were, where the 24 bits the pass keeps give their
+       D32 bits back: the first pass checks that (zop.frag's ZOP_CHECK) into the pair's flag (zop_flags_, a slot a
+       pair), and with it set the second draws the whole image as before - decided on the GPU, no read back.
+       Needs fragmentStoresAndAtomics. PS2HOST_GPU_ZOP_PAIR=0: the whole image always. */
+    static constexpr std::uint32_t kZopPairSlots = 64;
+    VkShaderModule zop_frag_check_ = VK_NULL_HANDLE, zop_pair_vert_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout zop_flags_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool zop_flags_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet zop_flags_set_ = VK_NULL_HANDLE;
+    VkBuffer zop_flags_ = VK_NULL_HANDLE;
+    VkDeviceMemory zop_flags_memory_ = VK_NULL_HANDLE;
+    VkPipelineLayout zop_pair_layout_ = VK_NULL_HANDLE;
+    VkPipeline zop_check_pipeline_ = VK_NULL_HANDLE, zop_pair_pipeline_ = VK_NULL_HANDLE;
+    // A depth buffer's first inversion, checked: its images (the one drawn, the one before), their numbers, the operation.
+    struct ZopPair {
+        bool armed = false;
+        VkImage inv = VK_NULL_HANDLE, orig = VK_NULL_HANDLE;
+        std::uint64_t inv_seq = 0, orig_seq = 0;
+        std::uint32_t first_row = 0, rows = 0, ops = 0, cs = 0, fbw = 0, pw = 0, ph = 0, slot = 0;
+        std::uint64_t check = 0;    // (its check's number: the slot still its own while zop_slot_check_ holds it)
+        GsScale scale;
+    };
+    std::map<Key, ZopPair> zop_pairs_;
+    std::uint32_t zop_pair_next_ = 0;
+    // The check that took each slot last (g_zop_pair_checks; a slot goes round to the next check: an older pair's
+    // flag is then gone).
+    std::uint64_t zop_slot_check_[kZopPairSlots] = {};
     /* SOFT DATE's count of passing taps a pixel over the target's copy (softdate.comp), a count image (R8_UINT) a feedback copy's size - its `sampled` the draw's set 2 (the copy, the count). */
     VkShaderModule softdate_comp_ = VK_NULL_HANDLE;
     VkPipelineLayout softdate_layout_ = VK_NULL_HANDLE;
@@ -1596,6 +2237,9 @@ private:
     VkDescriptorSet SoftDateSet(Image& copy, Image& counts);
     std::map<Key, Image> zop_tables_;
     bool CanPointwiseDepth() const override { return zop_pipeline_ != VK_NULL_HANDLE && !WhatIfD32(); }
+    bool CanClearDepth() const override { return true; }
+    void ClearDepthRects(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t count,
+                         const std::uint32_t* rects) override;
     void PointwiseDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t first_row,
                         std::uint32_t rows, std::uint32_t ops, std::uint32_t cs) override;
     void MakeZConvertPipelines();
@@ -1765,6 +2409,8 @@ bool VulkanGsRenderer::Buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkBu
 
 bool VulkanGsRenderer::MakeImage(Image& t, std::uint32_t width, std::uint32_t height, VkImageUsageFlags usage,
                                  VkFormat format, GsScale scale, std::uint32_t levels) {
+    Wrote(t);                       // new contents (a handle of an image let go can come back for this one)
+    DepthTouched(t);
     t.width = width;
     t.height = height;
     t.scale = GsScale{std::max(kScaleOne, scale.x), std::max(kScaleOne, scale.y)};
@@ -1836,6 +2482,31 @@ bool VulkanGsRenderer::ImageMemory(const VkMemoryRequirements& req, std::uint32_
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = type;
+        /* PS2HOST_GPU_DEDICATED (P 2026-12-15, diagnosis): a large image's memory (an upscaled target, a depth
+           buffer) is its own allocation but not named as the image's dedicated one - a driver that prefers that
+           (render targets, to keep them compressed) may place or compress it otherwise, and runs that differ by
+           how memory happened to be placed could be one source of two-valued measurements. =1: the allocation
+           named as the image's (VkMemoryDedicatedAllocateInfo), to compare. Set at all (0 or 1): the first 24
+           large images said, with the driver's wish (prefers / requires dedicated). */
+        static const char* const dedicated_env = std::getenv("PS2HOST_GPU_DEDICATED");
+        static const bool dedicated = dedicated_env && *dedicated_env == '1';
+        VkMemoryDedicatedAllocateInfo named{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        named.image = t.image;
+        if (dedicated && t.image) mai.pNext = &named;
+        static int said = 0;
+        if (dedicated_env && t.image && said < 24) {
+            ++said;
+            VkImageMemoryRequirementsInfo2 info{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+            info.image = t.image;
+            VkMemoryDedicatedRequirements wish{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+            VkMemoryRequirements2 req2{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+            req2.pNext = &wish;
+            vkGetImageMemoryRequirements2(g_.device, &info, &req2);
+            std::fprintf(stderr, "[gpu] large image %ux%u usage %X: %.1f MB, driver prefers dedicated %u, requires %u; "
+                         "allocated %s\n", t.pw(), t.ph(), unsigned(t.usage), double(req.size) / 1048576.0,
+                         unsigned(wish.prefersDedicatedAllocation), unsigned(wish.requiresDedicatedAllocation),
+                         dedicated ? "as dedicated" : "on its own, not named dedicated");
+        }
         t.piece_class = 0;
         t.offset = 0;
         return vkAllocateMemory(g_.device, &mai, nullptr, &t.memory) == VK_SUCCESS;
@@ -1880,6 +2551,19 @@ bool VulkanGsRenderer::Init(std::string* error) {
     std::fprintf(stderr, "[gpu] blending: %s (%s)\n",
                  dynamic_blend_ ? "dynamic state (VK_EXT_extended_dynamic_state3)" : "in each pipeline",
                  g_dynamic_blend_why.load());
+    // Which way the shuffle draws read their own target (PS2HOST_GPU_TARGET_USAGE; unset: the best the device has).
+    {
+        const int choice = TargetUsageEnv();
+        const bool input = g_local_read && (choice == kUsageInput || choice == kUsageDefault);
+        const bool loop = !input && g_feedback_loop && ShuffleDrawsEnv() == 1 &&
+                          (choice == kUsageDefault || choice == kUsageLoop);
+        std::fprintf(stderr, "[gpu] target usage: %s%s (PS2HOST_GPU_TARGET_USAGE %s)\n",
+                     input  ? "input attachment (dynamic rendering local read)"
+                     : loop ? "feedback loop (attachment feedback loop layout)"
+                            : "plain (self-reading shuffle draws from snapshots)",
+                     choice == kUsageStorage || TargetStorage() ? ", STORAGE" : "",
+                     choice == kUsageDefault ? "unset" : "set");
+    }
     OpenPipelineCache();
     {
         VkPhysicalDeviceProperties properties;
@@ -2164,7 +2848,9 @@ bool VulkanGsRenderer::InitMemory(std::string* error) {
         if (error) *error = "the depth buffer shaders did not load";
         return false;
     }
+    MakeSwizzleSampled();
     MakeShufflePipeline();
+    MakeShuffleDraws();
     MakeConvertPipeline();
     {
         VkShaderModuleCreateInfo pi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -2289,6 +2975,33 @@ void VulkanGsRenderer::MakeShufflePipeline() {
                 shuffle16_words_pipeline_ = VK_NULL_HANDLE;
         }
     }
+    // The SAMPLED_SOURCE builds (a storage-less source): set 1 one sampled image (depth_set_layout_'s binding).
+    if (shuffle16_pipeline_ && depth_set_layout_) {
+        const VkDescriptorSetLayout layoutss[3] = {image_set_layout_, depth_set_layout_, image_set_layout_};
+        VkPipelineLayoutCreateInfo lcis = lci16;
+        lcis.pSetLayouts = layoutss;
+        if (vkCreatePipelineLayout(g_.device, &lcis, nullptr, &shuffle16_sampled_layout_) != VK_SUCCESS)
+            shuffle16_sampled_layout_ = VK_NULL_HANDLE;
+        auto make = [&](const std::uint32_t* code, std::size_t bytes, VkShaderModule& module, VkPipeline& pipeline) {
+            VkShaderModuleCreateInfo cis{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            cis.codeSize = bytes;
+            cis.pCode = code;
+            if (!shuffle16_sampled_layout_ || vkCreateShaderModule(g_.device, &cis, nullptr, &module) != VK_SUCCESS) {
+                module = VK_NULL_HANDLE;
+                return;
+            }
+            VkComputePipelineCreateInfo cpis = cpi16;
+            cpis.stage.module = module;
+            cpis.layout = shuffle16_sampled_layout_;
+            if (vkCreateComputePipelines(g_.device, cache_, 1, &cpis, nullptr, &pipeline) != VK_SUCCESS)
+                pipeline = VK_NULL_HANDLE;
+        };
+        make(spirv_shuffle16_sampled_comp, spv_bytes_shuffle16_sampled_comp, shuffle16_sampled_,
+             shuffle16_sampled_pipeline_);
+        if (shuffle16_words_pipeline_)
+            make(spirv_shuffle16_sampled_words_comp, spv_bytes_shuffle16_sampled_words_comp, shuffle16_sampled_words_,
+                 shuffle16_sampled_words_pipeline_);
+    }
     // The same from a depth buffer (src_kind 3, shuffle16.comp's DEPTH_SOURCE): set 1 the depth sampled, set 3 local
     // memory (a Z24 word's top byte).
     VkShaderModuleCreateInfo ciz{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -2306,6 +3019,206 @@ void VulkanGsRenderer::MakeShufflePipeline() {
     cpiz.layout = shuffle16_depth_layout_;
     if (vkCreateComputePipelines(g_.device, cache_, 1, &cpiz, nullptr, &shuffle16_depth_pipeline_) != VK_SUCCESS)
         shuffle16_depth_pipeline_ = VK_NULL_HANDLE;
+}
+
+/* THE SHUFFLE DRAWS' modules and layouts (their pipelines at first use, ShuffleDrawPipeline). PS2HOST_GPU_SHUFFLE_DRAWS
+   0: none made. (After MakeDepthPipelines: depth_set_layout_ and the full-image triangle's vertex shader.) */
+void VulkanGsRenderer::MakeShuffleDraws() {
+    if (ShuffleDrawsEnv() == 0 || !depth_set_layout_ || !swizzle_set_layout_ || !depth_load_vert_) return;
+    auto module = [&](const std::uint32_t* code, std::size_t bytes) {
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = bytes;
+        ci.pCode = code;
+        VkShaderModule m = VK_NULL_HANDLE;
+        return vkCreateShaderModule(g_.device, &ci, nullptr, &m) == VK_SUCCESS ? m : VK_NULL_HANDLE;
+    };
+    shuffle_draw_frag_ = module(spirv_shuffle16_draw_frag, spv_bytes_shuffle16_draw_frag);
+    shuffle_depth_draw_frag_ = module(spirv_shuffle16_depth_draw_frag, spv_bytes_shuffle16_depth_draw_frag);
+    const VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Shuffle16Params)};
+    const VkDescriptorSetLayout layouts[2] = {depth_set_layout_, swizzle_set_layout_};
+    VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    lci.setLayoutCount = 1;
+    lci.pSetLayouts = layouts;
+    lci.pushConstantRangeCount = 1;
+    lci.pPushConstantRanges = &push;
+    if (shuffle_draw_frag_ && vkCreatePipelineLayout(g_.device, &lci, nullptr, &shuffle_draw_layout_) != VK_SUCCESS)
+        shuffle_draw_layout_ = VK_NULL_HANDLE;
+    lci.setLayoutCount = 2;
+    if (shuffle_depth_draw_frag_ &&
+        vkCreatePipelineLayout(g_.device, &lci, nullptr, &shuffle_depth_draw_layout_) != VK_SUCCESS)
+        shuffle_depth_draw_layout_ = VK_NULL_HANDLE;
+    // The target its own source as an input attachment (PS2HOST_GPU_TARGET_USAGE=input), where the device has
+    // dynamic rendering local read: one input attachment in set 0, the same push constants.
+    if (!g_local_read) return;
+    shuffle_input_frag_ = module(spirv_shuffle16_input_draw_frag, spv_bytes_shuffle16_input_draw_frag);
+    const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                               nullptr};
+    VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    sli.bindingCount = 1;
+    sli.pBindings = &binding;
+    if (vkCreateDescriptorSetLayout(g_.device, &sli, nullptr, &input_set_layout_) != VK_SUCCESS) {
+        input_set_layout_ = VK_NULL_HANDLE;
+        return;
+    }
+    // (A set a target: far fewer targets than this at once; freed with the target, SetScale's drop.)
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1024};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    dpi.maxSets = 1024;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &size;
+    if (vkCreateDescriptorPool(g_.device, &dpi, nullptr, &input_pool_) != VK_SUCCESS) {
+        input_pool_ = VK_NULL_HANDLE;
+        return;
+    }
+    lci.setLayoutCount = 1;
+    lci.pSetLayouts = &input_set_layout_;
+    if (shuffle_input_frag_ && vkCreatePipelineLayout(g_.device, &lci, nullptr, &shuffle_input_layout_) != VK_SUCCESS)
+        shuffle_input_layout_ = VK_NULL_HANDLE;
+    // THE SHUFFLE CHAINS (RecordChain): the self chain on shuffle_input_layout_; the chain with a depth step on the
+    // depth draw's sets (the depth sampled, memory) and the target's input attachment as set 2.
+    shuffle_chain_frag_ = module(spirv_shuffle16_chain_draw_frag, spv_bytes_shuffle16_chain_draw_frag);
+    shuffle_depth_chain_frag_ = module(spirv_shuffle16_depth_chain_draw_frag, spv_bytes_shuffle16_depth_chain_draw_frag);
+    const VkDescriptorSetLayout chain_layouts[3] = {depth_set_layout_, swizzle_set_layout_, input_set_layout_};
+    lci.setLayoutCount = 3;
+    lci.pSetLayouts = chain_layouts;
+    if (shuffle_depth_chain_frag_ &&
+        vkCreatePipelineLayout(g_.device, &lci, nullptr, &shuffle_depth_chain_layout_) != VK_SUCCESS)
+        shuffle_depth_chain_layout_ = VK_NULL_HANDLE;
+}
+
+/* A shuffle draw's pipeline: one triangle over the image (date.vert), the fragment shader from a colour image or the
+   depth buffer, no blending, the colour write mask `mask` (bit 0 R .. bit 3 A), RGBA8 alone (no depth attachment);
+   `loop`: made for a target that is its own source in the feedback-loop layout. VK_NULL_HANDLE if it cannot be. */
+VkPipeline VulkanGsRenderer::ShuffleDrawPipeline(bool depth, bool loop, std::uint32_t mask) {
+    const std::uint32_t key = (depth ? 32u : 0u) | (loop ? 16u : 0u) | (mask & 15u);
+    if (auto it = shuffle_draw_pipelines_.find(key); it != shuffle_draw_pipelines_.end()) return it->second;
+    VkPipeline& made = shuffle_draw_pipelines_[key];
+    const VkShaderModule frag = depth ? shuffle_depth_draw_frag_ : shuffle_draw_frag_;
+    const VkPipelineLayout layout = depth ? shuffle_depth_draw_layout_ : shuffle_draw_layout_;
+    return made = FullImageDrawPipeline(frag, layout, mask, loop);
+}
+
+/* The input-attachment build's pipeline (key 64 | mask): as ShuffleDrawPipeline's, its colour attachment 0 also its
+   input attachment 0 (dynamic rendering local read's mapping when none is given: each attachment its own index). */
+// (`in_pass`, key 128 | 64 | mask: made for the draws' own pass - its depth and stencil attachment formats beside the
+// colour one, both tests off - THE SHUFFLE IN THE PASS, RecordShuffle16.)
+VkPipeline VulkanGsRenderer::InputDrawPipeline(std::uint32_t mask, bool in_pass) {
+    if (!g_local_read) return VK_NULL_HANDLE;
+    const std::uint32_t key = (in_pass ? 128u : 0u) | 64u | (mask & 15u);
+    if (auto it = shuffle_draw_pipelines_.find(key); it != shuffle_draw_pipelines_.end()) return it->second;
+    VkPipeline& made = shuffle_draw_pipelines_[key];
+    return made = FullImageDrawPipeline(shuffle_input_frag_, shuffle_input_layout_, mask, false, in_pass);
+}
+
+/* A target as its own input attachment (set 0 of shuffle_input_layout_): its RGBA8 view in the local-read layout,
+   which the draw's colour attachment is in too. Freed with the target (SetScale's drop). */
+VkDescriptorSet VulkanGsRenderer::InputSet(Image& image) {
+    VkDescriptorSet& set = image.shuffle_input;
+    if (set) return set;
+    if (!input_pool_ || !input_set_layout_) return VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = input_pool_;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &input_set_layout_;
+    if (vkAllocateDescriptorSets(g_.device, &ai, &set) != VK_SUCCESS) return set = VK_NULL_HANDLE;
+    const VkDescriptorImageInfo info{VK_NULL_HANDLE, image.view, VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    write.pImageInfo = &info;
+    vkUpdateDescriptorSets(g_.device, 1, &write, 0, nullptr);
+    return set;
+}
+
+/* A pipeline drawing one triangle over an RGBA8 colour attachment alone (date.vert's, depth_load_vert_) with `frag`:
+   no blending, the colour write mask `mask` (bit 0 R .. bit 3 A), viewport and scissor dynamic; `loop`: for a target
+   that is its own source in the feedback-loop layout. VK_NULL_HANDLE if it cannot be made. (The shuffle draws',
+   ShuffleDrawPipeline; depth into a storage-less target, zconvert_draw_pipelines_.) */
+VkPipeline VulkanGsRenderer::FullImageDrawPipeline(VkShaderModule frag, VkPipelineLayout layout, std::uint32_t mask,
+                                                   bool loop, bool with_depth) {
+    if (!frag || !layout || !depth_load_vert_ || (loop && !g_feedback_loop)) return VK_NULL_HANDLE;
+    VkPipeline made = VK_NULL_HANDLE;
+    VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+                                                 {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = depth_load_vert_;
+    stages[0].pName = "main";
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = frag;
+    stages[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount = 1;
+    viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState attachment{};
+    attachment.blendEnable = VK_FALSE;
+    attachment.colorWriteMask = mask & 15u;
+    VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blending.attachmentCount = 1;
+    blending.pAttachments = &attachment;
+    VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount = 2;
+    dynamic.pDynamicStates = dynamic_states;
+    const VkFormat colour = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &colour;
+    // (`with_depth`: for the draws' pass, its depth and stencil attached - neither tested nor written.)
+    VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    if (with_depth) {
+        rendering.depthAttachmentFormat = DepthFormat();
+        rendering.stencilAttachmentFormat = StencilFormat();
+    }
+    VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pci.pNext = &rendering;
+    pci.flags = loop ? VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0u;
+    pci.pDepthStencilState = with_depth ? &depth : nullptr;
+    pci.stageCount = 2;
+    pci.pStages = stages;
+    pci.pVertexInputState = &input;
+    pci.pInputAssemblyState = &assembly;
+    pci.pViewportState = &viewport;
+    pci.pRasterizationState = &raster;
+    pci.pMultisampleState = &multisample;
+    pci.pColorBlendState = &blending;
+    pci.pDynamicState = &dynamic;
+    pci.layout = layout;
+    if (vkCreateGraphicsPipelines(g_.device, cache_, 1, &pci, nullptr, &made) != VK_SUCCESS) made = VK_NULL_HANDLE;
+    return made;
+}
+
+/* A target as a shuffle draw's source (set 0 of shuffle_draw_layout_): its RGBA8 view sampled (texelFetch - the
+   sampler unused), in SHADER_READ_ONLY_OPTIMAL, or (`loop`) in the feedback-loop layout while it is the draw's own
+   colour attachment. Freed with the target (SetScale's drop). */
+VkDescriptorSet VulkanGsRenderer::ShuffleSourceSet(Image& image, bool loop) {
+    VkDescriptorSet& set = loop ? image.shuffle_loop : image.shuffle_read;
+    if (set) return set;
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = pool_;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &depth_set_layout_;
+    if (vkAllocateDescriptorSets(g_.device, &ai, &set) != VK_SUCCESS) return set = VK_NULL_HANDLE;
+    VkDescriptorImageInfo info{samplers_[3], image.view,
+                               loop ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+                                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &info;
+    vkUpdateDescriptorSets(g_.device, 1, &write, 0, nullptr);
+    return set;
 }
 
 void VulkanGsRenderer::MakeConvertPipeline() {
@@ -2331,6 +3244,26 @@ void VulkanGsRenderer::MakeConvertPipeline() {
     cpi.layout = convert_layout_;
     if (vkCreateComputePipelines(g_.device, cache_, 1, &cpi, nullptr, &convert_pipeline_) != VK_SUCCESS)
         convert_pipeline_ = VK_NULL_HANDLE;
+    // The SAMPLED_SOURCE build (a storage-less source): set 1 one sampled image (depth_set_layout_'s binding).
+    if (convert_pipeline_ && depth_set_layout_) {
+        const VkDescriptorSetLayout sampled_layouts[2] = {image_set_layout_, depth_set_layout_};
+        VkPipelineLayoutCreateInfo slci = lci;
+        slci.pSetLayouts = sampled_layouts;
+        VkShaderModuleCreateInfo sci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sci.codeSize = spv_bytes_convert_sampled_comp;
+        sci.pCode = spirv_convert_sampled_comp;
+        if (vkCreatePipelineLayout(g_.device, &slci, nullptr, &convert_sampled_layout_) != VK_SUCCESS)
+            convert_sampled_layout_ = VK_NULL_HANDLE;
+        else if (vkCreateShaderModule(g_.device, &sci, nullptr, &convert_sampled_) != VK_SUCCESS)
+            convert_sampled_ = VK_NULL_HANDLE;
+        else {
+            VkComputePipelineCreateInfo scpi = cpi;
+            scpi.stage.module = convert_sampled_;
+            scpi.layout = convert_sampled_layout_;
+            if (vkCreateComputePipelines(g_.device, cache_, 1, &scpi, nullptr, &convert_sampled_pipeline_) != VK_SUCCESS)
+                convert_sampled_pipeline_ = VK_NULL_HANDLE;
+        }
+    }
     MakeZConvertPipelines();
     MakeSoftDatePipeline();
 }
@@ -2470,11 +3403,29 @@ void VulkanGsRenderer::MakeZConvertPipelines() {
     pci.layout = zload_layout_;
     if (vkCreateGraphicsPipelines(g_.device, cache_, 1, &pci, nullptr, &zload_pipeline_) != VK_SUCCESS)
         zload_pipeline_ = VK_NULL_HANDLE;
+    // Z -> colour into a storage-less target: drawn, the depth buffer sampled as set 0, zconvert.comp's push constants.
+    {
+        VkShaderModuleCreateInfo di{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        di.codeSize = spv_bytes_zconvert_draw_frag;
+        di.pCode = spirv_zconvert_draw_frag;
+        const VkPushConstantRange draw_push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 11 * sizeof(std::uint32_t)};
+        VkPipelineLayoutCreateInfo dli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        dli.setLayoutCount = 1;
+        dli.pSetLayouts = &depth_set_layout_;
+        dli.pushConstantRangeCount = 1;
+        dli.pPushConstantRanges = &draw_push;
+        if (vkCreateShaderModule(g_.device, &di, nullptr, &zconvert_draw_frag_) != VK_SUCCESS)
+            zconvert_draw_frag_ = VK_NULL_HANDLE;
+        else if (vkCreatePipelineLayout(g_.device, &dli, nullptr, &zconvert_draw_layout_) != VK_SUCCESS)
+            zconvert_draw_layout_ = VK_NULL_HANDLE;
+        zconvert_draw_pipelines_[0] = FullImageDrawPipeline(zconvert_draw_frag_, zconvert_draw_layout_, 7u, false);
+        zconvert_draw_pipelines_[1] = FullImageDrawPipeline(zconvert_draw_frag_, zconvert_draw_layout_, 15u, false);
+    }
     // PointwiseDepth: zop.frag the same way, its depth before sampled from a copy (the depth set).
     ci.codeSize = spv_bytes_zop_frag;
     ci.pCode = spirv_zop_frag;
     if (vkCreateShaderModule(g_.device, &ci, nullptr, &zop_frag_) != VK_SUCCESS) return;
-    const VkPushConstantRange zop_push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8 * sizeof(std::uint32_t)};
+    const VkPushConstantRange zop_push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 10 * sizeof(std::uint32_t)};  // (+ rows)
     VkPipelineLayoutCreateInfo zli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     zli.setLayoutCount = 1;
     zli.pSetLayouts = &depth_set_layout_;
@@ -2485,6 +3436,75 @@ void VulkanGsRenderer::MakeZConvertPipelines() {
     pci.layout = zop_layout_;
     if (vkCreateGraphicsPipelines(g_.device, cache_, 1, &pci, nullptr, &zop_pipeline_) != VK_SUCCESS)
         zop_pipeline_ = VK_NULL_HANDLE;
+    ci.codeSize = spv_bytes_zop_frag_own;
+    ci.pCode = spirv_zop_frag_own;
+    if (vkCreateShaderModule(g_.device, &ci, nullptr, &zop_frag_own_) == VK_SUCCESS) {
+        stages[1].module = zop_frag_own_;
+        if (vkCreateGraphicsPipelines(g_.device, cache_, 1, &pci, nullptr, &zop_own_pipeline_) != VK_SUCCESS)
+            zop_own_pipeline_ = VK_NULL_HANDLE;
+    }
+    // ZOP PAIR: the flags (a storage buffer, set 1), the check's pass and the strips' (both with ZOP OWN's frag).
+    if (zop_own_pipeline_ && g_.fragment_stores) {
+        const VkDescriptorSetLayoutBinding fb{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                              VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo fli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        fli.bindingCount = 1;
+        fli.pBindings = &fb;
+        const VkDescriptorPoolSize fs{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+        VkDescriptorPoolCreateInfo fpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        fpi.maxSets = 1;
+        fpi.poolSizeCount = 1;
+        fpi.pPoolSizes = &fs;
+        bool ok = vkCreateDescriptorSetLayout(g_.device, &fli, nullptr, &zop_flags_layout_) == VK_SUCCESS &&
+                  vkCreateDescriptorPool(g_.device, &fpi, nullptr, &zop_flags_pool_) == VK_SUCCESS &&
+                  Buffer(VkDeviceSize(kZopPairSlots) * 4,
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &zop_flags_,
+                         &zop_flags_memory_, &g_zop_flags_mapped);     // (host-visible: the tests read it)
+        if (ok) {
+            VkDescriptorSetAllocateInfo fai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            fai.descriptorPool = zop_flags_pool_;
+            fai.descriptorSetCount = 1;
+            fai.pSetLayouts = &zop_flags_layout_;
+            ok = vkAllocateDescriptorSets(g_.device, &fai, &zop_flags_set_) == VK_SUCCESS;
+        }
+        if (ok) {
+            const VkDescriptorBufferInfo info{zop_flags_, 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = zop_flags_set_;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w.pBufferInfo = &info;
+            vkUpdateDescriptorSets(g_.device, 1, &w, 0, nullptr);
+            const VkDescriptorSetLayout pair_sets[2] = {depth_set_layout_, zop_flags_layout_};
+            const VkPushConstantRange pair_push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                                16 * sizeof(std::uint32_t)};
+            VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            pli.setLayoutCount = 2;
+            pli.pSetLayouts = pair_sets;
+            pli.pushConstantRangeCount = 1;
+            pli.pPushConstantRanges = &pair_push;
+            ok = vkCreatePipelineLayout(g_.device, &pli, nullptr, &zop_pair_layout_) == VK_SUCCESS;
+        }
+        ci.codeSize = spv_bytes_zop_frag_check;
+        ci.pCode = spirv_zop_frag_check;
+        if (ok && vkCreateShaderModule(g_.device, &ci, nullptr, &zop_frag_check_) == VK_SUCCESS) {
+            stages[1].module = zop_frag_check_;
+            pci.layout = zop_pair_layout_;
+            if (vkCreateGraphicsPipelines(g_.device, cache_, 1, &pci, nullptr, &zop_check_pipeline_) != VK_SUCCESS)
+                zop_check_pipeline_ = VK_NULL_HANDLE;
+        }
+        ci.codeSize = spv_bytes_zop_pair_vert;
+        ci.pCode = spirv_zop_pair_vert;
+        if (zop_check_pipeline_ && vkCreateShaderModule(g_.device, &ci, nullptr, &zop_pair_vert_) == VK_SUCCESS) {
+            const VkShaderModule full_image = stages[0].module;
+            stages[0].module = zop_pair_vert_;
+            stages[1].module = zop_frag_own_;
+            if (vkCreateGraphicsPipelines(g_.device, cache_, 1, &pci, nullptr, &zop_pair_pipeline_) != VK_SUCCESS)
+                zop_pair_pipeline_ = VK_NULL_HANDLE;
+            stages[0].module = full_image;
+        }
+        pci.layout = zop_layout_;
+    }
     // ...and from a table (zop.frag's ZOP_TABLE, set 1 the table), the table made by zop_table.comp (set 0).
     ci.codeSize = spv_bytes_zop_frag_table;
     ci.pCode = spirv_zop_frag_table;
@@ -2587,6 +3607,19 @@ void VulkanGsRenderer::PointwiseDepth(std::uint32_t zbp, std::uint32_t width, st
     const bool whole_image = y0 == 0 && y1 >= d.ph();
     const bool pingpong = pingpong_on && (whole_image || pingpong_part) &&
                           (copy.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    /* THE ROWS IN THE PASS (P 2026-12-15): ping-pong on part of the image - the rows outside the batch drawn by the pass
+       itself, each pixel its depth as it was (zop.frag's row0 / row1: texelFetch of the image sampled, written as
+       gl_FragDepth - D32_SFLOAT both, a float in [0, 1] written as it is read: the bits the copy would bring), not a
+       transfer of them first (God of War II at 5x: that copy - the profile's "conversion depth->target 31->31" - 2.3 %
+       of the GPU, a pass of its own with two layout changes). The stencil as with the whole image: not carried (a
+       destination alpha test sets it up afresh). PS2HOST_GPU_ZOP_ROWS_IN_PASS=0: the copy, as before. */
+    static const bool rows_in_pass_on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_ZOP_ROWS_IN_PASS");
+        return !(e && *e == '0');
+    }();
+    const int rows_test = g_zop_rows_test.load(std::memory_order_relaxed);   // (SetZopRowsInPassForTests)
+    const bool rows_in_pass = pingpong && !whole_image && (rows_test >= 0 ? rows_test != 0 : rows_in_pass_on);
+    if (rows_in_pass) ++g_zop_rows_in_pass;
     Image& read = pingpong ? d : copy;       // sampled
     Image& drawn = pingpong ? copy : d;     // the attachment
     const VkDescriptorSet set = DepthSampledSet(read);
@@ -2594,21 +3627,77 @@ void VulkanGsRenderer::PointwiseDepth(std::uint32_t zbp, std::uint32_t width, st
     // zop.frag's: the blend, the source, the depth buffer's base, FBW (ops bits 16-21: the bridge's; else its width's
     // pages), size and scale - each image pixel the depth the round trip through its CT24 view would give it.
     const std::uint32_t fbw = (ops >> 16) & 63u ? (ops >> 16) & 63u : std::max(1u, (width + 63) / 64);
-    const std::uint32_t params[8] = {ops & 0xFFFFu, cs, zbp * 32, fbw, d.width, d.height, d.scale.x, d.scale.y};
+    // (Then the image rows the batch changes - all of them drawn by the pass only with the rows in it; else the
+    // scissor holds the pass to them. zop_table.comp takes the first eight.)
+    const std::uint32_t params[10] = {ops & 0xFFFFu, cs, zbp * 32, fbw, d.width, d.height, d.scale.x, d.scale.y,
+                                      rows_in_pass ? y0 : 0u, rows_in_pass ? y1 : 0xFFFFFFFFu};
     // The mapping's table for this depth buffer (made at its first trip, kept).
     static const bool table_on = [] {
         const char* e = std::getenv("PS2HOST_GPU_ZOP_TABLE");
         return !(e && *e == '0');
     }();
+    // ZOP OWN (corrected 12-18): the table's mapping by formula (zop.frag's OwnAxis - the pixel's own but for two
+    // strips an axis), no table read. Only where the formula is shown to be the table's: the same whole scale 2x-5x
+    // both ways, the buffer whole GS pages (width = 64 x FBW, height a multiple of 32) at most 512 of them (no page
+    // twice in local memory), its image exactly GS size x scale, the rows whole pages of the Z24 view (32 rows; to the
+    // image's end). Anything else - a fractional scale too - the table. PS2HOST_GPU_ZOP_OWN=0: the table always.
+    static const bool own_on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_ZOP_OWN");
+        return !(e && *e == '0');
+    }();
+    const int own_test = g_zop_own_test.load(std::memory_order_relaxed);   // (SetZopOwnForTests)
+    const std::uint32_t own_k = d.scale.x / 1024u;
+    const bool own = (own_test >= 0 ? own_test != 0 : own_on) && zop_own_pipeline_ && d.scale.x == d.scale.y &&
+                     d.scale.x % 1024u == 0 && own_k >= 2 && own_k <= 5 && d.width == 64u * fbw &&
+                     d.height % 32u == 0 && d.height >= 32u && (d.width / 64u) * (d.height / 32u) <= 512u &&
+                     d.pw() == d.width * own_k && d.ph() == d.height * own_k && width == d.width &&
+                     first_row % 32u == 0 && ((first_row + rows) % 32u == 0 || first_row + rows >= d.height);
+    if (own) ++g_zop_own;
     Image* table = nullptr;
-    if (table_on && zop_table_pipeline_ && zop_table_comp_pipeline_) {
+    if (!own && table_on && zop_table_pipeline_ && zop_table_comp_pipeline_) {
         Image& made = zop_tables_[Key{zbp << 6 | (fbw & 63u), d.width << 16 | d.height,
                                       (d.scale.x & 0xFFFFu) << 16 | (d.scale.y & 0xFFFFu)}];
         if (!made.image) MakeImage(made, d.width, d.height, VK_IMAGE_USAGE_STORAGE_BIT, VK_FORMAT_R32_UINT, d.scale);
         if (made.image && made.pw() == d.pw() && made.ph() == d.ph() && StorageSet(made)) table = &made;
     }
+    /* ZOP PAIR (the members' note): an inversion (A Cs, B Cd, D 0; Cs FFFFFF) by ZOP OWN in ping-pong over the image
+       or its rows in the pass is checked (the first of a pair, maybe); one that follows a checked one on the same
+       depth buffer - its two images the same, nothing written into either since (their numbers; the batches before
+       flushed above), the same rows, operation, FBW, scale and size - draws the strips alone into the image the
+       first read. Anything else: the whole image, and no pair (an unchecked or changed one never makes the next). */
+    static const bool pair_on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_ZOP_PAIR");
+        return !(e && *e == '0');
+    }();
+    const int pair_test = g_zop_pair_test.load(std::memory_order_relaxed);   // (SetZopPairForTests)
+    ZopPair& pair = zop_pairs_[Key{zbp, width, height}];
+    const bool pairable = (pair_test >= 0 ? pair_test != 0 : pair_on) && own && !table && pingpong &&
+                          (whole_image || rows_in_pass) && zop_check_pipeline_ && zop_pair_pipeline_ &&
+                          zop_flags_set_ && (ops & 0xCFu) == 0x84u && (cs & 0xFFFFFFu) == 0xFFFFFFu;
+    const bool second = pairable && pair.armed && pair.inv == d.image && pair.orig == copy.image &&
+                        pair.inv_seq == d.depth_seq && pair.orig_seq == copy.depth_seq &&
+                        pair.first_row == first_row && pair.rows == rows && pair.ops == ops && pair.cs == cs &&
+                        pair.fbw == fbw && pair.scale == d.scale && pair.pw == d.pw() && pair.ph == d.ph() &&
+                        pair.slot < kZopPairSlots && zop_slot_check_[pair.slot] == pair.check;
+    // (A pair whose slot another check took since: dropped - checked again, the whole image.)
+    const bool check = pairable && !second;
+    if (check) {
+        g_zop_last_slot = pair.slot = zop_pair_next_++ % kZopPairSlots;
+        zop_slot_check_[pair.slot] = pair.check = ++g_zop_pair_checks;
+    }
+    if (second) ++g_zop_pair;
+    // (zop_pair.vert's: the flag's slot, the image's size, the strips - OwnAxis's h, c across and down.)
+    std::uint32_t pair_params[16] = {};
+    std::memcpy(pair_params, params, sizeof params);
+    pair_params[10] = pair.slot;
+    pair_params[11] = d.pw();
+    pair_params[12] = d.ph();
+    pair_params[13] = own_k / 2u;
+    pair_params[14] = d.width >= 32u ? (d.width - 32u) * own_k : 0u;
+    pair_params[15] = d.height >= 16u ? (d.height - 16u) * own_k : 0u;
     g_.Record([&](VkCommandBuffer cmd) {
         drawn_ = DrawState{};
+        if (check) vkCmdFillBuffer(cmd, zop_flags_, VkDeviceSize(pair.slot) * 4, 4, 0);   // (visible: the barrier below)
         // (A table not filled yet - never in GENERAL: filled now.)
         if (table && table->layout != VK_IMAGE_LAYOUT_GENERAL) {
             Transition(cmd, *table, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
@@ -2617,7 +3706,8 @@ void VulkanGsRenderer::PointwiseDepth(std::uint32_t zbp, std::uint32_t width, st
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, zop_table_comp_pipeline_);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, zop_table_comp_layout_, 0, 1, &table_set, 0,
                                     nullptr);
-            vkCmdPushConstants(cmd, zop_table_comp_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
+            vkCmdPushConstants(cmd, zop_table_comp_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 * sizeof(std::uint32_t),
+                               params);
             vkCmdDispatch(cmd, (table->pw() + 7) / 8, (table->ph() + 7) / 8, 1);
             ++g_dispatches;
         }
@@ -2637,7 +3727,7 @@ void VulkanGsRenderer::PointwiseDepth(std::uint32_t zbp, std::uint32_t width, st
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             // (The profile's conversions, way 3: the copy Z24 -> Z24, then the pass Z24 -> CT24 -> Z24 as 0x31 -> 0x01.)
             g_.MarkTagged(cmd, kProfConvert, ConvertTag(3, 0x31, 0x31, fbw, fbw, rows));
-        } else if (!whole_image) {
+        } else if (!whole_image && !rows_in_pass) {
             // (Ping-pong on part of the image: the rows outside the pass into the image drawn, as they are.)
             Transition(cmd, d, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2668,8 +3758,10 @@ void VulkanGsRenderer::PointwiseDepth(std::uint32_t zbp, std::uint32_t width, st
         VkRenderingAttachmentInfo za{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         za.imageView = drawn.view;
         za.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        // (Ping-pong: every pixel drawn - zop.frag writes each one's depth, changed or as it was.)
-        za.loadOp = pingpong && whole_image ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+        // (Ping-pong: every pixel drawn - zop.frag writes each one's depth, changed or as it was. A pair's second: the
+        // image's depth before kept, the strips drawn over it.)
+        za.loadOp = pingpong && (whole_image || rows_in_pass) && !second ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                                                                          : VK_ATTACHMENT_LOAD_OP_LOAD;
         za.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {d.pw(), d.ph()}};
@@ -2677,22 +3769,52 @@ void VulkanGsRenderer::PointwiseDepth(std::uint32_t zbp, std::uint32_t width, st
         ri.pDepthAttachment = &za;
         ri.pStencilAttachment = &za;
         vkCmdBeginRendering(cmd, &ri);
-        const VkPipelineLayout zop_layout = table ? zop_table_layout_ : zop_layout_;
-        const VkDescriptorSet sets[2] = {set, table ? StorageSet(*table) : VK_NULL_HANDLE};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, table ? zop_table_pipeline_ : zop_pipeline_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, zop_layout, 0, table ? 2 : 1, sets, 0, nullptr);
-        vkCmdPushConstants(cmd, zop_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof params, params);
+        const bool paired = check || second;
+        const VkPipelineLayout zop_layout = paired ? zop_pair_layout_ : table ? zop_table_layout_ : zop_layout_;
+        const VkDescriptorSet sets[2] = {set, paired  ? zop_flags_set_
+                                              : table ? StorageSet(*table)
+                                                      : VK_NULL_HANDLE};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          second  ? zop_pair_pipeline_
+                          : check ? zop_check_pipeline_
+                          : table ? zop_table_pipeline_
+                          : own   ? zop_own_pipeline_
+                                  : zop_pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, zop_layout, 0, table || paired ? 2 : 1, sets, 0,
+                                nullptr);
+        if (paired)
+            vkCmdPushConstants(cmd, zop_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                               sizeof pair_params, pair_params);
+        else
+            vkCmdPushConstants(cmd, zop_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof params, params);
         const VkViewport vp{0, 0, float(d.pw()), float(d.ph()), 0, 1};
         vkCmdSetViewport(cmd, 0, 1, &vp);
-        const VkRect2D sc{{0, std::int32_t(y0)}, {d.pw(), y1 - std::min(y0, y1)}};
+        const VkRect2D sc = rows_in_pass ? VkRect2D{{0, 0}, {d.pw(), d.ph()}}
+                                         : VkRect2D{{0, std::int32_t(y0)}, {d.pw(), y1 - std::min(y0, y1)}};
         vkCmdSetScissor(cmd, 0, 1, &sc);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdDraw(cmd, second ? 27 : 3, 1, 0, 0);     // (zop_pair.vert: the whole image with the flag, the strips)
         vkCmdEndRendering(cmd);
         g_.MarkTagged(cmd, kProfConvert, ConvertTag(3, 0x31, 0x01, fbw, fbw, rows));
         MemoryBarrier(cmd);
     });
     // Ping-pong: the image drawn is the depth buffer now (its views and sets with it), the one before the copy.
     if (pingpong) std::swap(d, copy);
+    // ZOP PAIR: a checked inversion waits for its second (the image drawn and the one before, as they are now).
+    pair.armed = check;
+    if (check) {
+        pair.inv = d.image;
+        pair.orig = copy.image;
+        pair.inv_seq = d.depth_seq;
+        pair.orig_seq = copy.depth_seq;
+        pair.first_row = first_row;
+        pair.rows = rows;
+        pair.ops = ops;
+        pair.cs = cs;
+        pair.fbw = fbw;
+        pair.pw = d.pw();
+        pair.ph = d.ph();
+        pair.scale = d.scale;
+    }
     return;
 }
 
@@ -2792,6 +3914,41 @@ bool VulkanGsRenderer::MakeDepthPipelines() {
            VK_SUCCESS;
 }
 
+/* Colour to memory from a storage-less target, sampled (swizzle.comp's IMAGE_SAMPLED; after MakeDepthPipelines: the
+   layout is swizzle_depth_layout_ - set 1 one sampled image, the push constants the swizzle's). The common transfers
+   specialised as at InitMemory (CT32, CT24, CT16, CT16S to memory at 1x-4x); one that fails to build leaves that
+   transfer to the general pipeline, and none at all to the twin (TwinIn). */
+void VulkanGsRenderer::MakeSwizzleSampled() {
+    if (!swizzle_depth_layout_) return;
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    ci.codeSize = spv_bytes_swizzle_sampled_comp;
+    ci.pCode = spirv_swizzle_sampled_comp;
+    if (vkCreateShaderModule(g_.device, &ci, nullptr, &swizzle_sampled_) != VK_SUCCESS) {
+        swizzle_sampled_ = VK_NULL_HANDLE;
+        return;
+    }
+    VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = swizzle_sampled_;
+    cpi.stage.pName = "main";
+    cpi.layout = swizzle_depth_layout_;
+    if (vkCreateComputePipelines(g_.device, cache_, 1, &cpi, nullptr, &swizzle_sampled_pipeline_) != VK_SUCCESS) {
+        swizzle_sampled_pipeline_ = VK_NULL_HANDLE;
+        return;
+    }
+    const VkSpecializationMapEntry entries[] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+    for (std::uint32_t f = 0; f < 4; ++f)
+        for (std::uint32_t scale = 1; scale <= 4; ++scale) {
+            const std::uint32_t values[] = {kSpecialisedFormats[f], 1u, scale, 0};
+            const VkSpecializationInfo info{4, entries, sizeof values, values};
+            cpi.stage.pSpecializationInfo = &info;
+            if (vkCreateComputePipelines(g_.device, cache_, 1, &cpi, nullptr, &swizzle_sampled_specialised_[f][scale - 1]) !=
+                VK_SUCCESS)
+                swizzle_sampled_specialised_[f][scale - 1] = VK_NULL_HANDLE;
+        }
+}
+
 VkDescriptorSet VulkanGsRenderer::DepthSampledSet(Image& image) {
     if (image.depth_sampled) return image.depth_sampled;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -2858,6 +4015,7 @@ void VulkanGsRenderer::DepthIn(VkCommandBuffer cmd, const SwizzleParams& params,
 VkDescriptorSet VulkanGsRenderer::StorageSet(Image& image) {
     if (image.storage) return image.storage;
     if (!(image.usage & VK_IMAGE_USAGE_STORAGE_BIT)) return VK_NULL_HANDLE;    // (WhatIfNoStorage's targets)
+    if (WhatIfNoPasses() && (image.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = storage_pool_;
     ai.descriptorSetCount = 1;
@@ -2878,6 +4036,7 @@ VkDescriptorSet VulkanGsRenderer::StorageSet(Image& image) {
 VkDescriptorSet VulkanGsRenderer::WordsStorageSet(Image& image) {
     if (image.words_storage) return image.words_storage;
     if (!image.words || !(image.usage & VK_IMAGE_USAGE_STORAGE_BIT)) return VK_NULL_HANDLE;
+    if (WhatIfNoPasses() && (image.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = storage_pool_;
     ai.descriptorSetCount = 1;
@@ -2912,8 +4071,136 @@ VkDescriptorSet VulkanGsRenderer::TextureStorageSet(Image& image) {
     return image.storage;
 }
 
-/* The swizzle on a colour target's image itself (GENERAL, as storage). */
-void VulkanGsRenderer::SwizzleImage(VkCommandBuffer cmd, const SwizzleParams& params, Image& image) {
+/* THE TWINS (NeedsTwin): a twin for an image of `like`'s pixel size; null if it cannot be made. */
+Image* VulkanGsRenderer::Twin(const Image& like, std::uint32_t slot) {
+    Image& twin = twins_[{like.pw(), like.ph(), slot}];
+    if (twin.image) return &twin;
+    if (!MakeImage(twin, like.width, like.height,
+                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   VK_FORMAT_R8G8B8A8_UNORM, like.scale) ||
+        twin.pw() != like.pw() || twin.ph() != like.ph()) {
+        DestroyImage(twin);
+        twins_.erase({like.pw(), like.ph(), slot});
+        return nullptr;
+    }
+    return &twin;
+}
+
+Image* VulkanGsRenderer::Snapshot(const Image& like) {
+    Image& snap = twins_[{like.pw(), like.ph(), 2u}];
+    if (snap.image) return &snap;
+    if (!MakeImage(snap, like.width, like.height,
+                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   VK_FORMAT_R8G8B8A8_UNORM, like.scale) ||
+        snap.pw() != like.pw() || snap.ph() != like.ph()) {
+        DestroyImage(snap);
+        twins_.erase({like.pw(), like.ph(), 2u});
+        return nullptr;
+    }
+    return &snap;
+}
+
+namespace {
+/* An image about to be copied into (TRANSFER_DST): the layout change's barrier (Transition), or - already in that
+   layout - one after the transfer writes before (two copies into the same pixels in a row). */
+void ToTransferDst(VkCommandBuffer cmd, Image& t) {
+    if (t.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && !WhatIfSync()) {
+        ++g_barriers;
+        VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b, 0, nullptr,
+                             0, nullptr);
+    }
+    Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT);
+}
+// `r` of `from` into the same pixels of `to` (both RGBA8, the same size; their layouts TRANSFER_SRC / _DST); the
+// pixels added to `counted`.
+void CopyRect(VkCommandBuffer cmd, Image& from, Image& to, const VkRect2D& r, std::uint64_t& counted) {
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = region.srcSubresource;
+    region.srcOffset = {r.offset.x, r.offset.y, 0};
+    region.dstOffset = region.srcOffset;
+    region.extent = {r.extent.width, r.extent.height, 1};
+    vkCmdCopyImage(cmd, from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &region);
+    counted += std::uint64_t(r.extent.width) * r.extent.height;
+}
+}  // namespace
+
+/* A twin for target `t` at `site` (counted), `copy` copied in from the target first (straight 8-bit copies: the
+   same bytes). The caller then uses the twin as it would the target - its layout changes, its storage sets - and
+   TwinOut after the pass. Null: no twin could be made (the pass is left out, as WhatIfNoStorage's). */
+Image* VulkanGsRenderer::TwinIn(VkCommandBuffer cmd, Image& t, const VkRect2D& copy, int site, std::uint32_t slot) {
+    Image* twin = Twin(t, slot);
+    if (!twin) return nullptr;
+    ++g_twins[site];
+    if (copy.extent.width && copy.extent.height) {
+        Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT);
+        ToTransferDst(cmd, *twin);
+        CopyRect(cmd, t, *twin, copy, g_twin_px[site]);
+    }
+    return twin;
+}
+
+/* The pass's pixels (`region`: every pixel it may have written - the dispatch's bounds) from the twin back into the
+   target. The target is left in TRANSFER_DST (its next user changes it, as after any copy into it). */
+void VulkanGsRenderer::TwinOut(VkCommandBuffer cmd, Image& twin, Image& t, const VkRect2D& region, int site) {
+    if (!region.extent.width || !region.extent.height) return;
+    Transition(cmd, twin, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT);
+    ToTransferDst(cmd, t);
+    CopyRect(cmd, twin, t, region, g_twin_px[site]);
+    Wrote(t);
+}
+
+/* The swizzle on a colour target's image itself (GENERAL, as storage) - a storage-less target's (NeedsTwin): to
+   memory, sampled (swizzle.comp's IMAGE_SAMPLED; where that pipeline was not made, on a twin with the rectangle
+   copied in - read only); from memory, on its twin, the rectangle's pixels back into the target after (every one of
+   them written: no copy in, but with keep_colour, which reads the square's own pixels). */
+void VulkanGsRenderer::SwizzleImage(VkCommandBuffer cmd, const SwizzleParams& params, Image& target) {
+    if (!params.to_memory) Wrote(target);       // memory into the image
+    if (params.to_memory == 1 && params.depth == 0 && NeedsTwin(target) && swizzle_sampled_pipeline_) {
+        const VkDescriptorSet sampled = ShuffleSourceSet(target, false);
+        if (sampled) {
+            drawn_ = DrawState{};
+            Transition(cmd, target, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            const VkDescriptorSet sets[2] = {swizzle_set_, sampled};
+            VkPipeline pipeline = swizzle_sampled_pipeline_;
+            // (A whole factor, the same each way, of a common format: its own pipeline - as below.)
+            const std::uint32_t whole =
+                params.scale == params.scale_y && params.scale % kScaleOne == 0 ? params.scale / kScaleOne : 0;
+            if (whole >= 1 && whole <= 4)
+                for (std::uint32_t f = 0; f < 4; ++f)
+                    if (params.psm == kSpecialisedFormats[f] && swizzle_sampled_specialised_[f][whole - 1])
+                        pipeline = swizzle_sampled_specialised_[f][whole - 1];
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, swizzle_depth_layout_, 0, 2, sets, 0, nullptr);
+            vkCmdPushConstants(cmd, swizzle_depth_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
+            ++g_dispatches;
+            vkCmdDispatch(cmd, (params.cols - params.col0 + 7) / 8, (params.rows + 7) / 8, 1);
+            g_.Mark(cmd, kProfSwizzle);
+            return;
+        }
+    }
+    Image* twin = nullptr;
+    VkRect2D region{};
+    if (NeedsTwin(target)) {
+        // The image pixels of GS columns [col0, cols), rows [row0, row0 + rows) - swizzle.comp's squares.
+        const std::uint32_t x0 = target.EdgeX(params.col0), x1 = target.EdgeX(params.cols);
+        const std::uint32_t y0 = target.EdgeY(params.row0), y1 = target.EdgeY(params.row0 + params.rows);
+        if (x1 <= x0 || y1 <= y0) return;
+        region = {{std::int32_t(x0), std::int32_t(y0)}, {x1 - x0, y1 - y0}};
+        const bool reads = params.to_memory || params.keep_colour;
+        twin = TwinIn(cmd, target, reads ? region : VkRect2D{}, params.to_memory ? kTwinToMemory : kTwinSwizzleIn, 0);
+        if (!twin) return;
+    }
+    Image& image = twin ? *twin : target;
     if (!StorageSet(image)) return;     // (WhatIfNoStorage)
     drawn_ = DrawState{};
     Transition(cmd, image, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -2932,6 +4219,7 @@ void VulkanGsRenderer::SwizzleImage(VkCommandBuffer cmd, const SwizzleParams& pa
     vkCmdPushConstants(cmd, swizzle_image_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
     ++g_dispatches;
     vkCmdDispatch(cmd, (params.cols - params.col0 + 7) / 8, (params.rows + 7) / 8, 1);
+    if (twin && !params.to_memory) TwinOut(cmd, *twin, target, region, kTwinSwizzleIn);
     g_.Mark(cmd, params.to_memory ? kProfSwizzle : kProfFromMemory);
 }
 
@@ -2944,6 +4232,7 @@ void VulkanGsRenderer::MemoryWrite(std::uint32_t begin, std::uint32_t end, const
     void* mapped = Staging(size, &buffer, &offset);
     if (!mapped) return;
     std::memcpy(mapped, bytes, std::size_t(size));
+    ++safe_records_;        // (BLACK ALPHA SKIP: local memory written, no target read)
     g_.Record([&](VkCommandBuffer cmd) {
         MemoryBarrier(cmd);
         const VkBufferCopy copy{offset, VkDeviceSize(begin) * 256, size};
@@ -3034,6 +4323,18 @@ bool VulkanGsRenderer::TargetToMemory(std::uint32_t fbp, std::uint32_t fbw, std:
     if (first_row >= rows) return true;
     rows -= first_row;
     if (first_col >= cols) return true;
+    // BLACK ALPHA SKIP: this reads `t` alone - its notes dropped (its alpha goes to local memory), the others' kept.
+    alpha_dead_.erase(std::remove_if(alpha_dead_.begin(), alpha_dead_.end(),
+                                     [&](const AlphaDead& e) { return e.image == t.image; }),
+                      alpha_dead_.end());
+    ++safe_records_;
+    static int told_to_memory = 0;
+    static const bool log_to_memory = std::getenv("PS2HOST_GPU_LOG") != nullptr;
+    if (log_to_memory && told_to_memory < 24) {
+        ++told_to_memory;
+        std::fprintf(stderr, "[ps2gpu] BLACK ALPHA: target %X/%u/%02X to memory (rows %u-%u)\n", unsigned(fbp),
+                     unsigned(fbw), unsigned(psm), first_row, first_row + rows);
+    }
     g_.Record([&](VkCommandBuffer cmd) {
         SwizzleParams params = Swizzle(fbp * 32, fbw, psm, cols, rows, t.pw(), 1, 0, first_row, t.scale);
         params.col0 = first_col;
@@ -3300,9 +4601,257 @@ void VulkanGsRenderer::RecordShuffle() {
     list.swap(shuffle_queue_);
     const QueuedShuffle tail = list.back();
     FuseShuffles(list);
-    for (const QueuedShuffle& q : list) RecordOneShuffle(q);
+    /* THE SHUFFLE CHAINS (ShuffleChain): consecutive shuffles each of which would be drawn into the same target over
+       the same image pixels - moves within it and whole swaps read through its input attachment, and at most one move
+       from the depth buffer, with at most two of the others before it and two after - drawn as one (RecordChain):
+       one read of each pixel, one write, instead of one each a shuffle. Each step is worked out as its own draw would
+       be (RecordShuffle16's plan) just before; a shuffle that is no step, or does not fit the chain, ends it. */
+    const bool chains = ShuffleChain() && WhatIfPasses() == 0;
+    for (std::size_t i = 0; i < list.size();) {
+        std::vector<ChainStep> steps;
+        if (chains) {
+            std::size_t depth_at = ~std::size_t(0);
+            for (std::size_t k = i; k < list.size() && steps.size() < 5; ++k) {
+                const QueuedShuffle& q = list[k];
+                if (q.s.src_kind == 0) break;
+                ChainStep step;
+                RecordShuffle16(q.s, q.run, q.period, q.swap, &step);
+                if (!step.ok) break;
+                if (!steps.empty() && (step.t != steps[0].t || step.x0 != steps[0].x0 || step.y0 != steps[0].y0 ||
+                                       step.x1 != steps[0].x1 || step.y1 != steps[0].y1))
+                    break;
+                // (The push constants' four places for self steps: two before the depth step, two after it - without
+                // one, four in a row. One depth step at most.)
+                const bool has_depth = depth_at != ~std::size_t(0);
+                if (step.depth ? (has_depth || steps.size() > 2)
+                               : (has_depth ? steps.size() - depth_at - 1 >= 2 : steps.size() >= 4))
+                    break;
+                if (step.depth) depth_at = steps.size();
+                steps.push_back(step);
+            }
+            if (steps.size() >= 2 && RecordChain(steps)) {
+                i += steps.size();
+                continue;
+            }
+            if (steps.size() >= 2) ++g_chain_not[kChainNoDraw];
+        }
+        RecordOneShuffle(list[i]);
+        ++i;
+    }
     last_recorded_ = tail;
     last_recorded_work_ = g_draws + g_dispatches;
+}
+
+/* A shuffle chain's pipeline (shuffle_draw_pipelines_ by key 1024 | depth 512 | in_pass 128 | mask): shuffle16.comp's
+   CHAIN builds, the target's input attachment its colour attachment 0; `in_pass` with the draws' pass's depth and
+   stencil formats (no depth step then). */
+VkPipeline VulkanGsRenderer::ChainPipeline(bool depth, std::uint32_t mask, bool in_pass) {
+    if (!g_local_read || (depth && in_pass)) return VK_NULL_HANDLE;
+    const std::uint32_t key = 1024u | (depth ? 512u : 0u) | (in_pass ? 128u : 0u) | (mask & 15u);
+    if (auto it = shuffle_draw_pipelines_.find(key); it != shuffle_draw_pipelines_.end()) return it->second;
+    VkPipeline& made = shuffle_draw_pipelines_[key];
+    return made = depth ? FullImageDrawPipeline(shuffle_depth_chain_frag_, shuffle_depth_chain_layout_, mask, false)
+                        : FullImageDrawPipeline(shuffle_chain_frag_, shuffle_input_layout_, mask, false, in_pass);
+}
+
+/* THE SHUFFLE CHAINS (G21, P 2026-12-15): RecordShuffle's steps - each a shuffle's draw as RecordShuffle16 would make
+   it (moves within the target and whole swaps reading it through its input attachment; at most one move from the
+   depth buffer), all into one target over the same image pixels - drawn as one: shuffle16.comp's CHAIN builds read
+   each pixel's word once, apply the steps in their order, each to the word as the steps before left it (the separate
+   draws: each reads the attachment as the one before stored it), and write it once through the union of their write
+   masks (a byte no step writes is not written; a byte a step writes holds what the last step to write it left). So
+   the same bytes, by construction: the same arithmetic (MoveTexel's self read, the swap, Written; the depth move's
+   MoveTexel unchanged), the same pixels (the steps' rectangles are one). THE ZERO SHUFFLES' cut where no depth step
+   and every step keeps a 0 word 0 (then the chain does too). In the draws' open pass as THE SHUFFLE IN THE PASS's
+   (no depth step: the depth buffer then is sampled, which needs a pass of its own); else a pass of its own as the
+   input-attachment draws'. False, nothing recorded or changed, where a pipeline or set is not there. */
+bool VulkanGsRenderer::RecordChain(const std::vector<ChainStep>& steps) {
+    Image& t = *steps[0].t;
+    std::uint32_t mask = 0;
+    int depth_at = -1;
+    bool keeps = true, any_swap = false;
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+        mask |= steps[i].mask;
+        if (steps[i].depth) depth_at = int(i);
+        keeps = keeps && steps[i].keeps;
+        any_swap = any_swap || steps[i].swap;
+    }
+    const bool depth = depth_at >= 0;
+    // The push constants: the depth step's own (its draw's), or the first step's; the self steps' codes in the four
+    // places (dst_bp, dst_bw before the depth step; dst_view, view_bp after it - without one, in order).
+    Shuffle16Params push = depth ? steps[std::size_t(depth_at)].params : steps[0].params;
+    std::uint32_t codes[4] = {};
+    std::uint32_t before = 0, after = 2;
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+        if (steps[i].depth) continue;
+        const Shuffle16Params& sp = steps[i].params;
+        const bool swap = (sp.flags & 32768u) != 0u;
+        const std::uint32_t code = 0x80000000u | (swap ? 1u : 0u) | (!swap ? (std::uint32_t(sp.dv) & 1u) << 1 : 0u) |
+                                   (!swap ? (std::uint32_t(sp.du) & 1u) << 2 : 0u) | ((sp.flags & 1u) ? 8u : 0u) |
+                                   ((sp.flags & 2u) ? 16u : 0u) | (sp.ta0 & 0xFFu) << 8 | (sp.ta1 & 0xFFu) << 16 |
+                                   (steps[i].mask & 15u) << 24;
+        std::uint32_t& place = !depth ? codes[i] : int(i) < depth_at ? codes[before++] : codes[after++];
+        place = code;
+    }
+    push.dst_bp = codes[0], push.dst_bw = codes[1], push.dst_view = codes[2], push.view_bp = codes[3];
+    // The pixels: the steps' rectangle, or THE ZERO SHUFFLES' strips of it.
+    const std::uint32_t x0 = steps[0].x0, y0 = steps[0].y0, x1 = steps[0].x1, y1 = steps[0].y1;
+    VkRect2D areas[4];
+    std::uint32_t area_count = 0;
+    bool cut = false;
+    std::uint64_t saved = 0;
+    if (!depth && keeps && steps[0].zero_state == kZeroWhys) {
+        const std::uint32_t zx0 = std::max(x0, t.zero_x0), zx1 = std::min(x1, t.zero_x1);
+        const std::uint32_t zy0 = std::max(y0, t.zero_y0), zy1 = std::min(y1, t.zero_y1);
+        if (zx0 < zx1 && zy0 < zy1) {
+            cut = true;
+            auto strip = [&](std::uint32_t ax0, std::uint32_t ay0, std::uint32_t ax1, std::uint32_t ay1) {
+                if (ax1 > ax0 && ay1 > ay0)
+                    areas[area_count++] = VkRect2D{{std::int32_t(ax0), std::int32_t(ay0)}, {ax1 - ax0, ay1 - ay0}};
+            };
+            strip(x0, y0, x1, zy0);
+            strip(x0, zy1, x1, y1);
+            strip(x0, zy0, zx0, zy1);
+            strip(zx1, zy0, x1, zy1);
+            saved = std::uint64_t(zx1 - zx0) * (zy1 - zy0);
+        }
+    }
+    if (!cut) areas[area_count++] = VkRect2D{{std::int32_t(x0), std::int32_t(y0)}, {x1 - x0, y1 - y0}};
+    // In the draws' pass where it can be (no depth step).
+    bool in_pass = false;
+    if (!depth && ShuffleInPass() == 1 && open_target_ == &t &&
+        open_layout_ == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR) {
+        bool inside = true;
+        for (std::uint32_t a = 0; a < area_count; ++a)
+            inside = inside && areas[a].offset.x >= open_area_.offset.x && areas[a].offset.y >= open_area_.offset.y &&
+                     std::uint64_t(areas[a].offset.x) + areas[a].extent.width <=
+                         std::uint64_t(open_area_.offset.x) + open_area_.extent.width &&
+                     std::uint64_t(areas[a].offset.y) + areas[a].extent.height <=
+                         std::uint64_t(open_area_.offset.y) + open_area_.extent.height;
+        in_pass = inside && ChainPipeline(false, mask, true) != VK_NULL_HANDLE;
+    }
+    const VkPipeline pipeline = ChainPipeline(depth, mask, in_pass);
+    const VkPipelineLayout layout = depth ? shuffle_depth_chain_layout_ : shuffle_input_layout_;
+    Image* src = depth ? steps[std::size_t(depth_at)].src : nullptr;
+    const VkDescriptorSet sets[3] = {depth ? DepthSampledSet(*src) : InputSet(t), depth ? swizzle_set_ : VK_NULL_HANDLE,
+                                     depth ? InputSet(t) : VK_NULL_HANDLE};
+    if (!pipeline || !layout || !sets[0] || (depth && (!sets[1] || !sets[2]))) return false;
+    // BLACK ALPHA SKIP: the chain reads the target's words (its alpha with them) and is recorded now, in the draws'
+    // open pass too (RecordInPass: no Record counted) - the notes on this target dropped, as a single step's draw
+    // drops them. (Not in the plan above: a look ahead drops nothing. Tests' wrong mode 2: kept.)
+    if (g_black_alpha_test.load(std::memory_order_relaxed) != 2)
+        alpha_dead_.erase(std::remove_if(alpha_dead_.begin(), alpha_dead_.end(),
+                                         [&](const AlphaDead& e) { return e.image == t.image; }),
+                          alpha_dead_.end());
+    // (Recorded: as each step's draw would have marked and counted it.)
+    Wrote(t);
+    std::uint64_t drawn_px = 0;
+    for (std::uint32_t a = 0; a < area_count; ++a)
+        drawn_px += std::uint64_t(areas[a].extent.width) * areas[a].extent.height;
+    ++g_chains;
+    g_chain_steps += steps.size();
+    if (depth) ++g_chain_depth;
+    if (in_pass) ++g_chain_in_pass;
+    g_chain_saved_px += drawn_px * (steps.size() - 1);
+    if (cut) {
+        g_zero_saved_px += saved;
+        ++(area_count ? g_zero_cut : g_zero_skipped);
+    }
+    if (area_count == 0) {
+        t.zero_serial = t.written;      // (nothing recorded: the 0 pixels as they were)
+        return true;
+    }
+    const std::uint32_t way = depth ? 3u : any_swap ? 6u : 2u;
+    const std::uint32_t set_count = depth ? 3u : 1u;
+    auto draw = [&](VkCommandBuffer cmd) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, set_count, sets, 0, nullptr);
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+        const VkViewport vp{0, 0, float(t.pw()), float(t.ph()), 0, 1};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+    };
+    if (in_pass) {
+        g_.RecordInPass([&](VkCommandBuffer cmd) {
+            drawn_ = DrawState{};
+            // (As THE SHUFFLE IN THE PASS's: the draws' writes visible to the input attachment read; the draws after
+            // ordered behind its reads and writes.)
+            auto by_region = [&](VkPipelineStageFlags from, VkAccessFlags from_access, VkPipelineStageFlags to,
+                                 VkAccessFlags to_access) {
+                if (WhatIfSync()) return;
+                ++g_barriers;
+                ++g_barrier_by[kBarShuffle16];
+                VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                b.srcAccessMask = from_access;
+                b.dstAccessMask = to_access;
+                vkCmdPipelineBarrier(cmd, from, to, VK_DEPENDENCY_BY_REGION_BIT, 1, &b, 0, nullptr, 0, nullptr);
+            };
+            by_region(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            draw(cmd);
+            for (std::uint32_t a = 0; a < area_count; ++a) {
+                vkCmdSetScissor(cmd, 0, 1, &areas[a]);
+                ++g_draws;
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+            }
+            by_region(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            g_.MarkTagged(cmd, kProfShuffle, ShuffleTag(way, steps[0].fbp, steps[0].img, drawn_px));
+            drawn_ = DrawState{};
+        });
+    } else {
+        g_.Record([&](VkCommandBuffer cmd) {
+            drawn_ = DrawState{};
+            const VkImageLayout drawn_in = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
+            // (What wrote the target before: as the input-attachment draw's, a barrier where the layout stays.)
+            if (t.layout == drawn_in && !WhatIfSync()) {
+                ++g_barriers;
+                ++g_barrier_by[kBarShuffle16];
+                VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                     0, 1, &b, 0, nullptr, 0, nullptr);
+            }
+            if (depth) {
+                // (The depth move's: the depth sampled; local memory as the transfers and compute left it.)
+                Transition(cmd, *src, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                BuffersWrittenBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            }
+            Transition(cmd, t, drawn_in,
+                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            VkRenderingAttachmentInfo colour{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            colour.imageView = t.view;
+            colour.imageLayout = drawn_in;
+            colour.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            colour.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            for (std::uint32_t a = 0; a < area_count; ++a) {
+                VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                ri.renderArea = areas[a];
+                ri.layerCount = 1;
+                ri.colorAttachmentCount = 1;
+                ri.pColorAttachments = &colour;
+                ++g_passes;
+                vkCmdBeginRendering(cmd, &ri);
+                draw(cmd);
+                vkCmdSetScissor(cmd, 0, 1, &ri.renderArea);
+                ++g_draws;
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+                vkCmdEndRendering(cmd);
+            }
+            g_.MarkTagged(cmd, kProfShuffle, ShuffleTag(way, steps[0].fbp, steps[0].img, drawn_px));
+        });
+    }
+    if (cut) t.zero_serial = t.written;
+    return true;
 }
 
 void VulkanGsRenderer::RecordOneShuffle(const QueuedShuffle& q) {
@@ -3337,6 +4886,8 @@ void VulkanGsRenderer::RecordOneShuffle(const QueuedShuffle& q) {
     if (!shuffle_pipeline_ || target == targets_.end() || depth == depths_.end()) return;
     Image& t = target->second;
     Image& d = depth->second;
+    Wrote(t);                       // the shuffle's destination (DisplayedSerial)
+    ++g_shuffles_computed[ShuffleDraws() == 0 ? kShOff : kShKind];     // (a Z16 shuffle: no draw way for it)
     // The pixels to visit: the 32-bit pages the sprite's 16-bit pages are
     // (a page is 64 by 64 16-bit pixels, 64 by 32 32-bit ones, the same
     // memory) - its pixels lie among them; the view's rows into the target.
@@ -3352,9 +4903,16 @@ void VulkanGsRenderer::RecordOneShuffle(const QueuedShuffle& q) {
                                (s.aem ? 1u : 0u) | (s.fba ? 2u : 0u), t.scale.x, t.scale.y};
     g_.Record([&](VkCommandBuffer cmd) {
         drawn_ = DrawState{};
+        // A storage-less target (NeedsTwin): the pass on its twin, the visited pixels copied in (each one read, and
+        // written only where the shuffle changes it) and back after.
+        const VkRect2D region{{std::int32_t(t.EdgeX(rx0)), std::int32_t(t.EdgeY(ry0))},
+                              {t.EdgeX(rx1) - t.EdgeX(rx0), t.EdgeY(ry1) - t.EdgeY(ry0)}};
+        Image* twin = NeedsTwin(t) ? TwinIn(cmd, t, region, kTwinShuffle, 0) : nullptr;
+        if (NeedsTwin(t) && !twin) return;
+        Image& w = twin ? *twin : t;
         // One after another on the same image (two sprites can write the two
         // halves of a pixel): what the one before wrote, first.
-        if (t.layout == VK_IMAGE_LAYOUT_GENERAL && !WhatIfSync()) {
+        if (w.layout == VK_IMAGE_LAYOUT_GENERAL && !WhatIfSync()) {
             ++g_barriers;
             ++g_barrier_by[kBarZ16];
             VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -3365,15 +4923,16 @@ void VulkanGsRenderer::RecordOneShuffle(const QueuedShuffle& q) {
         }
         Transition(cmd, d, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        Transition(cmd, t, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        Transition(cmd, w, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        const VkDescriptorSet sets[2] = {StorageSet(t), DepthSampledSet(d)};
+        const VkDescriptorSet sets[2] = {StorageSet(w), DepthSampledSet(d)};
         if (!sets[0]) return;           // (WhatIfNoStorage)
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, shuffle_pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, shuffle_layout_, 0, 2, sets, 0, nullptr);
         vkCmdPushConstants(cmd, shuffle_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
         ++g_dispatches;
         vkCmdDispatch(cmd, (t.EdgeX(rx1) - t.EdgeX(rx0) + 7) / 8, (t.EdgeY(ry1) - t.EdgeY(ry0) + 7) / 8, 1);
+        if (twin) TwinOut(cmd, *twin, t, region, kTwinShuffle);
         g_.MarkTagged(cmd, kProfShuffle,
                       ShuffleTag(1, s.fbp, s.zbp,
                                  std::uint64_t(t.EdgeX(rx1) - t.EdgeX(rx0)) * (t.EdgeY(ry1) - t.EdgeY(ry0))));
@@ -3559,7 +5118,8 @@ std::uint64_t g_shuffle_moves = 0, g_shuffle_not_moves = 0, g_shuffle_not_tried[
 
 /* A shuffle from a colour image's 16-bit view (src_kind 1, 2): shuffle16.comp on the destination - a 32-bit target
    (its view's 16-bit pixels) or a 16-bit image itself (dst16) - from the source image. */
-void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std::int32_t period, bool swap) {
+void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std::int32_t period, bool swap,
+                                       ChainStep* plan) {
     // PS2HOST_GPU_LOG_SHUFFLES=<n>: the n-th 16-bit shuffle recorded and the 80 after it, one line each - a frame's
     // sequence of them (God of War II's comb: 26 a picture), to see which could be one pass.
     static const long log_from = [] {
@@ -3567,7 +5127,10 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
         return e ? std::atol(e) : -1L;
     }();
     static long recorded = 0;
-    if (log_from >= 0 && recorded >= log_from && recorded < log_from + 80)
+    // (`plan`: THE SHUFFLE CHAINS' look ahead - nothing logged, counted, marked written or recorded; plan->ok where
+    // the shuffle is a chain's step.)
+    if (plan) *plan = ChainStep{};
+    if (!plan && log_from >= 0 && recorded >= log_from && recorded < log_from + 80)
         std::fprintf(stderr, "[ps2gpu] shuffle16 #%ld: into %X/%u/%02X%s view %X/%02X x %d-%d y %d-%d run %d period %d "
                      "du %d dv %d from tex %X/%u/%02X img %X/%u/%02X %ux%u write16 %04X ta %02X/%02X flags %s%s\n",
                      recorded, unsigned(s.fbp), unsigned(s.fbw), unsigned(s.dst16 ? s.view_psm : 0u),
@@ -3576,7 +5139,7 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
                      unsigned(s.tex_psm), unsigned(s.img_fbp), unsigned(s.img_fbw), unsigned(s.img_psm),
                      unsigned(s.img_width), unsigned(s.img_height), unsigned(s.write16), unsigned(s.ta0),
                      unsigned(s.ta1), s.aem ? "AEM " : "", s.fba ? "FBA" : "");
-    ++recorded;
+    if (!plan) ++recorded;
     auto target = targets_.find(Key{s.fbp, s.fbw, s.dst16 ? s.view_psm : 0x00u});
     // (src_kind 3: the depth buffer's image.)
     const bool from_depth = s.src_kind == 3;
@@ -3586,7 +5149,7 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
                                   : source != targets_.end();
     static int complaints = 0;
     if (!shuffle16_pipeline_ || target == targets_.end() || !found) {
-        if (complaints < 5) {
+        if (!plan && complaints < 5) {
             ++complaints;
             std::fprintf(stderr, "[ps2gpu] a 16-bit shuffle was dropped: no %s (%X/%u/%02X <- %X/%u/%02X)\n",
                          !shuffle16_pipeline_ ? "pipeline" : target == targets_.end() ? "target" : "source",
@@ -3597,7 +5160,11 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
     }
     Image& t = target->second;
     Image& src = from_depth ? depth_source->second : swap ? t : source->second;
-    if (!(t.scale == src.scale) && complaints < 5) {
+    // THE ZERO SHUFFLES: the target's pixels known to be 0 till now (ZeroShuffles; marked written below).
+    const int zero_state = !ZeroShuffles() ? -1 : t.zero_serial == 0 ? kZeroNever
+                           : t.zero_serial != t.written ? kZeroWritten : kZeroWhys;   // (kZeroWhys: known)
+    if (!plan) Wrote(t);            // the shuffle's destination (DisplayedSerial)
+    if (!plan && !(t.scale == src.scale) && complaints < 5) {
         ++complaints;
         std::fprintf(stderr, "[ps2gpu] a 16-bit shuffle between images at two scales (%X/%u and %X/%u)\n",
                      unsigned(s.fbp), unsigned(s.fbw), unsigned(s.img_fbp), unsigned(s.img_fbw));
@@ -3743,12 +5310,12 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
                          m.why, m.wx, m.wy, s.fbp, s.fbw, s.view_fbp, s.view_psm, s.x0, s.x1, s.y0, s.y1, run, period,
                          s.du, s.dv, s.tbp, s.tbw, s.tex_psm, s.img_fbp, s.img_fbw, s.img_psm, s.img_width,
                          s.img_height, s.src_kind, rx0, rx1, ry0, ry1);
-        ++(move ? g_shuffle_moves : g_shuffle_not_moves);
-    } else if (move_on) {
+        if (!plan) ++(move ? g_shuffle_moves : g_shuffle_not_moves);
+    } else if (move_on && !plan) {
         // Not tried: why (counted).
         ++g_shuffle_not_tried[swap ? 0 : s.dst16 ? 1 : (s.src_kind != 1 && s.src_kind != 3) ? 2 : !(ss == t.scale) ? 3 : 4];
     }
-    if (move_on && move_log) {
+    if (move_on && move_log && !plan) {
         static std::uint64_t seen = 0;
         ++seen;
         if (seen == 1 || seen == 100 || seen == 1000 || seen % 10000 == 0)
@@ -3764,11 +5331,392 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
     // alone; WRONG pictures, upper bounds at 4.5x.)
     if ((WhatIfPasses() == 6 && move) || (WhatIfPasses() == 7 && swap) || (WhatIfPasses() == 8 && s.dst16) ||
         (WhatIfPasses() == 9 && move && s.src_kind == 3)) return;   // (nomovez: the depth-source moves alone)
+    // THE SHUFFLE DRAWS (PS2HOST_GPU_SHUFFLE_DRAWS, P 2026-12-15): a move or a whole swap as one fragment draw into the
+    // target - shuffle16.comp's own arithmetic as a fragment shader (MoveTexel, Written), its pixels the dispatch's
+    // (the scissor: ScaleEdge of the rectangle, inside the image), the channels the shuffle writes by the pipeline's
+    // write mask - where FRAME's mask writes whole bytes of each 16-bit half (then every bit of a written channel is
+    // the shuffle's, and a channel not written is left as the compute pass's store left it: unchanged). Not a
+    // compute pass over the target (God of War II at 5x: three full-picture moves and a swap a frame, ~9 % of the
+    // GPU, with the pass end, the target's change to GENERAL and back, and its read-modify-write). The source sampled
+    // at the same image pixel; the target itself (a swap; a move within one image) in the feedback-loop layout -
+    // each fragment reads its own pixel before writing it and no other fragment of the draw writes that pixel, the
+    // one case VK_EXT_attachment_feedback_loop_layout leaves free of races - where the device has it; else, and for
+    // the shuffles that are no move or whole swap, the compute pass. Counted by why (the profile's "shuffles:").
+    int compute_why = kShOff;       // (why the compute pass below: the twins' line by way and why)
+    {
+        const std::uint32_t lo_byte = s.write16 & 0xFFu, hi_byte = (s.write16 >> 8) & 0xFFu;
+        const bool bytes = (lo_byte == 0u || lo_byte == 0xFFu) && (hi_byte == 0u || hi_byte == 0xFFu) && s.write16;
+        const bool self = !from_depth && &src == &t;
+        int why = -1;
+        const int mode = ShuffleDraws();
+        if (mode == 0) why = kShOff;
+        else if (!(move || swap_whole) || (move_params.flags & (8192u | 16384u)) != 0u) why = kShKind;
+        else if (!bytes) why = kShMask;
+        else if (self && mode != 1) why = kShSelf;
+        // The channels written: a move's half (bytes 2h, 2h + 1), a swap's both halves; of each half the bytes FRAME
+        // writes (the low byte R / B, the high G / A).
+        std::uint32_t mask = 0;
+        for (std::uint32_t h = 0; h < 2u; ++h) {
+            if (move && h != std::uint32_t(move_params.du)) continue;
+            if (lo_byte) mask |= 1u << (2u * h);
+            if (hi_byte) mask |= 2u << (2u * h);
+        }
+        // A draw reading its own target (PS2HOST_GPU_TARGET_USAGE): through the feedback loop where the target has
+        // that usage; through an input attachment where it has that one (dynamic rendering local read: the fragment's
+        // own pixel, as the load left it - all the draw reads of it); else from a snapshot - the draw's rectangle
+        // copied into an image of the target's size first (Snapshot), sampled there at the same pixel as a source of
+        // its own: the pixels as they were before the draw. The compute pass only where no snapshot can be made.
+        int self_read = -1;
+        Image* snap = nullptr;
+        VkPipeline input_pipeline = VK_NULL_HANDLE;
+        VkDescriptorSet input_set = VK_NULL_HANDLE;
+        if (why < 0 && self) {
+            if (g_feedback_loop && (t.usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)) self_read = kSelfLoop;
+            else if (g_local_read && (t.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
+                     (input_pipeline = InputDrawPipeline(mask)) != VK_NULL_HANDLE &&
+                     (input_set = InputSet(t)) != VK_NULL_HANDLE)
+                self_read = kSelfInput;
+            else if ((snap = Snapshot(t)) != nullptr) self_read = kSelfSnapshot;
+            else why = kShSelf;
+        }
+        const bool loop = self_read == kSelfLoop;
+        const bool input = self_read == kSelfInput;
+        const Shuffle16Params& draw_params = move ? move_params : params;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkDescriptorSet sets[2] = {};
+        if (why < 0) {
+            pipeline = input ? input_pipeline : ShuffleDrawPipeline(from_depth, loop, mask);
+            sets[0] = from_depth ? DepthSampledSet(src)
+                      : input    ? input_set
+                      : snap     ? ShuffleSourceSet(*snap, false)
+                                 : ShuffleSourceSet(src, loop);
+            sets[1] = swizzle_set_;
+            if (!pipeline || !sets[0] || (from_depth && !sets[1])) why = kShNoPipeline;
+        }
+        if (why >= 0) {
+            if (plan) return;
+            ++g_shuffles_computed[why];
+            compute_why = why;
+        } else {
+            // The dispatch's bounds (shuffle16.comp's main: ScaleEdge of the rectangle's GS pixels, inside the image).
+            const std::uint32_t qx = std::max(t.scale.x, kScaleOne), qy = std::max(t.scale.y, kScaleOne);
+            const std::uint32_t x0 = std::min(ScaleEdge(draw_params.rx0, qx), t.pw());
+            const std::uint32_t y0 = std::min(ScaleEdge(draw_params.ry0, qy), t.ph());
+            const std::uint32_t x1 = std::min(ScaleEdge(draw_params.rx0 + draw_params.cols, qx), t.pw());
+            const std::uint32_t y1 = std::min(ScaleEdge(draw_params.ry0 + draw_params.rows, qy), t.ph());
+            if (x1 <= x0 || y1 <= y0) return;
+            // THE SHUFFLE CHAINS' look ahead: a step where the draw is a move within the target or a whole swap
+            // through the input attachment, or a move from the depth buffer into a target with that usage.
+            if (plan) {
+                const bool depth_step = from_depth && move && g_local_read &&
+                                        (t.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) && !GeneralTargets();
+                if (!((self && input) || depth_step)) return;
+                plan->ok = true;
+                plan->t = &t;
+                plan->src = &src;
+                plan->depth = from_depth;
+                plan->swap = swap;
+                plan->params = draw_params;
+                plan->mask = mask;
+                plan->x0 = x0, plan->y0 = y0, plan->x1 = x1, plan->y1 = y1;
+                plan->zero_state = zero_state;
+                plan->keeps = (s.write16 & 0x8000u) == 0u || (!s.fba && (s.aem || s.ta0 < 0x80u));
+                plan->way = swap ? 6u : (draw_params.flags & 4096u) ? 3u : 2u;
+                plan->fbp = s.fbp;
+                plan->img = from_depth ? s.zbp : s.img_fbp;
+                return;
+            }
+            // THE ZERO SHUFFLES (ZeroShuffles): a move within the target or a whole swap reads each pixel's own word
+            // (MoveTexel's SourceWord at the fragment's pixel; the swap's) - over the target's pixels known to be 0,
+            // each reads 0 and writes Written(0): 0 again where TEXA's alpha for a 0 texel and FBA leave the alpha
+            // bit 0 or FRAME's mask keeps it (a swap's halves the same; FuseShuffles' TexaKeeps). Those pixels left
+            // out: drawn only where the rectangle lies outside them - up to four strips, each a pass of its own (on
+            // a tiler a render area as large as the rectangle would load and store it all) - or not at all. The
+            // pixels drawn see what they would have (the snapshot, the loop, the input attachment: each its own).
+            VkRect2D areas[4];
+            std::uint32_t area_count = 0;
+            bool cut = false;
+            if (zero_state >= 0 && self && (swap_whole || move)) {
+                const bool keeps = (s.write16 & 0x8000u) == 0u || (!s.fba && (s.aem || s.ta0 < 0x80u));
+                const std::uint32_t zx0 = std::max(x0, t.zero_x0), zx1 = std::min(x1, t.zero_x1);
+                const std::uint32_t zy0 = std::max(y0, t.zero_y0), zy1 = std::min(y1, t.zero_y1);
+                const int not_why = zero_state != kZeroWhys ? zero_state
+                                    : !keeps                ? int(kZeroTexa)
+                                    : (zx0 >= zx1 || zy0 >= zy1) ? int(kZeroApart) : -1;
+                if (not_why >= 0) {
+                    ++g_zero_why_not[not_why];
+                    static int told = 0;
+                    if (ZeroLog() && told < 40) {
+                        ++told;
+                        static const char* const kWhy[kZeroWhys] = {"no zero batch since the image was made",
+                                                                    "written since its zero batch",
+                                                                    "the rectangle apart from its 0 pixels",
+                                                                    "TEXA / FBA write the alpha bit"};
+                        std::fprintf(stderr, "[ps2gpu] zero: %s into %X/%u %u-%u x %u-%u not cut: %s (0 pixels %u-%u x "
+                                     "%u-%u)\n", swap ? "swap" : "move", unsigned(s.fbp), unsigned(s.fbw), x0, x1, y0,
+                                     y1, kWhy[not_why], t.zero_x0, t.zero_x1, t.zero_y0, t.zero_y1);
+                    }
+                } else {
+                    cut = true;
+                    auto strip = [&](std::uint32_t ax0, std::uint32_t ay0, std::uint32_t ax1, std::uint32_t ay1) {
+                        if (ax1 > ax0 && ay1 > ay0)
+                            areas[area_count++] = VkRect2D{{std::int32_t(ax0), std::int32_t(ay0)}, {ax1 - ax0, ay1 - ay0}};
+                    };
+                    strip(x0, y0, x1, zy0);         // above
+                    strip(x0, zy1, x1, y1);         // below
+                    strip(x0, zy0, zx0, zy1);       // left
+                    strip(zx1, zy0, x1, zy1);       // right
+                    g_zero_saved_px += std::uint64_t(zx1 - zx0) * (zy1 - zy0);
+                    ++(area_count ? g_zero_cut : g_zero_skipped);
+                }
+            }
+            if (!cut) areas[area_count++] = VkRect2D{{std::int32_t(x0), std::int32_t(y0)}, {x1 - x0, y1 - y0}};
+            if (area_count == 0) {
+                t.zero_serial = t.written;      // (nothing recorded: the 0 pixels as they were)
+                return;
+            }
+            ++g_shuffles_drawn;
+            std::uint64_t drawn_px = 0;
+            for (std::uint32_t a = 0; a < area_count; ++a)
+                drawn_px += std::uint64_t(areas[a].extent.width) * areas[a].extent.height;
+            const int drawn_way = swap ? kDrawnSwap : from_depth ? kDrawnDepthMove : kDrawnMove;
+            ++g_drawn_way[drawn_way];
+            g_drawn_way_px[drawn_way] += drawn_px;
+            const VkPipelineLayout layout = from_depth ? shuffle_depth_draw_layout_
+                                            : input    ? shuffle_input_layout_
+                                                       : shuffle_draw_layout_;
+            const std::uint32_t way = swap ? 6u : (draw_params.flags & 4096u) ? 3u : 2u;
+            if (self_read >= 0) ++g_self_reads[self_read];
+            /* THE SHUFFLE IN THE PASS (ShuffleInPass 1): a self move / whole swap through the input attachment into
+               the target the draws' pass is open on, in the local-read layout, its rectangle (strips) inside the
+               pass's render area - drawn in that pass: the same pipeline but for the pass's depth and stencil formats
+               (neither tested nor written: those attachments untouched), the same input attachment, write mask,
+               viewport, scissors and push constants, so the same fragments write the same bytes; each reads its own
+               pixel after a by-region barrier makes the draws' writes before it visible to the input attachment read,
+               as the pass's end and the load of a pass of its own did; a second one orders the draws after it behind
+               its reads and writes, as the end of its pass did. Not the end of the draws' pass and its beginning
+               again after (a tiler's loads and stores of the colour, depth and stencil; two full barriers). */
+            // BLACK ALPHA SKIP: this draw writes the target's alpha byte alone (mask 8) at every pixel of its one
+            // rectangle (no strips cut), from the depth buffer - Written(0, ...): nothing of the alpha before. Notes on
+            // this target within it, of this same open recording with no unsafe Record since: their triangles
+            // collapsed in their upload (not yet handed to the GPU). The rest on this target dropped.
+            if (!alpha_dead_.empty()) {
+                const bool over = from_depth && move && !swap && mask == 8u && !cut && area_count == 1 && g_.recording();
+                const std::uint64_t unsafe = UnsafeRecords();
+                const bool force = g_black_alpha_test.load(std::memory_order_relaxed) == 2;   // (tests: wrong)
+                std::size_t kept = 0;
+                for (std::size_t k = 0; k < alpha_dead_.size(); ++k) {
+                    const AlphaDead& e = alpha_dead_[k];
+                    if (e.image != t.image) {
+                        alpha_dead_[kept++] = e;
+                        continue;
+                    }
+                    const bool inside = draw_params.rx0 <= e.x0 && draw_params.ry0 <= e.y0 &&
+                                        draw_params.rx0 + draw_params.cols >= e.x1 && draw_params.ry0 + draw_params.rows >= e.y1;
+                    static int told = 0;
+                    if (move_log && told < 24) {
+                        ++told;
+                        std::fprintf(stderr, "[ps2gpu] BLACK ALPHA: depth %d move %d swap %d mask %u cut %d areas %u open %d "
+                                     "recording %llu/%llu unsafe +%llu (last Record at line %d) rect %u-%u x %u-%u batch %u-%u x %u-%u\n",
+                                     from_depth ? 1 : 0, move ? 1 : 0, swap ? 1 : 0, mask, cut ? 1 : 0, area_count,
+                                     g_.recording() ? 1 : 0, (unsigned long long)e.recording,
+                                     (unsigned long long)g_.recording_id(), (unsigned long long)(unsafe - e.unsafe), g_record_line,
+                                     draw_params.rx0, draw_params.rx0 + draw_params.cols, draw_params.ry0,
+                                     draw_params.ry0 + draw_params.rows, e.x0, e.x1, e.y0, e.y1);
+                    }
+                    if (over && e.recording == g_.recording_id() && (force || e.unsafe == unsafe) && inside) {
+                        for (std::uint32_t i = 0; i < e.count; ++i) e.up[i].x = e.up[i].y = 0.0f;
+                        g_black_alpha += e.count / 3;
+                    }
+                }
+                alpha_dead_.resize(kept);
+            }
+            bool in_pass = false;
+            if (input && ShuffleInPass() == 1) {
+                bool inside = true;
+                for (std::uint32_t a = 0; a < area_count; ++a)
+                    inside = inside && areas[a].offset.x >= open_area_.offset.x &&
+                             areas[a].offset.y >= open_area_.offset.y &&
+                             std::uint64_t(areas[a].offset.x) + areas[a].extent.width <=
+                                 std::uint64_t(open_area_.offset.x) + open_area_.extent.width &&
+                             std::uint64_t(areas[a].offset.y) + areas[a].extent.height <=
+                                 std::uint64_t(open_area_.offset.y) + open_area_.extent.height;
+                const VkPipeline in_pass_pipeline = open_target_ == &t ? InputDrawPipeline(mask, true) : VK_NULL_HANDLE;
+                const int not_why = open_target_ != &t                                   ? int(kInPassNoPass)
+                                    : open_layout_ != VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR ? int(kInPassLayout)
+                                    : !inside                                             ? int(kInPassArea)
+                                    : !in_pass_pipeline                                   ? int(kInPassPipeline)
+                                                                                          : -1;
+                if (not_why >= 0) {
+                    ++g_in_pass_not[not_why];
+                } else {
+                    in_pass = true;
+                    pipeline = in_pass_pipeline;
+                    ++g_in_pass;
+                }
+            }
+            if (in_pass) {
+                g_.RecordInPass([&](VkCommandBuffer cmd) {
+                    drawn_ = DrawState{};
+                    // (A barrier in a dynamic rendering pass: local read's - framebuffer stages, by region, the
+                    // attachment in the local-read layout.)
+                    auto by_region = [&](VkPipelineStageFlags from, VkAccessFlags from_access, VkPipelineStageFlags to,
+                                         VkAccessFlags to_access) {
+                        if (WhatIfSync()) return;
+                        ++g_barriers;
+                        ++g_barrier_by[kBarShuffle16];
+                        VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                        b.srcAccessMask = from_access;
+                        b.dstAccessMask = to_access;
+                        vkCmdPipelineBarrier(cmd, from, to, VK_DEPENDENCY_BY_REGION_BIT, 1, &b, 0, nullptr, 0, nullptr);
+                    };
+                    by_region(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, sets, 0, nullptr);
+                    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof draw_params, &draw_params);
+                    const VkViewport vp{0, 0, float(t.pw()), float(t.ph()), 0, 1};
+                    vkCmdSetViewport(cmd, 0, 1, &vp);
+                    for (std::uint32_t a = 0; a < area_count; ++a) {
+                        vkCmdSetScissor(cmd, 0, 1, &areas[a]);
+                        ++g_draws;
+                        vkCmdDraw(cmd, 3, 1, 0, 0);
+                    }
+                    by_region(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+                    g_.MarkTagged(cmd, kProfShuffle, ShuffleTag(way, s.fbp, s.img_fbp, drawn_px));
+                    drawn_ = DrawState{};
+                });
+                if (cut) t.zero_serial = t.written;
+                return;
+            }
+            g_.Record([&](VkCommandBuffer cmd) {
+                drawn_ = DrawState{};
+                if (snap) {
+                    // The snapshot: the rectangle as it is now (after every write before - Transition's barrier),
+                    // then sampled by the draw.
+                    Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    ToTransferDst(cmd, *snap);
+                    for (std::uint32_t a = 0; a < area_count; ++a) CopyRect(cmd, t, *snap, areas[a], g_snapshot_px);
+                    Transition(cmd, *snap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                }
+                // (An input attachment's read: the local-read layout, which the attachment and its descriptor share.)
+                const VkImageLayout drawn_in = loop    ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+                                               : input ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
+                                               : GeneralTargets() ? VK_IMAGE_LAYOUT_GENERAL
+                                                                  : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                // What wrote the target before (an earlier pass's draws, a compute pass, a copy): a layout change's
+                // own barrier (Transition) where it changes; this one where it does not - a draw reading its own
+                // target (the feedback loop, an input attachment) must see the writes before it, and its writes
+                // follow theirs.
+                if (t.layout == drawn_in && !WhatIfSync()) {
+                    ++g_barriers;
+                    ++g_barrier_by[kBarShuffle16];
+                    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                    b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                         0, 1, &b, 0, nullptr, 0, nullptr);
+                }
+                if (from_depth) {
+                    // The depth sampled; local memory (a Z24 word's top byte) as the transfers and compute left it.
+                    Transition(cmd, src, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                    BuffersWrittenBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                } else if (!self) {
+                    Transition(cmd, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                }
+                Transition(cmd, t, drawn_in,
+                           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                               (loop ? VK_ACCESS_SHADER_READ_BIT : 0u) |
+                               (input ? VK_ACCESS_INPUT_ATTACHMENT_READ_BIT : 0u),
+                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                               (loop || input ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0u));
+                static const bool profile_split = [] {
+                    const char* e = std::getenv("PS2HOST_GPU_PROFILE_SPLIT");
+                    return e && *e == '1';
+                }();
+                if (profile_split) g_.Mark(cmd, kProfOther);
+                VkRenderingAttachmentInfo colour{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                colour.imageView = t.view;
+                colour.imageLayout = drawn_in;
+                colour.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                colour.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                // The rectangle (or THE ZERO SHUFFLES' strips, each its own pass) alone: what lies outside the render
+                // area is left as it is.
+                for (std::uint32_t a = 0; a < area_count; ++a) {
+                    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                    ri.renderArea = areas[a];
+                    ri.layerCount = 1;
+                    ri.colorAttachmentCount = 1;
+                    ri.pColorAttachments = &colour;
+                    ++g_passes;
+                    vkCmdBeginRendering(cmd, &ri);
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, from_depth ? 2 : 1, sets,
+                                            0, nullptr);
+                    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof draw_params, &draw_params);
+                    const VkViewport vp{0, 0, float(t.pw()), float(t.ph()), 0, 1};
+                    vkCmdSetViewport(cmd, 0, 1, &vp);
+                    vkCmdSetScissor(cmd, 0, 1, &ri.renderArea);
+                    ++g_draws;
+                    vkCmdDraw(cmd, 3, 1, 0, 0);
+                    vkCmdEndRendering(cmd);
+                }
+                // (The same tags as the compute pass's: the profile's lines compare old and new.)
+                g_.MarkTagged(cmd, kProfShuffle, ShuffleTag(way, s.fbp, from_depth ? s.zbp : s.img_fbp, drawn_px));
+            });
+            // (Cut: the 0 pixels left as they were - kept known past this shuffle's own mark.)
+            if (cut) t.zero_serial = t.written;
+            return;
+        }
+    }
     g_.Record([&](VkCommandBuffer cmd) {
         drawn_ = DrawState{};
+        // Storage-less images (NeedsTwin): a source read sampled (shuffle16.comp's SAMPLED_SOURCE builds; the target
+        // itself as well where it is its own source - its pixels as they were before the pass, which is what the
+        // pass reads of them), the target's pass on a twin: the dispatch's pixels copied in (each read, and written
+        // only where covered) and back after. Where the SAMPLED_SOURCE builds were not made: the source on a twin -
+        // all of it (a texel may come from anywhere in it); the target its own source: all of it into its twin.
+        const bool self = !from_depth && &src == &t;
+        const bool sampled =
+            !from_depth && NeedsTwin(src) && shuffle16_sampled_pipeline_ && ShuffleSourceSet(src, false) != VK_NULL_HANDLE;
+        const std::uint32_t dx0 = move ? move_params.rx0 : rx0, dy0 = move ? move_params.ry0 : ry0;
+        const std::uint32_t dx1 = move ? move_params.rx0 + move_params.cols : rx1;
+        const std::uint32_t dy1 = move ? move_params.ry0 + move_params.rows : ry1;
+        const VkRect2D region{{std::int32_t(t.EdgeX(dx0)), std::int32_t(t.EdgeY(dy0))},
+                              {t.EdgeX(dx1) - std::min(t.EdgeX(dx0), t.EdgeX(dx1)),
+                               t.EdgeY(dy1) - std::min(t.EdgeY(dy0), t.EdgeY(dy1))}};
+        Image* twin = nullptr;
+        Image* src_twin = nullptr;
+        if (NeedsTwin(t)) {
+            twin = TwinIn(cmd, t, self && !sampled ? VkRect2D{{0, 0}, {t.pw(), t.ph()}} : region, kTwinShuffle16, 0);
+            if (!twin) return;
+        }
+        if (!from_depth && !self && NeedsTwin(src) && !sampled) {
+            src_twin = TwinIn(cmd, src, VkRect2D{{0, 0}, {src.pw(), src.ph()}}, kTwinShuffle16, 1);
+            if (!src_twin) return;
+            ++g_twin16_sources;
+        }
+        if (twin || src_twin) {
+            const std::uint32_t way = move ? ((move_params.flags & 4096u) ? 3u : 2u) : swap ? 6u : s.dst16 ? 7u
+                                      : use_table ? 4u : 5u;
+            ++g_twin16[way][compute_why][self ? 1 : 0];
+        }
+        Image& tw = twin ? *twin : t;
+        Image& sw = src_twin ? *src_twin : self && !sampled ? tw : src;
         // One after another on the same images (two sprites can write the two halves of a pixel; the next reads what
         // this one wrote): what the one before wrote, first.
-        if ((t.layout == VK_IMAGE_LAYOUT_GENERAL || src.layout == VK_IMAGE_LAYOUT_GENERAL) && !WhatIfSync()) {
+        if ((tw.layout == VK_IMAGE_LAYOUT_GENERAL || sw.layout == VK_IMAGE_LAYOUT_GENERAL) && !WhatIfSync()) {
             ++g_barriers;
             ++g_barrier_by[kBarShuffle16];
             VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -3782,10 +5730,13 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
             Transition(cmd, src, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             BuffersWrittenBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        } else if (&src != &t) {
-            Transition(cmd, src, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        } else if (sampled) {
+            Transition(cmd, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        } else if (!self) {
+            Transition(cmd, sw, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         }
-        Transition(cmd, t, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        Transition(cmd, tw, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         Transition(cmd, shuffle_table_, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -3799,14 +5750,24 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
         if (profile_split) g_.Mark(cmd, kProfOther);
         // (WORDS: both images through their R32_UINT views, where both have one - the same results, no float
         // conversion at each load and store.)
-        const bool words = !from_depth && shuffle16_words_pipeline_ && WordsStorageSet(t) && WordsStorageSet(src);
-        const VkDescriptorSet sets[4] = {words ? WordsStorageSet(t) : StorageSet(t),
-                                         from_depth ? DepthSampledSet(src) : words ? WordsStorageSet(src) : StorageSet(src),
+        // (A sampled source: the target alone through its words, where that build was made.)
+        const bool words = !from_depth && shuffle16_words_pipeline_ && WordsStorageSet(tw) &&
+                           (sampled ? shuffle16_sampled_words_pipeline_ != VK_NULL_HANDLE : WordsStorageSet(sw) != VK_NULL_HANDLE);
+        const VkDescriptorSet sets[4] = {words ? WordsStorageSet(tw) : StorageSet(tw),
+                                         from_depth ? DepthSampledSet(src)
+                                         : sampled  ? ShuffleSourceSet(src, false)
+                                         : words    ? WordsStorageSet(sw)
+                                                    : StorageSet(sw),
                                          StorageSet(shuffle_table_), swizzle_set_};
         if (!sets[0] || !sets[1]) return;   // (WhatIfNoStorage)
-        const VkPipelineLayout layout16 = from_depth ? shuffle16_depth_layout_ : shuffle16_layout_;
+        const VkPipelineLayout layout16 = from_depth ? shuffle16_depth_layout_
+                                          : sampled  ? shuffle16_sampled_layout_
+                                                     : shuffle16_layout_;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                          from_depth ? shuffle16_depth_pipeline_ : words ? shuffle16_words_pipeline_ : shuffle16_pipeline_);
+                          from_depth ? shuffle16_depth_pipeline_
+                          : sampled  ? (words ? shuffle16_sampled_words_pipeline_ : shuffle16_sampled_pipeline_)
+                          : words    ? shuffle16_words_pipeline_
+                                     : shuffle16_pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout16, 0, from_depth ? 4 : 3, sets, 0, nullptr);
         // The table between shuffles and between its two dispatches: compute to compute, its reads and writes.
         auto table_barrier = [&] {
@@ -3832,6 +5793,7 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
             ++g_compute[1];
             g_compute_px[1] += std::uint64_t(t.EdgeX(mx1) - t.EdgeX(move_params.rx0)) *
                                (t.EdgeY(my1) - t.EdgeY(move_params.ry0));
+            if (twin) TwinOut(cmd, *twin, t, region, kTwinShuffle16);
             return;
         }
         if (use_table) {
@@ -3844,6 +5806,7 @@ void VulkanGsRenderer::RecordShuffle16(const GsShuffle& s, std::int32_t run, std
         vkCmdPushConstants(cmd, layout16, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
         ++g_dispatches;
         vkCmdDispatch(cmd, (t.EdgeX(rx1) - t.EdgeX(rx0) + 7) / 8, (t.EdgeY(ry1) - t.EdgeY(ry0) + 7) / 8, 1);
+        if (twin) TwinOut(cmd, *twin, t, region, kTwinShuffle16);
         g_.MarkTagged(cmd, kProfShuffle,
                       ShuffleTag(swap ? 6 : s.dst16 ? 7 : use_table ? 4 : 5, s.fbp, from_depth ? s.zbp : s.img_fbp,
                                  std::uint64_t(t.EdgeX(rx1) - t.EdgeX(rx0)) * (t.EdgeY(ry1) - t.EdgeY(ry0))));
@@ -3899,6 +5862,7 @@ void VulkanGsRenderer::ConvertTarget(std::uint32_t fbp, std::uint32_t fbw, std::
     Flush();
     Image& t = made->second;
     Image& s = source->second;
+    Wrote(t);                       // the conversion's result (DisplayedSerial)
     if (first_row >= t.height) return;
     rows = std::min(rows, t.height - first_row);
     const std::uint32_t y0 = t.EdgeY(first_row), y1 = t.EdgeY(first_row + rows);
@@ -3908,16 +5872,34 @@ void VulkanGsRenderer::ConvertTarget(std::uint32_t fbp, std::uint32_t fbw, std::
     g_.Record([&](VkCommandBuffer cmd) {
         drawn_ = DrawState{};
         MemoryBarrier(cmd);
-        Transition(cmd, s, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        Transition(cmd, t, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        // Storage-less images (NeedsTwin): the target's pass on a twin - its rows copied in (convert.comp leaves
+        // pixels it has no source for as they were) and back after; the source read sampled (convert.comp's
+        // SAMPLED_SOURCE build; where that was not made, all of it into a second twin).
+        const VkRect2D region{{0, std::int32_t(y0)}, {t.pw(), y1 - y0}};
+        Image* twin = NeedsTwin(t) ? TwinIn(cmd, t, region, kTwinConvert, 0) : nullptr;
+        if (NeedsTwin(t) && !twin) return;
+        const bool sampled = NeedsTwin(s) && convert_sampled_pipeline_ && ShuffleSourceSet(s, false) != VK_NULL_HANDLE;
+        Image* src_twin = NeedsTwin(s) && !sampled
+                              ? TwinIn(cmd, s, VkRect2D{{0, 0}, {s.pw(), s.ph()}}, kTwinConvert, 1) : nullptr;
+        if (NeedsTwin(s) && !sampled && !src_twin) return;
+        Image& tw = twin ? *twin : t;
+        Image& sw = src_twin ? *src_twin : s;
+        if (sampled)
+            Transition(cmd, s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        else
+            Transition(cmd, sw, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        Transition(cmd, tw, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        const VkDescriptorSet sets[2] = {StorageSet(t), StorageSet(s)};
+        const VkDescriptorSet sets[2] = {StorageSet(tw), sampled ? ShuffleSourceSet(s, false) : StorageSet(sw)};
         if (!sets[0] || !sets[1]) return;   // (WhatIfNoStorage)
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, convert_pipeline_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, convert_layout_, 0, 2, sets, 0, nullptr);
-        vkCmdPushConstants(cmd, convert_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
+        const VkPipelineLayout layout = sampled ? convert_sampled_layout_ : convert_layout_;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sampled ? convert_sampled_pipeline_ : convert_pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, sets, 0, nullptr);
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
         ++g_dispatches;
         vkCmdDispatch(cmd, (t.pw() + 7) / 8, (y1 - y0 + 7) / 8, 1);
+        if (twin) TwinOut(cmd, *twin, t, region, kTwinConvert);
         g_.MarkTagged(cmd, kProfConvert, ConvertTag(0, src_psm, psm, src_fbw, fbw, rows));
         ++g_compute[2];
         g_compute_px[2] += std::uint64_t(t.pw()) * (y1 - y0);
@@ -3938,26 +5920,77 @@ void VulkanGsRenderer::ConvertDepthToTarget(std::uint32_t fbp, std::uint32_t fbw
     Flush();
     Image& t = made->second;
     Image& d = z->second;
+    Wrote(t);                       // the conversion's result (DisplayedSerial)
     if (first_row >= t.height) return;
     rows = std::min(rows, t.height - first_row);
     const std::uint32_t y0 = t.EdgeY(first_row), y1 = t.EdgeY(first_row + rows);
     if (y1 <= y0) return;
     const std::uint32_t params[11] = {fbp * 32, fbw, psm, zpsm, y0, y1 - y0, d.width, d.height, t.scale.x, t.scale.y,
                                       z_fbw};
+    // A storage-less target (NeedsTwin): zconvert.comp's FRAGMENT build drawn into it over the rows (the dispatch's
+    // pixels: the render area and scissor), Z24's three bytes by the write mask RGB, Z32's four by RGBA; untouched
+    // pixels discarded. (Where its pipeline was not made: the compute pass on a twin, below.)
+    const VkPipeline draw = NeedsTwin(t) ? zconvert_draw_pipelines_[zpsm == 0x31u ? 0 : 1] : VK_NULL_HANDLE;
+    if (draw && DepthSampledSet(d)) {
+        g_.Record([&](VkCommandBuffer cmd) {
+            drawn_ = DrawState{};
+            MemoryBarrier(cmd);         // (also between draws into the target before and this one)
+            Transition(cmd, d, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            const VkImageLayout drawn_in =
+                GeneralTargets() ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            Transition(cmd, t, drawn_in, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            VkRenderingAttachmentInfo colour{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            colour.imageView = t.view;
+            colour.imageLayout = drawn_in;
+            colour.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            colour.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, std::int32_t(y0)}, {t.pw(), y1 - y0}};    // (the dispatch's rows, every column)
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &colour;
+            ++g_passes;
+            vkCmdBeginRendering(cmd, &ri);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw);
+            const VkDescriptorSet set = DepthSampledSet(d);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, zconvert_draw_layout_, 0, 1, &set, 0, nullptr);
+            vkCmdPushConstants(cmd, zconvert_draw_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof params, params);
+            const VkViewport vp{0, 0, float(t.pw()), float(t.ph()), 0, 1};
+            vkCmdSetViewport(cmd, 0, 1, &vp);
+            vkCmdSetScissor(cmd, 0, 1, &ri.renderArea);
+            ++g_draws;
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+            g_.MarkTagged(cmd, kProfConvert, ConvertTag(1, zpsm, psm, z_fbw, fbw, rows));
+            ++g_compute[3];
+            g_compute_px[3] += std::uint64_t(t.pw()) * (y1 - y0);
+            MemoryBarrier(cmd);
+        });
+        return;
+    }
     g_.Record([&](VkCommandBuffer cmd) {
         drawn_ = DrawState{};
         MemoryBarrier(cmd);
+        // A storage-less target (NeedsTwin): the pass on its twin, the rows copied in (zconvert.comp keeps a Z24
+        // pixel's top byte, and leaves pixels without depth as they were) and back after.
+        const VkRect2D region{{0, std::int32_t(y0)}, {t.pw(), y1 - y0}};
+        Image* twin = NeedsTwin(t) ? TwinIn(cmd, t, region, kTwinZConvert, 0) : nullptr;
+        if (NeedsTwin(t) && !twin) return;
+        Image& tw = twin ? *twin : t;
         Transition(cmd, d, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        Transition(cmd, t, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        Transition(cmd, tw, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        const VkDescriptorSet sets[2] = {StorageSet(t), DepthSampledSet(d)};
+        const VkDescriptorSet sets[2] = {StorageSet(tw), DepthSampledSet(d)};
         if (!sets[0]) return;           // (WhatIfNoStorage)
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, zconvert_pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, zconvert_layout_, 0, 2, sets, 0, nullptr);
         vkCmdPushConstants(cmd, zconvert_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
         ++g_dispatches;
         vkCmdDispatch(cmd, (t.pw() + 7) / 8, (y1 - y0 + 7) / 8, 1);
+        if (twin) TwinOut(cmd, *twin, t, region, kTwinZConvert);
         g_.MarkTagged(cmd, kProfConvert, ConvertTag(1, zpsm, psm, z_fbw, fbw, rows));
         ++g_compute[3];
         g_compute_px[3] += std::uint64_t(t.pw()) * (y1 - y0);
@@ -4035,6 +6068,49 @@ void VulkanGsRenderer::DepthRowsFromMemory(std::uint32_t zbp, std::uint32_t widt
     });
 }
 
+void VulkanGsRenderer::ClearDepthRects(std::uint32_t zbp, std::uint32_t width, std::uint32_t height,
+                                       std::uint32_t count, const std::uint32_t* rects) {
+    Flush();
+    Image* d = DepthFor(zbp, width, height);
+    if (!d || !d->image || !count) return;
+    VkClearRect clears[16]{};
+    std::uint32_t n = 0;
+    for (std::uint32_t k = 0; k < std::min(count, 16u); ++k) {
+        const std::uint32_t* r = rects + 4 * k;
+        const std::uint32_t x0 = d->EdgeX(r[0]), x1 = d->EdgeX(r[2]), y0 = d->EdgeY(r[1]), y1 = d->EdgeY(r[3]);
+        if (x1 <= x0 || y1 <= y0) continue;
+        clears[n].rect = {{std::int32_t(x0), std::int32_t(y0)}, {x1 - x0, y1 - y0}};
+        clears[n].baseArrayLayer = 0;
+        clears[n].layerCount = 1;
+        ++n;
+    }
+    if (!n) return;
+    g_.Record([&](VkCommandBuffer cmd) {
+        drawn_ = DrawState{};
+        Transition(cmd, *d, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+        VkRenderingAttachmentInfo za{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        za.imageView = d->view;
+        za.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        za.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        za.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {d->pw(), d->ph()}};
+        ri.layerCount = 1;
+        ri.pDepthAttachment = &za;
+        if (d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &za;
+        vkCmdBeginRendering(cmd, &ri);
+        VkClearAttachment ca{};
+        ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        ca.clearValue.depthStencil = {0.0f, 0};
+        vkCmdClearAttachments(cmd, 1, &ca, n, clears);
+        vkCmdEndRendering(cmd);
+        g_.Mark(cmd, kProfClear);
+        MemoryBarrier(cmd);
+    });
+}
+
 void VulkanGsRenderer::DepthFromMemory(std::uint32_t zbp, std::uint32_t width, std::uint32_t height,
                                        std::uint32_t fbw, std::uint32_t zpsm) {
     Flush();
@@ -4065,18 +6141,24 @@ void VulkanGsRenderer::SetScale(GsScale scale) {
     feedback_ = nullptr;
     auto drop = [&](Image& image) {
         if (image.sampled) vkFreeDescriptorSets(g_.device, pool_, 1, &image.sampled);
+        if (image.sampled_linear) vkFreeDescriptorSets(g_.device, pool_, 1, &image.sampled_linear);
         if (image.storage) vkFreeDescriptorSets(g_.device, storage_pool_, 1, &image.storage);
         if (image.depth_sampled) vkFreeDescriptorSets(g_.device, pool_, 1, &image.depth_sampled);
+        if (image.shuffle_read) vkFreeDescriptorSets(g_.device, pool_, 1, &image.shuffle_read);
+        if (image.shuffle_loop) vkFreeDescriptorSets(g_.device, pool_, 1, &image.shuffle_loop);
+        if (image.shuffle_input) vkFreeDescriptorSets(g_.device, input_pool_, 1, &image.shuffle_input);
         DestroyImage(image);
     };
     for (auto& [key, t] : targets_) drop(t);
     for (auto& [key, d] : depths_) drop(d);
     for (auto& [size, copy] : feedbacks_) drop(copy);
     for (auto& [size, counts] : soft_counts_) drop(counts);
+    for (auto& [size, twin] : twins_) drop(twin);
     targets_.clear();
     depths_.clear();
     feedbacks_.clear();
     soft_counts_.clear();
+    twins_.clear();
     scale_ = scale;
 }
 
@@ -4402,6 +6484,26 @@ static void LogPipelineStats(VkDevice device, VkPipeline pipeline, std::uint32_t
     }
 }
 
+/* gs.frag's diagnosis what-ifs (PS2HOST_GPU_WHATIF=flat, PS2HOST_GPU_WHATIF_TEXSTEPS - DrawTriangles' blend_ops
+   bits 22, 26-27): their branches in the shader (its kWhatIf, feature bit 16 - above the pipeline key's) only when
+   one is set; ~36 of ~172 instructions a pixel otherwise, never taken (P 2026-12-16). */
+static bool WhatIfFlat() {
+    static const bool on = [] {
+        const char* w = std::getenv("PS2HOST_GPU_WHATIF");
+        return w && std::string(w) == "flat";
+    }();
+    return on;
+}
+static std::uint32_t WhatIfTexSteps() {
+    static const std::uint32_t steps = [] {
+        const char* e = std::getenv("PS2HOST_GPU_WHATIF_TEXSTEPS");
+        return e && *e >= '1' && *e <= '3' ? std::uint32_t(*e - '0') : 0u;
+    }();
+    return steps;
+}
+static bool ShaderWhatIfs() { return WhatIfFlat() || WhatIfTexSteps() != 0u; }
+constexpr std::uint32_t kWhatIfFeature = 1u << 16;
+
 /* A pipeline for a key: blending and the write mask (PipelineKey), the
    shader's features (Features) as its specialisation. Any thread. */
 VkPipeline VulkanGsRenderer::MakePipeline(std::uint32_t key) {
@@ -4413,7 +6515,8 @@ VkPipeline VulkanGsRenderer::MakePipeline(std::uint32_t key) {
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = key & kShaderBlend ? frag_blend_ : frag_;
     stages[1].pName = "main";
-    const std::uint32_t features = ~(key >> kFeatureShift);     // all of them for a key without
+    std::uint32_t features = ~(key >> kFeatureShift);           // all of them for a key without
+    if (!ShaderWhatIfs()) features &= ~kWhatIfFeature;
     const VkSpecializationMapEntry feature_entry{0, 0, sizeof features};
     VkSpecializationInfo specialisation{1, &feature_entry, sizeof features, &features};
     stages[1].pSpecializationInfo = &specialisation;
@@ -4567,6 +6670,17 @@ VkDescriptorSet VulkanGsRenderer::SampledSet(Image& image) {
     return image.sampled;
 }
 
+VkDescriptorSet VulkanGsRenderer::SampledLinearSet(Image& image) {
+    if (image.sampled_linear) return image.sampled_linear;
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = pool_;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &set_layout_;
+    if (vkAllocateDescriptorSets(g_.device, &ai, &image.sampled_linear) != VK_SUCCESS) return VK_NULL_HANDLE;
+    WriteTextureSet(image.sampled_linear, samplers_[7], image);
+    return image.sampled_linear;
+}
+
 /* A set of set_layout_: the image with its sampler, and its words (the
    blank texture's for an image without: a texture pack's compressed one). */
 void VulkanGsRenderer::WriteTextureSet(VkDescriptorSet set, VkSampler sampler, const Image& image) {
@@ -4710,6 +6824,7 @@ bool VulkanGsRenderer::UploadReplacement(std::uint64_t id, std::uint32_t format,
     std::memcpy(mapped, data, std::size_t(at));
     for (VkBufferImageCopy& copy : copies) copy.bufferOffset += offset;
     Image& t = texture.image;
+    ++safe_records_;        // (BLACK ALPHA SKIP: a replacement's texels, no target read)
     g_.Record([&](VkCommandBuffer cmd) {
         Transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -4852,6 +6967,7 @@ void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecod
         decode_image_pipeline_ && (t.usage & VK_IMAGE_USAGE_STORAGE_BIT) ? TextureStorageSet(t) : VK_NULL_HANDLE;
     if (d.clut) clut_pending_rows_ = 0;     // the whole CLUT written below: rows set before it are behind it
     if (direct) {
+        ++safe_records_;    // (BLACK ALPHA SKIP: a texture decoded from local memory, no target read)
         g_.Record([&](VkCommandBuffer cmd) {
             UploadPendingClut(cmd);
             // Local memory and the CLUT as transfers and compute wrote them (drawing writes neither).
@@ -4923,6 +7039,7 @@ void VulkanGsRenderer::TextureFromMemory(std::uint64_t key, const GsTextureDecod
         });
         return;
     }
+    ++safe_records_;        // (BLACK ALPHA SKIP: the same, through a staging copy)
     g_.Record([&](VkCommandBuffer cmd) {
         UploadPendingClut(cmd);
         MemoryBarrier(cmd);
@@ -4970,6 +7087,7 @@ void VulkanGsRenderer::ClutFromMemory(const GsClutLoad& load) {
     DecodeParams params{load.cbp, 1, load.cpsm, load.eight ? 256u : 16u, 1, 0, 0, 0, 0, 0, 0,
                         load.texa_lo, load.ta1, load.csa};
     params.mode = 1;
+    ++safe_records_;        // (BLACK ALPHA SKIP: the CLUT from local memory, no target read)
     g_.Record([&](VkCommandBuffer cmd) {
         UploadPendingClut(cmd);     // rows set before this load, in order (it may write over some)
         MemoryBarrier(cmd);
@@ -5149,17 +7267,37 @@ void VulkanGsRenderer::RetireTexture(Texture texture) {
 
 Image* VulkanGsRenderer::TargetFor(const GsDrawState& state) {
     Image& t = targets_[Key{state.fbp, state.fbw, state.psm}];
+    // Every caller writes into it (a draw batch, an upload, memory brought in: FlushOne, UploadTarget,
+    // TargetFromMemory, TargetRowsFromMemory) - its contents change (DisplayedSerial).
+    Wrote(t);
     if (t.image) return &t;
-    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                    (WhatIfNoStorage() ? 0u : VK_IMAGE_USAGE_STORAGE_BIT);
+    // (A feedback loop's usage where the device has it and the shuffle draws may read their own target - PS2HOST_GPU_
+    // SHUFFLE_DRAWS 1, the default: a driver may keep such an image less compressed, so 0 and 2 make them as before.)
+    // STORAGE (PS2HOST_GPU_TARGET_STORAGE): with the switch, or at the native scale - and under the what-ifs as they
+    // were (NOSTORAGE=1: none; =2: all, the passes left out). PS2HOST_GPU_TARGET_USAGE (TargetUsage): exactly one of
+    // the three extra bits, or none (plain) - the self-reading shuffle draws then take a snapshot.
+    auto usage_at = [](const GsScale& at) {
+        const int choice = TargetUsage();
+        const bool storage = !WhatIfNoStorage() && (TargetStorage() || choice == kUsageStorage || WhatIfNoPasses() ||
+                                                    !at.Upscaled());
+        // (Unset: input where the device has local read, else the feedback loop's - gpu_internal.h's TargetUsageEnv.)
+        const bool input = g_local_read && (choice == kUsageInput || choice == kUsageDefault);
+        const bool loop = g_feedback_loop && ShuffleDrawsEnv() == 1 && !input &&
+                          (choice == kUsageDefault || choice == kUsageLoop);
+        return VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u) |
+                                 (loop ? VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0u) |
+                                 (input ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0u));
+    };
     const GsScale scale = NativeListed(state.fbp) ? GsScale{} : ScaleOf(state.width);
-    if (!MakeImage(t, state.width, state.height, usage, VK_FORMAT_R8G8B8A8_UNORM, scale) && scale.Upscaled()) {
+    if (!MakeImage(t, state.width, state.height, usage_at(scale), VK_FORMAT_R8G8B8A8_UNORM, scale) &&
+        scale.Upscaled()) {
         // Out of device memory at the internal resolution: at the PS2's own for now; the bridge goes back
         // to the last scale that ran (TakeScaleFailure) and every image comes again at it.
         DestroyImage(t);
         scale_failed_ = true;
-        MakeImage(t, state.width, state.height, usage, VK_FORMAT_R8G8B8A8_UNORM, GsScale{});
+        MakeImage(t, state.width, state.height, usage_at(GsScale{}), VK_FORMAT_R8G8B8A8_UNORM, GsScale{});
     }
     // Local memory starts as zeros.
     g_.Record([&](VkCommandBuffer cmd) {
@@ -5219,7 +7357,105 @@ void VulkanGsRenderer::UploadDepth(std::uint32_t zbp, std::uint32_t width, std::
     });
 }
 
+/* ALPHA ZERO SKIP (P 2026-12-18): a call's bound on its texels' alpha, or -1 - only where the alpha the shader takes
+   from the texture is the CLUT's own bytes (a palettized texture with a CT32 CLUT, the game's texels, the bridge's
+   range of the rows it reads: tex_alpha_direct): MODULATE with TCC, no target read, no mipmaps; -1 for a bound the
+   formula cannot use (> 126). */
+int VulkanGsRenderer::VoidBound(const GsDrawState& s) const {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_ALPHA_ZERO_SKIP");
+        return !(e && *e == '0');
+    }();
+    const int test = g_alpha_zero_test.load(std::memory_order_relaxed);
+    if (!(test >= 0 ? test != 0 : on)) return -1;
+    // (Indices through the CLUT in the shader, or the CLUT baked into the texels - FAST: the same CLUT's alphas, its
+    // contents part of the decoded texture's key; filtered, a mean of texels at most the largest.)
+    if (!s.textured || !s.tcc || s.tfx != TextureFunction::Modulate || s.texture_target || s.mip != 0 ||
+        !s.tex_alpha_direct || s.tex_alpha_lo > s.tex_alpha_hi || s.tex_alpha_hi < 0 ||
+        s.tex_alpha_hi > 126)
+        return -1;
+    return s.tex_alpha_hi;
+}
+
+/* ...and the state the batch draws it with: one pass of (Cs - Cd) * As + Cd (ALPHA 0x44: A Cs, B Cd, C As, D Cd),
+   no PABE, fog, DATE or alpha test left, a 32-bit target with RGB written whole (no logic op) and its alpha byte
+   masked, no depth write - with As 0 each pixel's RGB its own Cd, nothing else written. */
+bool VulkanGsRenderer::VoidDrawn(const GsDrawState& d) {
+    return d.textured && d.tcc && d.tfx == TextureFunction::Modulate && !d.texture_target && d.blend &&
+           d.a == BlendColour::Source && d.b == BlendColour::Dest && d.c == BlendAlpha::Source &&
+           d.d == BlendColour::Dest && !d.pabe && !d.fog && !d.date && (!d.alpha_test || d.atst == 1) &&
+           d.psm == 0x00u && (d.fbmsk & 0x00FFFFFFu) == 0u && (d.fbmsk >> 24) == 0xFFu &&
+           (!d.depth || !d.depth_write);
+}
+
+/* pending_'s triangles [first, first + count) just written: each whose alphas (as stored, after a flat triangle's
+   copy - the largest of its three, interpolation stays within them) times (bound + 1) stays under 128 - As =
+   floor(At * Av / 128) 0 for every texel At <= bound + 1 (a step over: a filtered alpha's rounding) - noted. */
+void VulkanGsRenderer::NoteVoid(std::size_t first, std::size_t count, int bound) {
+    const PackedVertex* p = pending_.data() + first;
+    for (std::size_t i = 0; i + 2 < count; i += 3) {
+        const std::uint32_t av = std::max({p[i].a, p[i + 1].a, p[i + 2].a});
+        if (std::uint32_t(bound + 1) * av >= 128u) continue;
+        const std::uint32_t at = std::uint32_t(first + i);
+        if (!void_runs_.empty() && void_runs_.back().end == at && void_runs_.back().kind == 0) void_runs_.back().end = at + 3;
+        else void_runs_.push_back({at, at + 3, 0});
+    }
+}
+
+bool VulkanGsRenderer::BlackDrawn(const GsDrawState& d) {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_BLACK_ADD_SKIP");
+        return !(e && *e == '0');
+    }();
+    const int test = g_black_add_test.load(std::memory_order_relaxed);
+    if (!(test >= 0 ? test != 0 : on)) return false;
+    // One pass of Cs * As + Cd (A Cs, B 0, C As, D Cd), textured MODULATE (the vertex RGB multiplies the texel's),
+    // no target read, no PABE / fog / DATE / alpha test left (a fold already made - its folded state is this one), a
+    // 32-bit target with RGB written whole (no logic op) and its alpha byte masked, no depth write.
+    return d.textured && d.tfx == TextureFunction::Modulate && !d.texture_target && d.blend &&
+           d.a == BlendColour::Source && d.b == BlendColour::Zero && d.c == BlendAlpha::Source &&
+           d.d == BlendColour::Dest && !d.pabe && !d.fog && !d.date && (!d.alpha_test || d.atst == 1) &&
+           d.psm == 0x00u && (d.fbmsk & 0x00FFFFFFu) == 0u && (d.fbmsk >> 24) == 0xFFu &&
+           (!d.depth || !d.depth_write);
+}
+
+/* pending_'s triangles [first, first + count) just written: each whose nine RGB bytes (as stored) are all 0 noted. */
+void VulkanGsRenderer::NoteBlack(std::size_t first, std::size_t count, std::uint32_t kind) {
+    const PackedVertex* p = pending_.data() + first;
+    for (std::size_t i = 0; i + 2 < count; i += 3) {
+        bool black = true;
+        for (int k = 0; k < 3 && black; ++k) black = (p[i + k].r | p[i + k].g | p[i + k].b) == 0;
+        if (!black) continue;
+        const std::uint32_t at = std::uint32_t(first + i);
+        if (!void_runs_.empty() && void_runs_.back().end == at && void_runs_.back().kind == kind) void_runs_.back().end = at + 3;
+        else void_runs_.push_back({at, at + 3, kind});
+    }
+}
+
+bool VulkanGsRenderer::BlackAlphaDrawn(const GsDrawState& d) {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_BLACK_ALPHA_SKIP");
+        return !(e && *e == '0');
+    }();
+    const int test = g_black_alpha_test.load(std::memory_order_relaxed);
+    if (!(test >= 0 ? test != 0 : on)) return false;
+    // BlackDrawn's one pass of Cs * As + Cd, with all four bytes written (FRAME's mask 0) - the alpha test's outcome
+    // decides only the alpha (RGB_ONLY keeps it, KEEP writes nothing, passing writes As), RGB Cd either way; no
+    // depth write (ZB_ONLY's depth needs one).
+    return d.textured && d.tfx == TextureFunction::Modulate && !d.texture_target && d.blend &&
+           d.a == BlendColour::Source && d.b == BlendColour::Zero && d.c == BlendAlpha::Source &&
+           d.d == BlendColour::Dest && !d.pabe && !d.fog && !d.date && d.psm == 0x00u && d.fbmsk == 0u &&
+           (!d.depth || !d.depth_write);
+}
+
 void VulkanGsRenderer::DrawTop(const GsDrawState& state, const GsVertex* v, std::size_t count, bool same_input) {
+    // ALPHA ZERO SKIP: this call's own bound, for DrawCore (whose state may be a folded copy made at another call),
+    // and only while this call lasts.
+    struct VoidCall {
+        int& bound;
+        ~VoidCall() { bound = -1; }
+    } void_call{void_bound_};
+    void_bound_ = VoidBound(state);
     // PS2HOST_GPU_WHATIF_SKIP_ADDITIVE=1 / =tex (diagnosis only - WRONG pictures; P1 2026-12-12, God of War II's fill
     // analysis): every draw blending Cd + Cs * As (ALPHA 0x48: A Cs, B 0, C As, D Cd) that writes no depth is left
     // out (=tex: only the textured ones) - the upper bound of an exact "As == 0 -> discard" lever on those draws.
@@ -5345,11 +7581,14 @@ void VulkanGsRenderer::DrawTop(const GsDrawState& state, const GsVertex* v, std:
                 default: all_pass = true; all_fail = false; break;                         // ALWAYS
             }
         }
-        if (!env_.no_atest_fold && (all_pass || (all_fail && state.afail == 1))) {
+        // (RGB ONLY FOLD, GsRgbOnlyFolds - gs_renderer.h: every pixel failing under AFAIL RGB_ONLY, a 32- or 24-bit
+        // target: the colour without the test, alpha and depth left - FBMSK's alpha byte set, no depth write.)
+        const bool rgb_only = all_fail && GsRgbOnlyFolds(state);
+        if (!env_.no_atest_fold && (all_pass || (all_fail && state.afail == 1) || rgb_only)) {
             if (env_.count) ++g_prim_paths[0];         // (each counted again by the way its folded state takes)
             // The folded state kept (folded_): the last call's, of the same state and fold, as it is - no copy, and
             // DrawCore told its bytes are its last state's.
-            const int fold = all_pass ? 1 : 2;
+            const int fold = all_pass ? 1 : rgb_only ? 3 : 2;
             const bool reuse = same_input && last_fold_ == fold;
             if (!reuse) [&]() GS_OUT_OF_LINE {          // (out of line: the copy not in this frame)
                 folded_ = state;
@@ -5358,11 +7597,25 @@ void VulkanGsRenderer::DrawTop(const GsDrawState& state, const GsVertex* v, std:
                 folded_.aref = 0;
                 folded_.afail = 0;
                 if (!all_pass) folded_.depth_write = false;
+                if (fold == 3) folded_.fbmsk |= 0xFF000000u;
             }();
             last_fold_ = fold;
             DrawCore(folded_, v, count, reuse);
             return;
         }
+    }
+    // BLEND IDENTITY BY ALPHA (GsBlendIdentityByAlpha, gs_renderer.h; GsAlphaFold's 4 - after the alpha test's folds,
+    // as there): every pixel's As 128 under (Cs - X) * As + X - drawn as no blend.
+    if (GsBlendIdentityByAlpha(state, v, count)) {
+        if (env_.count) ++g_prim_paths[0];
+        const bool reuse = same_input && last_fold_ == 4;
+        if (!reuse) [&]() GS_OUT_OF_LINE {
+            folded_ = state;
+            folded_.blend = false;
+        }();
+        last_fold_ = 4;
+        DrawCore(folded_, v, count, reuse);
+        return;
     }
     const bool core_same = same_input && last_fold_ == 0;
     last_fold_ = 0;
@@ -5659,6 +7912,24 @@ void VulkanGsRenderer::DrawCore(const GsDrawState& state, const GsVertex* v, std
     // every textured draw, as before.
     // Tested over the batch when it is flushed (snap_runs_, SnapAnyFour); PS2HOST_GPU_SNAP_ONE=1 here, a triangle at a
     // time, as before; PS2HOST_GPU_SNAP_CHECK=1 here, both, where they differ said.
+    // SPRITE COPY TEST (P 2026-12-16): a sprite always snaps (its range clamp), but gs.frag's copy test - the
+    // derivatives and steps it works out per pixel to find a copy, texel for texel - only matters where one of the
+    // batch's primitives may be a copy: sprites the same bound as the triangles' (SnapAnyFour); any other textured
+    // primitive counts as one. None: blend_ops bit 20, the test left out - the same pixels. God of War II's glow
+    // sprites at 5x (480 indices, 9.5 Mpixels): 0.62 -> 0.52 ms each in RenderDoc, ~0.3 ms a picture over all draws.
+    // PS2HOST_GPU_SPRITE_COPY_TEST=0: every sprite counted as a copy, as before.
+    static const bool sprite_copy_test = [] {
+        const char* e = std::getenv("PS2HOST_GPU_SPRITE_COPY_TEST");
+        return !(e && *e == '0');
+    }();
+    if (state.textured && !batch_copy_ && scale_.Upscaled()) {
+#if defined(__SSE2__) || defined(_M_X64)
+        if (sprite_copy_test && state.sprite && !env_.snap_all && state.tw && state.th && count >= 3)
+            batch_copy_ = SnapAnyFour(v, count / 3, float(state.tw), float(state.th));
+        else
+#endif
+            batch_copy_ = true;
+    }
     bool snap_later = false;
     if (state.textured && !batch_snap_ && scale_.Upscaled()) {
         if (env_.snap_all || state.sprite || !state.tw || !state.th || count < 3) {
@@ -5787,7 +8058,14 @@ void VulkanGsRenderer::DrawCore(const GsDrawState& state, const GsVertex* v, std
     // neighbour's texels (a dark line between letters). Where a sprite meets
     // another of the batch edge to edge, on the screen and in the texture
     // (strips of a movie, a picture), both reach the outer edge of their
-    // pixels there, half a pixel on, and meet as one: no seam either.
+    // pixels there and meet as one: no seam either. The sprite before the
+    // edge to the coordinate AT the edge, a whole pixel past its last: its
+    // last image pixels sample up to the edge less half an image pixel
+    // (scale.glsl's s(i)), and half a pixel on clamped those beyond it -
+    // God of War I's frame, copied to the display buffer in 32-pixel strips
+    // at 10 x 2.8 (32:9): each strip's last 5 image columns one value, a kink
+    // through the pause legend's X (P 2026-12-20). The one after it from half
+    // a pixel before its first (its first image pixel samples after the edge).
     // (Not kept: a range no coordinate reaches.)
     float range[4] = {-1e9f, -1e9f, 1e9f, 1e9f};
     if (state.sprite && count >= 3) [&]() GS_OUT_OF_LINE {     // (out of line: DrawTriangles' frame, as the snap's)
@@ -5829,17 +8107,17 @@ void VulkanGsRenderer::DrawCore(const GsDrawState& state, const GsVertex* v, std
                 if (same(o.y0, sp.y0) && same(o.y1, sp.y1) && same(o.t0, sp.t0) && same(o.t1, sp.t1)) {
                     if (same(o.x1, sp.x0) && same(o.s1, sp.s0))         // it, then this one to its right
                         widen(0, 2, at(sp.x0, sp.x1, sp.s0, sp.s1, false, 0.5f),
-                              at(o.x0, o.x1, o.s0, o.s1, true, 0.5f));
+                              at(o.x0, o.x1, o.s0, o.s1, true, 1.0f));
                     else if (same(o.x0, sp.x1) && same(o.s0, sp.s1))    // this one to its left
-                        widen(2, 0, at(sp.x0, sp.x1, sp.s0, sp.s1, true, 0.5f),
+                        widen(2, 0, at(sp.x0, sp.x1, sp.s0, sp.s1, true, 1.0f),
                               at(o.x0, o.x1, o.s0, o.s1, false, 0.5f));
                 }
                 if (same(o.x0, sp.x0) && same(o.x1, sp.x1) && same(o.s0, sp.s0) && same(o.s1, sp.s1)) {
                     if (same(o.y1, sp.y0) && same(o.t1, sp.t0))         // it, then this one below
                         widen(1, 3, at(sp.y0, sp.y1, sp.t0, sp.t1, false, 0.5f),
-                              at(o.y0, o.y1, o.t0, o.t1, true, 0.5f));
+                              at(o.y0, o.y1, o.t0, o.t1, true, 1.0f));
                     else if (same(o.y0, sp.y1) && same(o.t0, sp.t1))    // this one above
-                        widen(3, 1, at(sp.y0, sp.y1, sp.t0, sp.t1, true, 0.5f),
+                        widen(3, 1, at(sp.y0, sp.y1, sp.t0, sp.t1, true, 1.0f),
                               at(o.y0, o.y1, o.t0, o.t1, false, 0.5f));
                 }
             }
@@ -5918,6 +8196,12 @@ void VulkanGsRenderer::DrawCore(const GsDrawState& state, const GsVertex* v, std
             for (int n = 0; n < 4; ++n) out_range[n] = range[n];
         }
     }
+    // ALPHA ZERO SKIP: DrawTop's call's bound (void_bound_), drawn as one pass of the plain blend.
+    if (void_bound_ >= 0 && !feedback && !shader_blend && !two_pass && VoidDrawn(state))
+        NoteVoid(first_out, count / 3 * 3, void_bound_);
+    // BLACK ADD SKIP: the drawn state alone (no bound), the same one-pass terms.
+    if (!feedback && !shader_blend && !two_pass && BlackDrawn(state)) NoteBlack(first_out, count / 3 * 3);
+    else if (!feedback && !shader_blend && !two_pass && BlackAlphaDrawn(state)) NoteBlack(first_out, count / 3 * 3, 2);
     // The snap test of these triangles, when the batch is flushed (a run after the last of the same texture size
     // grows it).
     if (snap_later && !batch_snap_ && count >= 3) {
@@ -5936,40 +8220,16 @@ void VulkanGsRenderer::DrawCore(const GsDrawState& state, const GsVertex* v, std
 }
 
 int VulkanGsRenderer::FoldOf(const GsDrawState& state, const GsVertex* v, std::size_t count) const {
-    // (DrawTop's test, the same steps.)
-    const bool texel_alpha = state.textured && state.tcc;
-    if (!(state.alpha_test && state.atst != 1 && count >= 3 &&
-          (!texel_alpha || (!env_.no_texel_fold && state.tex_alpha_lo <= state.tex_alpha_hi))))
-        return 0;
-    int amin = 255, amax = 0;
-    for (std::size_t i = 0; i < count; ++i) amin = std::min<int>(amin, v[i].a), amax = std::max<int>(amax, v[i].a);
-    if (texel_alpha) {
-        const int tlo = state.tex_alpha_lo, thi = state.tex_alpha_hi;
-        switch (state.tfx) {
-            case TextureFunction::Modulate: amin = tlo * amin / 128, amax = thi * amax / 128; break;
-            case TextureFunction::Highlight: amin = tlo + amin, amax = thi + amax; break;
-            default: amin = tlo, amax = thi; break;
-        }
-        amin = std::clamp(amin - 1, 0, 255);
-        amax = std::clamp(amax + 1, 0, 255);
-    }
-    const int ref = int(state.aref & 0xFF);
-    bool all_pass = true, all_fail = true;
-    if (amin <= amax) {
-        switch (state.atst) {
-            case 0: all_pass = false; all_fail = true; break;
-            case 2: all_pass = amax < ref; all_fail = amin >= ref; break;
-            case 3: all_pass = amax <= ref; all_fail = amin > ref; break;
-            case 4: all_pass = amin == ref && amax == ref; all_fail = ref < amin || ref > amax; break;
-            case 5: all_pass = amin >= ref; all_fail = amax < ref; break;
-            case 6: all_pass = amin > ref; all_fail = amax <= ref; break;
-            case 7: all_pass = ref < amin || ref > amax; all_fail = amin == ref && amax == ref; break;
-            default: all_pass = true; all_fail = false; break;
-        }
-    }
-    if (!env_.no_atest_fold && (all_pass || (all_fail && state.afail == 1))) return all_pass ? 1 : 2;
-    return 0;
+    // (DrawTop's test, the same steps: GsAlphaFold, gs_renderer.h - the state's and the vertices' alone.)
+    return GsAlphaFold(state, v, count, env_.no_texel_fold, env_.no_atest_fold);
 }
+
+// GsQuickSnapOf's `vector_snap` for this build: the four-at-a-time snap test (SSE2's) is compiled in.
+#if defined(__SSE2__) || defined(_M_X64)
+constexpr bool kVectorSnap = true;
+#else
+constexpr bool kVectorSnap = false;
+#endif
 
 /* (P1 2026-12-13, the renderer thread's front end: kDrawMany's primitives, ~4.1 of its ~6.1 ms of work a picture
    in God of War II's hisfight, chunk_stats_hisfight 12-11 - each through DrawTop and DrawCore whole.) Where the
@@ -5994,18 +8254,18 @@ bool VulkanGsRenderer::DrawQuick(const GsDrawState& state, const GsVertex* v, st
     if (upscaled && cs.textured && count == 3 && v[0].z == v[1].z && v[1].z == v[2].z && v[0].q == v[1].q &&
         v[1].q == v[2].q)
         return false;               // (flat: FlatQuad's pairing)
-    bool snap_now = false, snap_later = false;
-    if (cs.textured && !batch_snap_ && upscaled) {
-        if (env_.snap_all || !cs.tw || !cs.th) {
-            snap_now = true;
-#if defined(__SSE2__) || defined(_M_X64)
-        } else if (!env_.snap_one && !env_.snap_scalar && !env_.snap_check) {
-            snap_later = true;
-#endif
-        } else {
-            return false;
-        }
-    }
+    const GsQuickSnap snap =
+        GsQuickSnapOf(cs, batch_snap_, upscaled, env_.snap_all,
+                      kVectorSnap && !env_.snap_one && !env_.snap_scalar && !env_.snap_check);
+    if (snap == GsQuickSnap::kDecline) return false;
+    const bool snap_now = snap == GsQuickSnap::kNow, snap_later = snap == GsQuickSnap::kLater;
+    QuickEmit(cs, v, count, snap_now, snap_later, VoidBound(state));
+    return true;
+}
+
+void VulkanGsRenderer::QuickEmit(const GsDrawState& cs, const GsVertex* v, std::size_t count, bool snap_now,
+                                 bool snap_later, int void_bound) {
+    if (cs.textured && scale_.Upscaled()) batch_copy_ = true;   // (SPRITE COPY TEST: no sprite here - any may be a copy)
     // DrawCore's effects, in its order.
     float box[4] = {1e30f, 1e30f, -1e30f, -1e30f};
     for (std::size_t i = 0; i < count; ++i) {
@@ -6041,6 +8301,10 @@ bool VulkanGsRenderer::DrawQuick(const GsDrawState& state, const GsVertex* v, st
             out_range[0] = -1e9f, out_range[1] = -1e9f, out_range[2] = 1e9f, out_range[3] = 1e9f;
         }
     }
+    // (DrawQuick took it only with DrawCore's last answers no feedback, shader blend or two passes.)
+    if (void_bound >= 0 && VoidDrawn(cs)) NoteVoid(first_out, count / 3 * 3, void_bound);
+    if (BlackDrawn(cs)) NoteBlack(first_out, count / 3 * 3);
+    else if (BlackAlphaDrawn(cs)) NoteBlack(first_out, count / 3 * 3, 2);
     if (snap_later && !batch_snap_) {
         const std::uint32_t first = std::uint32_t(first_out), end = std::uint32_t(first_out + count / 3 * 3);
         const float tw = float(cs.tw), th = float(cs.th);
@@ -6050,7 +8314,122 @@ bool VulkanGsRenderer::DrawQuick(const GsDrawState& state, const GsVertex* v, st
         else
             snap_runs_.push_back({first, end, tw, th});
     }
-    return true;
+}
+
+std::size_t VulkanGsRenderer::DrawQuickMany(const GsDrawState& state, const GsVertex* v, std::size_t triangles) {
+    // DrawQuick's checks that no triangle changes: its own effects (QuickEmit) touch none of what they read - the
+    // batch's vertices only grow, batch_snap_ is asked again below.
+    if (env_.span_quick_off || env_.quick_off || env_.same_hint_off || env_.count) return 0;
+    if (last_fold_ < 0 || !state_is_last_core_ || pending_.empty()) return 0;
+    if (shuffle_pending_ || !shuffle_queue_.empty()) return 0;
+    const GsDrawState& cs = last_fold_ == 0 ? state : folded_;     // (DrawCore's state: the last one's)
+    if (cs.date || cs.sprite || (cs.textured && cs.texture_target) || last_feedback_ || last_shader_blend_ ||
+        last_two_pass_)
+        return 0;
+    if (open_batches_ > 1)          // (ChooseBatch: a newer open batch could take it or end the search)
+        for (const OpenBatch& p : parked_)
+            if (p.order > order_) return 0;
+    // FoldOf's first test, the state's alone: where it fails every triangle's fold is 0.
+    const bool texel_alpha = state.textured && state.tcc;
+    // (Or a blend: GsAlphaFold's 4, BLEND IDENTITY BY ALPHA, asked a triangle at a time as well.)
+    const bool may_fold = (state.alpha_test && state.atst != 1 &&
+                           (!texel_alpha || (!env_.no_texel_fold && state.tex_alpha_lo <= state.tex_alpha_hi))) ||
+                          state.blend;
+    if (!may_fold && last_fold_ != 0) return 0;
+    const bool upscaled = scale_.Upscaled();
+    const bool flat_test = upscaled && cs.textured;
+    const bool vector_snap = kVectorSnap && !env_.snap_one && !env_.snap_scalar && !env_.snap_check;
+    const int void_bound = VoidBound(state);     // (the span's own call's: one state for all of them)
+    std::size_t done = 0;
+    for (; done < triangles; ++done, v += 3) {
+        if (may_fold && FoldOf(state, v, 3) != last_fold_) break;
+        if (flat_test && v[0].z == v[1].z && v[1].z == v[2].z && v[0].q == v[1].q && v[1].q == v[2].q)
+            break;                  // (flat: FlatQuad's pairing)
+        const GsQuickSnap snap = GsQuickSnapOf(cs, batch_snap_, upscaled, env_.snap_all, vector_snap);
+        if (snap == GsQuickSnap::kDecline) break;
+        QuickEmit(cs, v, 3, snap == GsQuickSnap::kNow, snap == GsQuickSnap::kLater, void_bound);
+    }
+    return done;
+}
+
+std::size_t VulkanGsRenderer::PackedQuickMany(const GsDrawState& state, const PackedVertex* p, std::size_t triangles,
+                                              int fold, const float* whole_box) {
+    // DrawQuickMany's checks that no triangle changes, the same ones.
+    if (env_.span_quick_off || env_.quick_off || env_.same_hint_off || env_.count) return 0;
+    if (last_fold_ < 0 || !state_is_last_core_ || pending_.empty()) return 0;
+    if (shuffle_pending_ || !shuffle_queue_.empty()) return 0;
+    const GsDrawState& cs = last_fold_ == 0 ? state : folded_;     // (DrawCore's state: the last one's)
+    if (cs.date || cs.sprite || (cs.textured && cs.texture_target) || last_feedback_ || last_shader_blend_ ||
+        last_two_pass_)
+        return 0;
+    if (open_batches_ > 1)
+        for (const OpenBatch& o : parked_)
+            if (o.order > order_) return 0;
+    // Its checks a triangle, answered for all of them by what the writer holds to (GsRenderer::RunPackedEnd):
+    // every triangle's fold is `fold` - as FoldOf makes it, unless a diagnosis switch changes FoldOf's answer (then
+    // not this way); none is a flat quad's candidate where `state` is textured (were DrawCore's state textured
+    // and `state` not: not this way).
+    if (env_.no_texel_fold || env_.no_atest_fold) return 0;
+    if (fold != last_fold_) return 0;
+    const bool upscaled = scale_.Upscaled();
+    if (upscaled && cs.textured && !state.textured) return 0;
+    // The snap's answer: the same for every triangle of the span but that "now" turns to "none" after the first
+    // (batch_snap_ set) - the effects are the first one's alone either way.
+    const bool vector_snap = kVectorSnap && !env_.snap_one && !env_.snap_scalar && !env_.snap_check;
+    const GsQuickSnap snap = GsQuickSnapOf(cs, batch_snap_, upscaled, env_.snap_all, vector_snap);
+    if (snap == GsQuickSnap::kDecline) return 0;
+    if (cs.textured && upscaled) batch_copy_ = true;     // (SPRITE COPY TEST, as QuickEmit: any may be a copy)
+    // QuickEmit's effects for all of them, in its order: the box, the snap's flag, the CLUT word, the vertices
+    // and their ranges, the snap's note.
+    const std::size_t count = triangles * 3;
+    float box[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+    if (whole_box) {
+        for (int i = 0; i < 4; ++i) box[i] = whole_box[i];
+    } else {
+        for (std::size_t i = 0; i < count; ++i) {
+            box[0] = std::min(box[0], p[i].x), box[1] = std::min(box[1], p[i].y);
+            box[2] = std::max(box[2], p[i].x), box[3] = std::max(box[3], p[i].y);
+        }
+    }
+    if (snap == GsQuickSnap::kNow) batch_snap_ = true;
+    last_flat_valid_ = false;
+    for (int i = 0; i < 2; ++i) box_[i] = std::min(box_[i], box[i]), box_[i + 2] = std::max(box_[i + 2], box[i + 2]);
+    const std::size_t first_out = pending_.size();
+    PackedVertex* out = pending_.Grow(count);
+    float* out_range = pending_.Range(first_out);
+    std::memcpy(out, p, count * sizeof(PackedVertex));
+    for (std::size_t i = 0; i < count; ++i, out_range += 4)
+        out_range[0] = -1e9f, out_range[1] = -1e9f, out_range[2] = 1e9f, out_range[3] = 1e9f;
+    if (!cs.gouraud) {                  // (flat shading: each triangle its last vertex's colour)
+        for (std::size_t i = 0; i < count; i += 3)
+            for (int k = 0; k < 2; ++k)
+                out[i + k].r = out[i + 2].r, out[i + k].g = out[i + 2].g, out[i + k].b = out[i + 2].b,
+                out[i + k].a = out[i + 2].a;
+    }
+    if (cs.textured && cs.palette && clut_ring_mapped_) {
+        // (Asked a triangle, as QuickEmit asks: the same entry while the recording and the CLUT stay - and under
+        // ClutRingEntry's diagnosis switches whatever it gives each.)
+        for (std::size_t i = 0; i < count; i += 3) {
+            const std::uint32_t clut = ClutWord(ClutRingEntry(), cs.csa, cs.palette_eight);
+            pending_clut_recording_ = g_.filling_id();
+            for (int k = 0; k < 3; ++k) out[i + k].fog_clut = (out[i + k].fog_clut & 0xFFu) | clut;
+        }
+    }
+    // (ALPHA ZERO SKIP: the span's own call's bound - its alphas as stored, after the flat colours above.)
+    if (const int void_bound = VoidBound(state); void_bound >= 0 && VoidDrawn(cs))
+        NoteVoid(first_out, count, void_bound);
+    if (BlackDrawn(cs)) NoteBlack(first_out, count);
+    else if (BlackAlphaDrawn(cs)) NoteBlack(first_out, count, 2);
+    if (snap == GsQuickSnap::kLater && !batch_snap_) {
+        const std::uint32_t first = std::uint32_t(first_out), end = std::uint32_t(first_out + count);
+        const float tw = float(cs.tw), th = float(cs.th);
+        if (!snap_runs_.empty() && snap_runs_.back().end == first && snap_runs_.back().tw == tw &&
+            snap_runs_.back().th == th)
+            snap_runs_.back().end = end;
+        else
+            snap_runs_.push_back({first, end, tw, th});
+    }
+    return triangles;
 }
 
 void VulkanGsRenderer::FlatQuadRange(FlatQuad& q, const GsDrawState& state) {
@@ -6115,7 +8494,9 @@ void VulkanGsRenderer::SwapBatch(OpenBatch& b) {
     std::swap(pending_, b.pending);
     std::swap(drawn_any_, b.drawn_any);
     std::swap(batch_snap_, b.snap);
+    std::swap(batch_copy_, b.copy);
     std::swap(snap_runs_, b.snap_runs);
+    std::swap(void_runs_, b.void_runs);
     std::swap(drawn_x0_, b.drawn_x0), std::swap(drawn_y0_, b.drawn_y0);
     std::swap(drawn_x1_, b.drawn_x1), std::swap(drawn_y1_, b.drawn_y1);
     std::swap(batch_tris_, b.tris);
@@ -6210,6 +8591,20 @@ void VulkanGsRenderer::ChooseBatch(const GsDrawState& state, const float* box, b
 }
 
 void VulkanGsRenderer::FlushOne() {
+    // PS2HOST_GPU_CPU_STATS: this thread's time in here (a batch recorded: its images made current, its state and
+    // vertices handed to Vulkan), and the batches' vertices - two clock reads a batch, ~200 a picture.
+    struct FlushTimed {
+        VulkanGsRenderer* r;
+        std::chrono::steady_clock::time_point from;
+        ~FlushTimed() {
+            if (!r) return;
+            r->flush_ns_ += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - from).count());
+            ++r->flush_count_;
+        }
+    } flush_timed{env_.cpu_stats ? this : nullptr,
+                  env_.cpu_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
+    if (env_.cpu_stats) flush_vertices_ += pending_.size();
     RecordShuffle();
     const float cover[4] = {box_[0], box_[1], box_[2], box_[3]};      // (PS2HOST_GPU_FEEDBACK_LOG)
     for (int i = 0; i < 2; ++i) box_[i] = 1e30f, box_[i + 2] = -1e30f;
@@ -6225,6 +8620,8 @@ void VulkanGsRenderer::FlushOne() {
     const bool drawn_any = drawn_any_;  // (SOFT DATE's copy, below)
     drawn_any_ = false;
     bool snap = batch_snap_;            // (the params' kSnap, below)
+    const bool copy = batch_copy_;      // (SPRITE COPY TEST: bit 20, below)
+    batch_copy_ = false;
 #if defined(__SSE2__) || defined(_M_X64)
     for (std::size_t i = 0; i < snap_runs_.size() && !snap; ++i) {
         const SnapRun& r = snap_runs_[i];
@@ -6232,6 +8629,10 @@ void VulkanGsRenderer::FlushOne() {
     }
 #endif
     snap_runs_.clear();
+    // (ALPHA ZERO SKIP's triangles: applied to the uploaded copy below, after every answer read from pending_.)
+    static thread_local std::vector<VoidRun> voids;
+    voids.clear();
+    voids.swap(void_runs_);
     batch_snap_ = false;
     batch_tris_.clear();
     sprites_.clear();
@@ -6286,10 +8687,49 @@ void VulkanGsRenderer::FlushOne() {
         return;
     }
     std::memcpy(vertex_data, pending_.data(), bytes);
+    // ALPHA ZERO SKIP: each noted triangle's three positions its first's - no pixel drawn, the triangles' order and
+    // every other value as they were.
+    // (BLACK ALPHA SKIP: kind 2 left as it is - the batch noted below if they are all of it.)
+    std::size_t black_alpha = 0;
+    if (!voids.empty()) {
+        PackedVertex* up = static_cast<PackedVertex*>(vertex_data);
+        for (const VoidRun& r : voids) {
+            if (r.kind == 2) {
+                black_alpha += std::min<std::size_t>(r.end, pending_.size()) - std::min<std::size_t>(r.first, pending_.size());
+                continue;
+            }
+            for (std::uint32_t i = r.first; i + 2 < r.end && i + 2 < pending_.size(); i += 3) {
+                up[i + 1].x = up[i + 2].x = up[i].x;
+                up[i + 1].y = up[i + 2].y = up[i].y;
+                ++(r.kind == 1 ? g_black_add : g_alpha_zero);
+            }
+        }
+        voids.clear();
+    }
+    const bool black_alpha_batch = black_alpha != 0 && black_alpha == pending_.size() && pending_.size() % 3 == 0;
+    PackedVertex* const black_alpha_up = static_cast<PackedVertex*>(vertex_data);
+    const std::uint32_t black_alpha_count = std::uint32_t(pending_.size());
     if (with_ranges) std::memcpy(static_cast<std::uint8_t*>(vertex_data) + bytes, pending_.ranges(), range_bytes);
     // Binding 1's offset: element `first` (the vertices' first, by their offset) at the ranges' start.
     const VkDeviceSize range_binding_offset =
         with_ranges ? vertex_offset + bytes - vertex_offset / sizeof(PackedVertex) * sizeof(VertexRange) : 0;
+    // THE ZERO SHUFFLES (ZeroShuffles): the target's pixels known to be 0 before this batch (TargetFor marks it
+    // written), which a batch writing only 0 keeps.
+    // (Looked up only for a batch that may write only 0 - ZeroRect's state tests - or for the log: not a lookup more
+    // a batch.)
+    const bool zero_on = ZeroShuffles() && ((state_.psm == 0x00u && state_.fbmsk == 0u && !state_.textured &&
+                                             !state_.blend && !state_.fog && !state_.date) || ZeroLog());
+    std::uint32_t zero_before[4] = {};
+    bool zero_was = false;
+    if (zero_on) {
+        const auto known = targets_.find(Key{state_.fbp, state_.fbw, state_.psm});
+        if (known != targets_.end() && known->second.image && known->second.zero_serial != 0 &&
+            known->second.zero_serial == known->second.written) {
+            const Image& k = known->second;
+            zero_was = true;
+            zero_before[0] = k.zero_x0, zero_before[1] = k.zero_y0, zero_before[2] = k.zero_x1, zero_before[3] = k.zero_y1;
+        }
+    }
     Image* t = TargetFor(state_);
     // A target's own depth buffer is keyed past any ZBP (which has 9 bits).
     // A depth buffer is kDepthRows tall whatever draws with it (a 16-bit
@@ -6298,6 +8738,25 @@ void VulkanGsRenderer::FlushOne() {
     const std::uint32_t depth_key = (state_.depth ? state_.zbp : 0x10000u + state_.fbp) +
                                     (!t->scale.Upscaled() && ScaleOf(t->width).Upscaled() ? kNativeDepth : 0u);
     Image* depth = DepthFor(depth_key, t->width, state_.depth ? std::min(t->height, kDepthRows) : t->height);
+    std::uint32_t zero_rect[4] = {};
+    const bool zero_batch = zero_on && ZeroRect(state_, pending_.data(), pending_.size(), *t, depth->height, zero_rect);
+    bool batch_dropped = false;
+    if (zero_on && zero_was && !zero_batch && ZeroLog()) {
+        static int told = 0;
+        if (told < 40) {
+            ++told;
+            std::fprintf(stderr, "[ps2gpu] zero: %X/%u/%02X's 0 pixels %u-%u x %u-%u written by a batch: textured %d "
+                         "(target %d %X, format %u, tfx %u) FBMSK %08X blend %d fog %d alpha test %u depth test %u "
+                         "DATE %d sprites %d, %zu vertices, the first colour %02X%02X%02X%02X\n",
+                         unsigned(state_.fbp), unsigned(state_.fbw), unsigned(state_.psm), zero_before[0],
+                         zero_before[2], zero_before[1], zero_before[3], state_.textured ? 1 : 0,
+                         state_.texture_target ? 1 : 0, unsigned(state_.tex_fbp), unsigned(state_.tex_format),
+                         unsigned(state_.tfx), unsigned(state_.fbmsk), state_.blend ? 1 : 0, state_.fog ? 1 : 0,
+                         state_.alpha_test ? unsigned(state_.atst) : 1u, state_.depth ? unsigned(state_.ztst) : 1u,
+                         state_.date ? 1 : 0, state_.sprite_prim ? 1 : 0, pending_.size(), pending_.data()[0].r,
+                         pending_.data()[0].g, pending_.data()[0].b, pending_.data()[0].a);
+        }
+    }
     Texture* texture = &blank_;
     if (state_.textured) {
         auto found = textures_.find(state_.texture);
@@ -6409,17 +8868,34 @@ void VulkanGsRenderer::FlushOne() {
         const char* e = std::getenv("PS2HOST_GPU_FEEDBACK_LOG");
         return e && *e ? std::fopen(e, "w") : nullptr;
     }();
+    // THE OWN PIXEL (P 2026-12-15, PS2HOST_GPU_COUNT's "feedback copies by read"): whether every read the copy serves
+    // is the fragment's own image pixel - the shader's blending (gs.frag's dst, at gl_FragCoord; not SOFT DATE's disk)
+    // and a texture that is the target itself sampled where OwnPixelTexture says it is - so that the target could be
+    // read in place (a feedback loop, an input attachment) with the same bytes. 0 own pixel, 1 not (SOFT DATE's taps),
+    // 2 not (the texture elsewhere). Counted, and in the feedback log; nothing drawn otherwise. (Several passes of one
+    // batch - AFAIL, PABE, logic ops - each read the copy as the batch began: in place they would need it per pass.)
+    // 3: own pixel, but a pixel may be drawn twice in the batch (DrawnOnce) - in place, the second would read the first.
+    float own_c[2] = {0, 0};
+    const int own_kind = !copy_first ? -1
+                         : (soft_date != 0u && shader_blend) ? 1
+                         : (source == t && !OwnPixelTexture(state_, pending_.data(), pending_.size(), *t, own_c)) ? 2
+                         : !DrawnOnce(pending_.data(), pending_.size())                                          ? 3
+                                                                                                                 : 0;
+    if (own_kind >= 0) ++g_fb_by_read[own_kind];
     static int feedback_lines = 0;
     if (feedback_log && feedback_lines < 200000) {
         ++feedback_lines;
-        std::fprintf(feedback_log, "%llu %X/%u/%02X copy %d all %d read %d %d %d %d cover %.0f %.0f %.0f %.0f rec %llu "
-                     "tex %d target %d texfbp %X sblend %d date %d soft %u blend %u%u%u%u fix %02X sprite %d tfx %u\n",
+        std::fprintf(feedback_log, "%llu %X/%u/%02X copy %d own %d (%.3f %.3f) all %d read %d %d %d %d cover %.0f %.0f "
+                     "%.0f %.0f rec %llu tex %d target %d texfbp %X sblend %d date %d soft %u blend %u%u%u%u fix %02X "
+                     "sprite %d tfx %u bilinear %d fmt %u\n",
                      (unsigned long long)g_batches, unsigned(state_.fbp), unsigned(state_.fbw), unsigned(state_.psm),
-                     copy_first ? 1 : 0, read_all ? 1 : 0, read_x0, read_y0, read_x1, read_y1, cover[0], cover[1],
-                     cover[2], cover[3], (unsigned long long)g_.records(), state_.textured ? 1 : 0,
-                     state_.texture_target ? 1 : 0, unsigned(state_.tex_fbp), shader_blend ? 1 : 0, state_.date ? 1 : 0,
-                     unsigned(soft_date), state_.blend ? unsigned(state_.a) : 9u, unsigned(state_.b), unsigned(state_.c),
-                     unsigned(state_.d), unsigned(state_.fix), state_.sprite_prim ? 1 : 0, unsigned(state_.tfx));
+                     copy_first ? 1 : 0, own_kind, double(own_c[0]), double(own_c[1]), read_all ? 1 : 0, read_x0,
+                     read_y0, read_x1, read_y1, cover[0], cover[1], cover[2], cover[3],
+                     (unsigned long long)g_.records(), state_.textured ? 1 : 0, state_.texture_target ? 1 : 0,
+                     unsigned(state_.tex_fbp), shader_blend ? 1 : 0, state_.date ? 1 : 0, unsigned(soft_date),
+                     state_.blend ? unsigned(state_.a) : 9u, unsigned(state_.b), unsigned(state_.c), unsigned(state_.d),
+                     unsigned(state_.fix), state_.sprite_prim ? 1 : 0, unsigned(state_.tfx), state_.bilinear ? 1 : 0,
+                     unsigned(state_.tex_format));
     }
     // The profile's tag (MarkDraw): the target, and its texture's kind -
     // none, a target (its FBP), memory - with the shader's own blending.
@@ -6542,22 +9018,15 @@ void VulkanGsRenderer::FlushOne() {
     if (state_.textured && t->scale.Upscaled() && !whatif_nosnap && snap) params.blend_ops |= 2u << 8;
     // PS2HOST_GPU_WHATIF=flat (diagnosis only - WRONG pictures): gs.frag returns the vertex colour at once (blend_ops
     // bit 22) - against PCSX2's same frame (P1 12-04: the draws alone 12 ms a frame at 5x, PCSX2's whole frame 7.3).
-    static const bool whatif_flat = [] {
-        const char* w = std::getenv("PS2HOST_GPU_WHATIF");
-        return w && std::string(w) == "flat";
-    }();
-    if (whatif_flat) params.blend_ops |= 1u << 22;
     // PS2HOST_GPU_WHATIF_TEXSTEPS=1 / 2 / 3 (diagnosis only - WRONG pictures): gs.frag's textured shading stopped
-    // after the sample / the texture function / fog (blend_ops bits 26-27).
-    static const std::uint32_t whatif_texsteps = [] {
-        const char* e = std::getenv("PS2HOST_GPU_WHATIF_TEXSTEPS");
-        return e && *e >= '1' && *e <= '3' ? std::uint32_t(*e - '0') : 0u;
-    }();
-    params.blend_ops |= whatif_texsteps << 26;
+    // after the sample / the texture function / fog (blend_ops bits 26-27). Both in the shader only when set
+    // (ShaderWhatIfs: MakePipeline).
+    if (WhatIfFlat()) params.blend_ops |= 1u << 22;
+    params.blend_ops |= WhatIfTexSteps() << 26;
     // PS2HOST_GPU_NO_COPY_SNAP=1 (diagnosis): a 1x texture copied texel for texel onto a target drawn larger sampled
     // at each image pixel again, as before 8e7bbed (gs.frag, blend_ops bit 20).
     static const bool no_copy_snap = std::getenv("PS2HOST_GPU_NO_COPY_SNAP") != nullptr;
-    if (no_copy_snap) params.blend_ops |= 1u << 20;
+    if (no_copy_snap || !copy) params.blend_ops |= 1u << 20;      // (SPRITE COPY TEST: none of the batch a copy)
     if (Is16Bit(state_.psm)) params.blend_ops |= 1u << 16;    // gs.frag: colour cut to five bits a channel
     // SOFT DATE (gs.frag's SoftDate): bit 18 on, bit 19 DATM, bits 24-31 the radius in the target's image pixels (0:
     // the pixel's own alpha bit alone, the GS's test); bit 21 its multiply - the darkening the draw would do taken as
@@ -6571,6 +9040,68 @@ void VulkanGsRenderer::FlushOne() {
         if (multiply && state_.c != BlendAlpha::Fix) {
             params.blend_ops |= 1u << 21;
             params.fix = multiply;
+        }
+    }
+    // TEXTURE FILTERING FAST, a TARGET read as a texture (P 2026-12-15; PS2HOST_GPU_TARGET_SAMPLER=0: as before): its
+    // image sampled by the GPU's sampler at the texel coordinate - bilinear or nearest as the draw asks - where the
+    // GS-exact way addresses and mixes the image's pixels itself (gs.frag's Fine / snap / gather; RenderDoc, God of
+    // War II's fight at 5x: three full-picture sprites a picture at 0.56-0.71 ms each, 0.22 with no shader work,
+    // PCSX2's same draws 0.17-0.33). Not exact (the GPU's weights and sample points, as PCSX2's). For a 32-bit read
+    // (no TEXA, no CLUT), CLAMP or REGION_CLAMP each way (the coordinate clamped in the shader, p.minu.. in sixteenths
+    // of a GS texel), or a sprite's REPEAT (taken as within one copy: CLAMP); not with the shader's own blending or SOFT DATE (they read the
+    // scale). The shader's parameters then as for a texture from memory: no scale (no kFine), no snap, the image's
+    // size in GS texels.
+    static const bool target_sampler_on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_TARGET_SAMPLER");
+        return !(e && *e == '0');
+    }();
+    static const bool target_sampler_log = std::getenv("PS2HOST_GPU_TARGET_SAMPLER_LOG") != nullptr;
+    if (target_sampler_on && g_texture_filtering.load(std::memory_order_relaxed) == 1 && params.textured && source) {
+        // (A 24-bit read without AEM: every texel's alpha TA0 - set after the sample, bit 14.)
+        const bool ta0 = params.tex_format == 1 && !state_.aem;
+        const bool rgba = params.tex_format == 0 || ta0;
+        const bool wrap_s = state_.wms == 1 || state_.wms == 2 || (state_.wms == 0 && state_.sprite_prim);
+        const bool wrap_t = state_.wmt == 1 || state_.wmt == 2 || (state_.wmt == 0 && state_.sprite_prim);
+        // Bilinear reads only: a nearest read takes one texel, and which one hangs on the half-texel the old way
+        // works out (a PSMT8H alpha remap read through the sampler tinted God of War II's picture, 12-16).
+        const bool plain = !shader_blend && !soft_date && state_.bilinear;
+        const bool take = rgba && wrap_s && wrap_t && plain && bound->width && bound->height;
+        VkDescriptorSet hw = VK_NULL_HANDLE;
+        if (take) hw = state_.bilinear ? SampledLinearSet(const_cast<Image&>(*bound)) : SampledSet(const_cast<Image&>(*bound));
+        if (target_sampler_log) {
+            static int lines = 0;
+            if (lines < 400) {
+                ++lines;
+                std::fprintf(stderr, "[tsamp] %s: into %X from %X format %u bilinear %d wms %u wmt %u region %u-%u %u-%u "
+                             "tw %u th %u image %ux%u (%ux%u px) sblend %d softdate %u sprite %d snap %d aem %d\n",
+                             hw ? "sampler" : "shader", unsigned(state_.fbp), unsigned(state_.tex_fbp),
+                             unsigned(params.tex_format), state_.bilinear ? 1 : 0, unsigned(state_.wms),
+                             unsigned(state_.wmt), unsigned(state_.minu), unsigned(state_.maxu), unsigned(state_.minv),
+                             unsigned(state_.maxv), unsigned(state_.tw), unsigned(state_.th), unsigned(bound->width),
+                             unsigned(bound->height), unsigned(bound->pw()), unsigned(bound->ph()), shader_blend ? 1 : 0,
+                             unsigned(soft_date), state_.sprite_prim ? 1 : 0, snap ? 1 : 0, state_.aem ? 1 : 0);
+            }
+        }
+        if (hw) {
+            set = hw;
+            const bool linear = state_.bilinear != 0;
+            // The coordinate's bounds in sixteenths of a GS texel: a bilinear sample's centre half a texel inside
+            // (its four texels then within), a nearest one within the last texel.
+            auto bounds = [&](std::uint32_t mode, std::uint32_t lo, std::uint32_t hi, std::uint32_t size,
+                              std::uint32_t* out_lo, std::uint32_t* out_hi) {
+                const std::uint32_t first = mode == 2 ? lo : 0, last = mode == 2 ? hi : (size ? size - 1 : 0);
+                *out_lo = first * 16 + (linear ? 8 : 0);
+                *out_hi = std::max((last + 1) * 16 - (linear ? 8 : 1), *out_lo);
+            };
+            bounds(state_.wms, state_.minu, state_.maxu, state_.tw, &params.minu, &params.maxu);
+            bounds(state_.wmt, state_.minv, state_.maxv, state_.th, &params.minv, &params.maxv);
+            params.image_size = (bound->width & 0xFFFFu) | bound->height << 16;      // in GS texels
+            params.scale = GsScale{}.Packed();
+            params.blend_ops &= ~(255u << 8);                   // no snap
+            params.blend_ops |= 1u << 17 | 1u << 23;            // HardwareSample, level 0
+            params.bilinear = 1u | 1u << 13 | (ta0 ? 1u << 14 : 0u);   // (kLinear: the path; the set's sampler filters) + bounds
+            params.tex_format = 0;
+            ++g_target_sampled;
         }
     }
     // TEXTURE FILTERING FAST: what the GPU's sampler can filter as the GS does - a texture from memory, its texels
@@ -6619,6 +9150,12 @@ void VulkanGsRenderer::FlushOne() {
                 ++g_hw_filtered;
             }
         }
+    }
+    // THE 1:1 COPY ADDRESS (Copy11Batch): a batch of exact copy sprites reads by the image pixel itself (gs.frag).
+    if (const int copy11 = source && params.textured ? Copy11Mode() : 0;
+        copy11 && Copy11Batch(params, pending_, t->width, t->height, t->scale, copy11 != 2)) {
+        params.textured |= 2u;
+        ++g_copy11;
     }
     // PS2HOST_GPU_PROFILE_BY=sampling: the draws' time by how the texture is read - the GPU's sampler (FAST), or
     // why not (the first that holds): 1 untextured, 2 a target, 3 a pack replacement, 4 palette indices (the CLUT
@@ -6688,6 +9225,28 @@ void VulkanGsRenderer::FlushOne() {
         std::lock_guard<std::mutex> hold(g_pixels_lock);
         g_pixels_by[(state_.fbp & 0x1FFu) << 12 | (state_.psm & 0x3Fu) << 6 | (state_.sprite_prim ? 1u << 5 : 0u) |
                     (state_.blend ? 1u << 4 : 0u) | size] += std::uint64_t(area);
+        // PS2HOST_GPU_COUNT=2 (P 2026-12-15): the same pixels by kind of draw as well - the texture (none, memory, a
+        // target by its FBP), the depth test and write, whether the pipeline may discard (an alpha test, PABE: the
+        // depth then tested after shading where depth is written), additive blending (D the target, B zero), DATE.
+        static const bool by_kind = [] {
+            const char* e = std::getenv("PS2HOST_GPU_COUNT");
+            return e && *e == '2';
+        }();
+        if (by_kind) {
+            const bool additive = state_.blend && state_.d == BlendColour::Dest && state_.b == BlendColour::Zero;
+            const bool discards = (state_.alpha_test && state_.atst != 1u) || state_.pabe;
+            const std::uint64_t key =
+                std::uint64_t((state_.fbp & 0x1FFu) << 12 | (state_.psm & 0x3Fu) << 6 |
+                              (state_.sprite_prim ? 1u << 5 : 0u) | (state_.blend ? 1u << 4 : 0u) | size) |
+                std::uint64_t(params.textured ? 1u : 0u) << 21 | std::uint64_t(state_.texture_target ? 1u : 0u) << 22 |
+                std::uint64_t(state_.texture_target ? state_.tex_fbp & 0x1FFu : 0u) << 23 |
+                std::uint64_t(state_.depth && state_.ztst >= 2u ? 1u : 0u) << 32 |
+                std::uint64_t(state_.depth && state_.depth_write ? 1u : 0u) << 33 |
+                std::uint64_t(discards ? 1u : 0u) << 34 | std::uint64_t(additive ? 1u : 0u) << 35 |
+                std::uint64_t(state_.date ? 1u : 0u) << 36;
+            g_pixels_by_kind[key] += std::uint64_t(area);
+            ++g_batches_by_kind[key];
+        }
     }
     static int complaints = 0;
     if (!set && complaints < 5) {
@@ -6697,6 +9256,21 @@ void VulkanGsRenderer::FlushOne() {
     // A target read as PSMT8H looks its texels up in the CLUT (gs.frag): the rows still held go first.
     if (set && source && (params.tex_format & 0xFFu) == 4u && clut_pending_rows_)
         g_.Record([&](VkCommandBuffer cmd) { UploadPendingClut(cmd); });
+    // (ZOP PAIR: a batch that may write its depth - depth writes, or the destination alpha test's stencil - gives it a
+    // new number; one that only tests it leaves it as it was.)
+    if (set && depth && ((state_.depth && state_.depth_write) || state_.date)) DepthTouched(*depth);
+    // BLACK ALPHA SKIP: a batch reading a target as a texture may read any noted one's alpha - every note dropped; one
+    // on a noted target reading its alpha (DATE, Ad in the blend, a shader blend's or feedback's copy) - its notes.
+    // (SetBlackAlphaSkipForTests(2): these drops left out - a wrong skip forced, for the tests to see it.)
+    if (!alpha_dead_.empty() && g_black_alpha_test.load(std::memory_order_relaxed) != 2) {
+        if (state_.texture_target || source) {
+            alpha_dead_.clear();
+        } else if (t && (copy_first || shader_blend || state_.date || (state_.blend && state_.c == BlendAlpha::Dest))) {
+            alpha_dead_.erase(std::remove_if(alpha_dead_.begin(), alpha_dead_.end(),
+                                             [&](const AlphaDead& e) { return e.image == t->image; }),
+                              alpha_dead_.end());
+        }
+    }
     if (set) {
         g_.RecordInPass([&](VkCommandBuffer cmd) {
             // Barriers and copies cannot go inside a rendering pass: a batch
@@ -6735,6 +9309,7 @@ void VulkanGsRenderer::FlushOne() {
                 vkCmdCopyImage(cmd, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, feedback_->image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
                 g_feedback_px += std::uint64_t(region.extent.width) * region.extent.height;
+                if (own_kind >= 0) g_fb_by_read_px[own_kind] += std::uint64_t(region.extent.width) * region.extent.height;
                 if (soft_date) {
                     ++g_soft_copies;
                     g_soft_copy_px += std::uint64_t(region.extent.width) * region.extent.height;
@@ -6766,8 +9341,27 @@ void VulkanGsRenderer::FlushOne() {
                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
             }
             if (!open_target_) {
-            const VkImageLayout drawn_in =
-                GeneralTargets() ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            // (THE SHUFFLE IN THE PASS: a target with the input-attachment usage in the local-read layout, which a
+            // self-reading shuffle draw reads it in - drawn exactly as in the attachment layout. Written as the
+            // attachment layout's Transition marks it; the writes before it - as a layout change's barrier would -
+            // made visible here where its layout is that one already.)
+            const bool local_read = !GeneralTargets() && ShuffleInPass() != 0 && g_local_read &&
+                                    (t->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+            const VkImageLayout drawn_in = GeneralTargets() ? VK_IMAGE_LAYOUT_GENERAL
+                                           : local_read     ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
+                                                            : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            if (local_read) {
+                Wrote(*t);
+                if (t->layout == drawn_in && !WhatIfSync()) {
+                    ++g_barriers;
+                    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                    b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &b, 0, nullptr, 0,
+                                         nullptr);
+                }
+            }
             Transition(cmd, *t, drawn_in,
                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
@@ -6776,9 +9370,11 @@ void VulkanGsRenderer::FlushOne() {
             colour.imageLayout = drawn_in;
             colour.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             colour.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            g_depth_quiet = true;       // (the batch's state gives the depth its number: FlushOne above)
             Transition(cmd, *depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+            g_depth_quiet = false;
             VkRenderingAttachmentInfo z{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             z.imageView = depth->view;
             z.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -6795,6 +9391,8 @@ void VulkanGsRenderer::FlushOne() {
             vkCmdBeginRendering(cmd, &ri);
             open_target_ = t;
             open_depth_ = depth;
+            open_area_ = ri.renderArea;
+            open_layout_ = drawn_in;
             }
             // ZTST: NEVER, ALWAYS, GEQUAL, GREATER - the larger Z is nearer.
             static const VkCompareOp kCompare[4] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_ALWAYS,
@@ -6903,6 +9501,7 @@ void VulkanGsRenderer::FlushOne() {
                                 ++complaints;
                                 std::fprintf(stderr, "[ps2gpu] a batch was dropped: no pipeline\n");
                             }
+                            batch_dropped = true;           // (its pixels not known: ZeroRect's below)
                             continue;
                         }
                         if (d.pipeline != chosen) {
@@ -6975,6 +9574,43 @@ void VulkanGsRenderer::FlushOne() {
             }
         });
     }
+    // THE ZERO SHUFFLES: the batch drawn whole and writing only 0 - its pixels 0 now, and any the target had (it wrote
+    // 0 over whatever of them it covers): the two as one rectangle where they make one, else the larger.
+    if (zero_batch && set && !batch_dropped) {
+        ++g_zero_batches;
+        std::uint32_t r[4] = {zero_rect[0], zero_rect[1], zero_rect[2], zero_rect[3]};
+        if (zero_was) {
+            const std::uint32_t* o = zero_before;
+            const bool rows = o[1] == r[1] && o[3] == r[3] && o[0] <= r[2] && r[0] <= o[2];
+            const bool cols = o[0] == r[0] && o[2] == r[2] && o[1] <= r[3] && r[1] <= o[3];
+            if (rows || cols) {
+                r[0] = std::min(r[0], o[0]), r[1] = std::min(r[1], o[1]);
+                r[2] = std::max(r[2], o[2]), r[3] = std::max(r[3], o[3]);
+            } else if (std::uint64_t(o[2] - o[0]) * (o[3] - o[1]) > std::uint64_t(r[2] - r[0]) * (r[3] - r[1])) {
+                for (int i = 0; i < 4; ++i) r[i] = o[i];
+            }
+        }
+        t->zero_serial = t->written;
+        t->zero_x0 = r[0], t->zero_y0 = r[1], t->zero_x1 = r[2], t->zero_y1 = r[3];
+    }
+    // BLACK ALPHA SKIP: a batch of them alone, drawn into the open recording - noted (older recordings' notes gone).
+    if (black_alpha_batch && set && t && g_.recording()) {
+        const std::uint64_t recording = g_.recording_id();
+        alpha_dead_.erase(std::remove_if(alpha_dead_.begin(), alpha_dead_.end(),
+                                         [&](const AlphaDead& e) { return e.recording != recording; }),
+                          alpha_dead_.end());
+        // (The scissor as the draw clamps it - signed, its left and top edges at least 0, its right and bottom
+        // inside the image - so the box holds every pixel the batch can have written; an empty one: no note.)
+        const std::int32_t x0 = std::max(0, state_.scissor_x0), y0 = std::max(0, state_.scissor_y0);
+        const std::int32_t x1 = std::min(std::int32_t(t->width) - 1, state_.scissor_x1);
+        const std::int32_t y1 = std::min(std::int32_t(t->height) - 1, state_.scissor_y1);
+        if (alpha_dead_.size() < 256 && x1 >= x0 && y1 >= y0) {
+            alpha_dead_.push_back({t->image, recording, UnsafeRecords(), black_alpha_up, black_alpha_count,
+                                   std::uint32_t(x0), std::uint32_t(y0), std::uint32_t(x1) + 1u,
+                                   std::uint32_t(y1) + 1u});
+            g_black_alpha_noted += black_alpha_count / 3;
+        }
+    }
     pending_.clear();
 }
 
@@ -6998,6 +9634,15 @@ bool VulkanGsRenderer::ReadDepth(std::uint32_t zbp, std::uint32_t width, std::ui
         vkCmdCopyImageToBuffer(cmd, d.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
         g_.Mark(cmd, kProfReadback);
     }, "a depth read-back");
+    // (SetDepthReadFullForTests: every image pixel, its D32 bits as they are - the renderer tests' full comparison.)
+    if (g_depth_read_full_test.load(std::memory_order_relaxed)) {
+        z->resize(std::size_t(d.pw()) * d.ph());
+        std::memcpy(z->data(), mapped, z->size() * 4);
+        vkUnmapMemory(g_.device, memory);
+        vkDestroyBuffer(g_.device, buffer, nullptr);
+        vkFreeMemory(g_.device, memory, nullptr);
+        return true;
+    }
     // Z / 2^32 back to the GS's Z, a GS pixel each (the middle of each square).
     const float* in = static_cast<const float*>(mapped);
     z->resize(std::size_t(width) * height);
@@ -7139,6 +9784,7 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     DestroyImage(blank_.image);
     for (auto& [size, copy] : feedbacks_) DestroyImage(copy);
     for (auto& [size, counts] : soft_counts_) DestroyImage(counts);
+    for (auto& [size, twin] : twins_) DestroyImage(twin);
     for (VkDeviceMemory block : image_blocks_) vkFreeMemory(g_.device, block, nullptr);     // (ImageMemory's)
     image_blocks_.clear();
     image_pieces_.clear();
@@ -7181,17 +9827,56 @@ VulkanGsRenderer::~VulkanGsRenderer() {
     if (shuffle16_depth_pipeline_) vkDestroyPipeline(g_.device, shuffle16_depth_pipeline_, nullptr);
     if (shuffle16_depth_layout_) vkDestroyPipelineLayout(g_.device, shuffle16_depth_layout_, nullptr);
     if (shuffle16_depth_) vkDestroyShaderModule(g_.device, shuffle16_depth_, nullptr);
+    for (auto& [key, pipeline] : shuffle_draw_pipelines_)
+        if (pipeline) vkDestroyPipeline(g_.device, pipeline, nullptr);
+    if (shuffle_draw_layout_) vkDestroyPipelineLayout(g_.device, shuffle_draw_layout_, nullptr);
+    if (shuffle_depth_draw_layout_) vkDestroyPipelineLayout(g_.device, shuffle_depth_draw_layout_, nullptr);
+    if (shuffle_draw_frag_) vkDestroyShaderModule(g_.device, shuffle_draw_frag_, nullptr);
+    if (shuffle_depth_draw_frag_) vkDestroyShaderModule(g_.device, shuffle_depth_draw_frag_, nullptr);
+    if (shuffle_input_layout_) vkDestroyPipelineLayout(g_.device, shuffle_input_layout_, nullptr);
+    if (shuffle_input_frag_) vkDestroyShaderModule(g_.device, shuffle_input_frag_, nullptr);
+    if (shuffle_depth_chain_layout_) vkDestroyPipelineLayout(g_.device, shuffle_depth_chain_layout_, nullptr);
+    if (shuffle_chain_frag_) vkDestroyShaderModule(g_.device, shuffle_chain_frag_, nullptr);
+    if (shuffle_depth_chain_frag_) vkDestroyShaderModule(g_.device, shuffle_depth_chain_frag_, nullptr);
+    if (input_pool_) vkDestroyDescriptorPool(g_.device, input_pool_, nullptr);    // (the targets' sets with it)
+    if (input_set_layout_) vkDestroyDescriptorSetLayout(g_.device, input_set_layout_, nullptr);
     if (convert_pipeline_) vkDestroyPipeline(g_.device, convert_pipeline_, nullptr);
     if (convert_layout_) vkDestroyPipelineLayout(g_.device, convert_layout_, nullptr);
     if (convert_) vkDestroyShaderModule(g_.device, convert_, nullptr);
+    if (convert_sampled_pipeline_) vkDestroyPipeline(g_.device, convert_sampled_pipeline_, nullptr);
+    if (convert_sampled_layout_) vkDestroyPipelineLayout(g_.device, convert_sampled_layout_, nullptr);
+    if (convert_sampled_) vkDestroyShaderModule(g_.device, convert_sampled_, nullptr);
+    for (VkPipeline pipeline : {shuffle16_sampled_pipeline_, shuffle16_sampled_words_pipeline_})
+        if (pipeline) vkDestroyPipeline(g_.device, pipeline, nullptr);
+    if (shuffle16_sampled_layout_) vkDestroyPipelineLayout(g_.device, shuffle16_sampled_layout_, nullptr);
+    for (VkShaderModule module : {shuffle16_sampled_, shuffle16_sampled_words_})
+        if (module) vkDestroyShaderModule(g_.device, module, nullptr);
     if (zconvert_pipeline_) vkDestroyPipeline(g_.device, zconvert_pipeline_, nullptr);
+    for (VkPipeline pipeline : zconvert_draw_pipelines_)
+        if (pipeline) vkDestroyPipeline(g_.device, pipeline, nullptr);
+    if (zconvert_draw_layout_) vkDestroyPipelineLayout(g_.device, zconvert_draw_layout_, nullptr);
+    if (zconvert_draw_frag_) vkDestroyShaderModule(g_.device, zconvert_draw_frag_, nullptr);
     if (zload_pipeline_) vkDestroyPipeline(g_.device, zload_pipeline_, nullptr);
     if (zop_pipeline_) vkDestroyPipeline(g_.device, zop_pipeline_, nullptr);
     if (zop_layout_) vkDestroyPipelineLayout(g_.device, zop_layout_, nullptr);
     if (zop_frag_) vkDestroyShaderModule(g_.device, zop_frag_, nullptr);
     if (zop_table_pipeline_) vkDestroyPipeline(g_.device, zop_table_pipeline_, nullptr);
+    if (zop_own_pipeline_) vkDestroyPipeline(g_.device, zop_own_pipeline_, nullptr);
+    if (zop_check_pipeline_) vkDestroyPipeline(g_.device, zop_check_pipeline_, nullptr);
+    if (zop_pair_pipeline_) vkDestroyPipeline(g_.device, zop_pair_pipeline_, nullptr);
+    if (zop_pair_layout_) vkDestroyPipelineLayout(g_.device, zop_pair_layout_, nullptr);
+    if (zop_frag_check_) vkDestroyShaderModule(g_.device, zop_frag_check_, nullptr);
+    if (zop_pair_vert_) vkDestroyShaderModule(g_.device, zop_pair_vert_, nullptr);
+    if (zop_flags_pool_) vkDestroyDescriptorPool(g_.device, zop_flags_pool_, nullptr);
+    if (zop_flags_layout_) vkDestroyDescriptorSetLayout(g_.device, zop_flags_layout_, nullptr);
+    if (zop_flags_) vkDestroyBuffer(g_.device, zop_flags_, nullptr);
+    if (zop_flags_memory_) {
+        vkFreeMemory(g_.device, zop_flags_memory_, nullptr);
+        g_zop_flags_mapped = nullptr;
+    }
     if (zop_table_layout_) vkDestroyPipelineLayout(g_.device, zop_table_layout_, nullptr);
     if (zop_frag_table_) vkDestroyShaderModule(g_.device, zop_frag_table_, nullptr);
+    if (zop_frag_own_) vkDestroyShaderModule(g_.device, zop_frag_own_, nullptr);
     if (zop_table_comp_pipeline_) vkDestroyPipeline(g_.device, zop_table_comp_pipeline_, nullptr);
     if (zop_table_comp_layout_) vkDestroyPipelineLayout(g_.device, zop_table_comp_layout_, nullptr);
     if (zop_table_comp_) vkDestroyShaderModule(g_.device, zop_table_comp_, nullptr);
@@ -7206,6 +9891,11 @@ VulkanGsRenderer::~VulkanGsRenderer() {
         for (auto& direction : format)
             for (VkPipeline pipeline : direction)
                 if (pipeline) vkDestroyPipeline(g_.device, pipeline, nullptr);
+    for (auto& format : swizzle_sampled_specialised_)
+        for (VkPipeline pipeline : format)
+            if (pipeline) vkDestroyPipeline(g_.device, pipeline, nullptr);
+    if (swizzle_sampled_pipeline_) vkDestroyPipeline(g_.device, swizzle_sampled_pipeline_, nullptr);
+    if (swizzle_sampled_) vkDestroyShaderModule(g_.device, swizzle_sampled_, nullptr);
     if (swizzle_layout_) vkDestroyPipelineLayout(g_.device, swizzle_layout_, nullptr);
     if (swizzle_pool_) vkDestroyDescriptorPool(g_.device, swizzle_pool_, nullptr);
     if (texture_storage_pool_) vkDestroyDescriptorPool(g_.device, texture_storage_pool_, nullptr);
@@ -7225,6 +9915,157 @@ VulkanGsRenderer::~VulkanGsRenderer() {
 
 std::uint64_t GpuBusyNanoseconds() { return g_gpu_ns.load(); }
 
+std::uint64_t SetShuffleDrawsForTests(int mode) {
+    g_shuffle_draws_test.store(mode, std::memory_order_relaxed);
+    return g_shuffles_drawn;
+}
+
+std::uint64_t SetTargetUsageForTests(int usage) {
+    g_target_usage_test.store(usage, std::memory_order_relaxed);
+    return g_self_reads[kSelfInput] + g_self_reads[kSelfSnapshot];
+}
+
+std::uint64_t SetBlackAddSkipForTests(int on) {
+    g_black_add_test.store(on, std::memory_order_relaxed);
+    return g_black_add;
+}
+
+std::uint64_t SetBlackAlphaSkipForTests(int on, std::uint64_t* noted) {
+    g_black_alpha_test.store(on, std::memory_order_relaxed);
+    if (noted) *noted = g_black_alpha_noted;
+    return g_black_alpha;
+}
+
+std::uint64_t SetAlphaZeroSkipForTests(int on) {
+    g_alpha_zero_test.store(on, std::memory_order_relaxed);
+    return g_alpha_zero;
+}
+
+void SetDepthReadFullForTests(bool full) { g_depth_read_full_test.store(full, std::memory_order_relaxed); }
+
+std::uint64_t SetZopOwnForTests(int on) {
+    g_zop_own_test.store(on, std::memory_order_relaxed);
+    return g_zop_own;
+}
+
+std::uint64_t SetZopPairForTests(int on) {
+    g_zop_pair_test.store(on, std::memory_order_relaxed);
+    return g_zop_pair;
+}
+
+std::uint64_t ZopPairChecksForTests() { return g_zop_pair_checks; }
+
+int ZopPairFlagForTests() {
+    if (!g_zop_flags_mapped) return -1;
+    return int(static_cast<const volatile std::uint32_t*>(g_zop_flags_mapped)[g_zop_last_slot]);
+}
+
+std::uint64_t SetZopRowsInPassForTests(int on) {
+    g_zop_rows_test.store(on, std::memory_order_relaxed);
+    return g_zop_rows_in_pass;
+}
+
+std::uint64_t SetShuffleInPassForTests(int mode) {
+    g_in_pass_test.store(mode, std::memory_order_relaxed);
+    return g_in_pass;
+}
+
+bool HasLocalReadForTests() { return g_local_read.load(std::memory_order_relaxed); }
+
+std::uint64_t SetShuffleChainForTests(int on, std::uint64_t* in_pass) {
+    g_chain_test.store(on, std::memory_order_relaxed);
+    if (in_pass) *in_pass = g_chain_in_pass;
+    return g_chain_steps;
+}
+
+std::uint64_t SetCopy11ForTests(int on) {
+    g_copy11_test.store(on, std::memory_order_relaxed);
+    return g_copy11;
+}
+
+std::uint64_t SetZeroShufflesForTests(int on) {
+    g_zero_shuffles_test.store(on, std::memory_order_relaxed);
+    return g_zero_cut + g_zero_skipped;
+}
+
+std::uint64_t SetTargetStorageForTests(int storage) {
+    g_target_storage_test.store(storage, std::memory_order_relaxed);
+    std::uint64_t twins = 0;
+    for (std::uint64_t n : g_twins) twins += n;
+    return twins;
+}
+
+namespace {
+/* THE TWINS' counters as they stood at a caller's last line. */
+struct TwinCounts {
+    std::uint64_t twins[kTwinSites] = {}, px[kTwinSites] = {};
+    std::uint64_t ways[8][kShWhys][2] = {}, sources = 0;
+};
+/* THE TWINS since the last call (each caller its own: the profile's and PS2HOST_GPU_COUNT's lines), "" for none: each
+   site's twins and the Mpixels copied into and out of them there; then the 16-bit shuffles' by way (ShuffleTag's),
+   why the draw was not taken and whether the target was its own source, and the sources on a twin of their own. */
+std::string TwinsSince(TwinCounts& last) {
+    TwinCounts now;
+    std::uint64_t any = 0;
+    for (int i = 0; i < kTwinSites; ++i) {
+        any |= now.twins[i] = g_twins[i] - last.twins[i];
+        now.px[i] = g_twin_px[i] - last.px[i];
+        last.twins[i] = g_twins[i];
+        last.px[i] = g_twin_px[i];
+    }
+    for (int w = 0; w < 8; ++w)
+        for (int y = 0; y < kShWhys; ++y)
+            for (int f = 0; f < 2; ++f) {
+                now.ways[w][y][f] = g_twin16[w][y][f] - last.ways[w][y][f];
+                last.ways[w][y][f] = g_twin16[w][y][f];
+            }
+    now.sources = g_twin16_sources - last.sources;
+    last.sources = g_twin16_sources;
+    if (!any) return "";
+    static const char* const kSites[kTwinSites] = {"swizzle-in", "shuffle", "shuffle16", "convert", "zconvert",
+                                                   "to-memory"};
+    static const char* const kWays[8] = {"?", "Z16", "move", "move, depth's same pixel", "table", "per image pixel",
+                                         "swap", "into 16-bit"};
+    static const char* const kWhys[kShWhys] = {"switch off", "not a move or whole swap", "FRAME mask not whole bytes",
+                                               "reads its own target", "no pipeline"};
+    std::string out = "\n[gpu] twins:";
+    char text[200];
+    double all = 0;
+    for (int i = 0; i < kTwinSites; ++i) {
+        std::snprintf(text, sizeof text, "%s %s %llu (%.1f Mpx)", i ? "," : "", kSites[i],
+                      (unsigned long long)now.twins[i], double(now.px[i]) / 1e6);
+        out += text;
+        all += double(now.px[i]);
+    }
+    std::snprintf(text, sizeof text, "; %.1f Mpixels copied", all / 1e6);
+    out += text;
+    if (now.twins[kTwinShuffle16]) {
+        out += "\n[gpu]   shuffle16 twins by way:";
+        bool first = true;
+        for (int w = 0; w < 8; ++w)
+            for (int y = 0; y < kShWhys; ++y)
+                for (int f = 0; f < 2; ++f) {
+                    if (!now.ways[w][y][f]) continue;
+                    std::snprintf(text, sizeof text, "%s %s%s (%s) %llu", first ? "" : ",", kWays[w],
+                                  f ? " self" : "", kWhys[y], (unsigned long long)now.ways[w][y][f]);
+                    out += text;
+                    first = false;
+                }
+        std::snprintf(text, sizeof text, "; sources on a twin of their own %llu", (unsigned long long)now.sources);
+        out += text;
+    }
+    return out;
+}
+std::string TwinsLine() {
+    static TwinCounts last;
+    return TwinsSince(last);
+}
+std::string TwinsCountLine() {
+    static TwinCounts last;
+    return TwinsSince(last);
+}
+}  // namespace
+
 std::string GpuProfileReport() {
     static const char* const kNames[kProfKinds] = {"other", "draws", "colour to memory", "image<->linear",
                                                    "memory copies", "feedback copies", "decodes", "uploads", "clears",
@@ -7238,10 +10079,14 @@ std::string GpuProfileReport() {
         // The display's, apart (not in the total): its presents and its paced copies.
         const std::uint64_t present = g_display_present_ns.exchange(0), copy = g_display_copy_ns.exchange(0);
         const std::uint64_t presents = g_display_presents.exchange(0);
-        char text[160];
-        std::snprintf(text, sizeof text, " [display: presents %.1f ms (%llu, %.3f ms each), paced copies %.1f ms]",
+        // (Of them, those that showed the post chain's last result again - PRESENT REUSE: their steps of no length.)
+        const std::uint64_t reused = g_display_reused.exchange(0);
+        char text[200];
+        std::snprintf(text, sizeof text,
+                      " [display: presents %.1f ms (%llu, %.3f ms each; %llu of them reused), paced copies %.1f ms]",
                       double(present) / 1e6, (unsigned long long)presents,
-                      presents ? double(present) / 1e6 / double(presents) : 0.0, double(copy) / 1e6);
+                      presents ? double(present) / 1e6 / double(presents) : 0.0, (unsigned long long)reused,
+                      double(copy) / 1e6);
         out += text;
         // Its steps, each a present's (g_display_post_ns).
         static const char* const kSteps[kPostSteps] = {"aa:edges", "aa:weights", "aa", "bloom", "label", "scale+sharpen", "blit+overlay"};
@@ -7292,7 +10137,33 @@ std::string GpuProfileReport() {
                           unsigned(tag & 0x7FFu) * 16, 100.0 * double(shuffles[i].first) / double(total));
             out += text;
         }
+        // THE SHUFFLE DRAWS: how many shuffles since the last report took the draw, how many the compute pass, by why.
+        static std::uint64_t last_drawn = 0, last_computed[kShWhys] = {}, last_self[kSelfReads] = {}, last_snap_px = 0;
+        std::uint64_t computed[kShWhys], computed_all = 0, self[kSelfReads];
+        for (int i = 0; i < kShWhys; ++i) computed_all += computed[i] = g_shuffles_computed[i] - last_computed[i];
+        for (int i = 0; i < kSelfReads; ++i) self[i] = g_self_reads[i] - last_self[i];
+        const std::uint64_t drawn = g_shuffles_drawn - last_drawn;
+        if (drawn || computed_all) {
+            char text[480];
+            std::snprintf(text, sizeof text,
+                          "\n[gpu] shuffles: %llu drawn, %llu by compute (why: switch off %llu, not a move or whole "
+                          "swap %llu, FRAME mask not whole bytes %llu, reads its own target (SHUFFLE_DRAWS=2, or no "
+                          "snapshot) %llu, no pipeline %llu); drawn reading their own target: feedback loop %llu, "
+                          "input attachment %llu, snapshot %llu (%.1f Mpixels copied)",
+                          (unsigned long long)drawn, (unsigned long long)computed_all,
+                          (unsigned long long)computed[kShOff], (unsigned long long)computed[kShKind],
+                          (unsigned long long)computed[kShMask], (unsigned long long)computed[kShSelf],
+                          (unsigned long long)computed[kShNoPipeline], (unsigned long long)self[kSelfLoop],
+                          (unsigned long long)self[kSelfInput], (unsigned long long)self[kSelfSnapshot],
+                          double(g_snapshot_px - last_snap_px) / 1e6);
+            out += text;
+        }
+        last_drawn = g_shuffles_drawn;
+        for (int i = 0; i < kShWhys; ++i) last_computed[i] = g_shuffles_computed[i];
+        for (int i = 0; i < kSelfReads; ++i) last_self[i] = g_self_reads[i];
+        last_snap_px = g_snapshot_px;
     }
+    out += TwinsLine();
     // The dearest view conversions (ConvertTag): way, PSMs, widths, rows.
     std::sort(converts.rbegin(), converts.rend());
     for (std::size_t i = 0; i < converts.size() && i < 6; ++i) {
@@ -7363,6 +10234,56 @@ std::string RendererCounters() {
                       (unsigned long long)(more[2] - last_more[2]), (unsigned long long)(more[3] - last_more[3]),
                       (unsigned long long)(more[4] - last_more[4]));
         for (int i = 0; i < 5; ++i) last_more[i] = more[i];
+        std::strncat(text, line, sizeof text - std::strlen(text) - 1);
+    }
+    if (g_copy11) {
+        static std::uint64_t last_copy11 = 0;
+        char line[80];
+        std::snprintf(line, sizeof line, " (%llu batches by the 1:1 copy address)",
+                      (unsigned long long)(g_copy11 - last_copy11));
+        last_copy11 = g_copy11;
+        std::strncat(text, line, sizeof text - std::strlen(text) - 1);
+    }
+    if (g_zop_own) {
+        static std::uint64_t last_zop_own = 0;
+        char line[80];
+        std::snprintf(line, sizeof line, " (%llu depth operations by the own-pixel formula)",
+                      (unsigned long long)(g_zop_own - last_zop_own));
+        last_zop_own = g_zop_own;
+        std::strncat(text, line, sizeof text - std::strlen(text) - 1);
+    }
+    if (g_zop_pair) {
+        static std::uint64_t last_zop_pair = 0;
+        char line[80];
+        std::snprintf(line, sizeof line, " (%llu inversion pairs recognized)",
+                      (unsigned long long)(g_zop_pair - last_zop_pair));
+        last_zop_pair = g_zop_pair;
+        std::strncat(text, line, sizeof text - std::strlen(text) - 1);
+    }
+    if (g_alpha_zero) {
+        static std::uint64_t last_alpha_zero = 0;
+        char line[80];
+        std::snprintf(line, sizeof line, " (%llu triangles skipped as alpha zero)",
+                      (unsigned long long)(g_alpha_zero - last_alpha_zero));
+        last_alpha_zero = g_alpha_zero;
+        std::strncat(text, line, sizeof text - std::strlen(text) - 1);
+    }
+    if (g_black_add) {
+        static std::uint64_t last_black_add = 0;
+        char line[80];
+        std::snprintf(line, sizeof line, " (%llu triangles skipped as black additive)",
+                      (unsigned long long)(g_black_add - last_black_add));
+        last_black_add = g_black_add;
+        std::strncat(text, line, sizeof text - std::strlen(text) - 1);
+    }
+    if (g_black_alpha_noted) {
+        static std::uint64_t last_noted = 0, last_black_alpha = 0;
+        char line[120];
+        std::snprintf(line, sizeof line, " (%llu black triangles writing alpha noted, %llu of them left out)",
+                      (unsigned long long)(g_black_alpha_noted - last_noted),
+                      (unsigned long long)(g_black_alpha - last_black_alpha));
+        last_noted = g_black_alpha_noted;
+        last_black_alpha = g_black_alpha;
         std::strncat(text, line, sizeof text - std::strlen(text) - 1);
     }
     {
@@ -7568,6 +10489,125 @@ std::string RendererCounters() {
         std::snprintf(one, sizeof one, " %08X->%08X=%llu", unsigned(pairs[i].second >> 32), unsigned(pairs[i].second),
                       (unsigned long long)pairs[i].first);
         out += one;
+    }
+    out += TwinsCountLine();
+    // The work outside the batches' draws by kind (the marks recorded, VulkanGpu::CountMark) - against the pictures of
+    // the line, what each picture pays besides its draws; the shuffle draws by way with their image pixels; and THE
+    // ZERO SHUFFLES' share (ZeroShuffles) - one run shows the work before (drawn + left out) and after (drawn).
+    {
+        static std::uint64_t last_marks[kProfKinds] = {};
+        std::uint64_t m[kProfKinds];
+        for (int i = 0; i < kProfKinds; ++i) {
+            const std::uint64_t now = g_mark_counts[i].load(std::memory_order_relaxed);
+            m[i] = now - last_marks[i], last_marks[i] = now;
+        }
+        static std::uint64_t last_way[kDrawnWays] = {}, last_way_px[kDrawnWays] = {}, last_computed_all = 0,
+                             last_snap = 0, last_zero[4] = {}, last_zero_why[kZeroWhys] = {};
+        std::uint64_t way[kDrawnWays], way_px[kDrawnWays], computed_all = 0;
+        for (int i = 0; i < kDrawnWays; ++i) {
+            way[i] = g_drawn_way[i] - last_way[i], last_way[i] = g_drawn_way[i];
+            way_px[i] = g_drawn_way_px[i] - last_way_px[i], last_way_px[i] = g_drawn_way_px[i];
+        }
+        for (int i = 0; i < kShWhys; ++i) computed_all += g_shuffles_computed[i];
+        const std::uint64_t computed = computed_all - last_computed_all, snap_px = g_snapshot_px - last_snap;
+        last_computed_all = computed_all, last_snap = g_snapshot_px;
+        const std::uint64_t zero_now[4] = {g_zero_batches, g_zero_skipped, g_zero_cut, g_zero_saved_px};
+        std::uint64_t z[4], zw[kZeroWhys];
+        for (int i = 0; i < 4; ++i) z[i] = zero_now[i] - last_zero[i], last_zero[i] = zero_now[i];
+        for (int i = 0; i < kZeroWhys; ++i) zw[i] = g_zero_why_not[i] - last_zero_why[i], last_zero_why[i] = g_zero_why_not[i];
+        char work[900];
+        std::snprintf(work, sizeof work,
+                      "; work by kind (passes / copies / dispatches): colour to memory %llu, from memory %llu, depth "
+                      "to memory %llu, depth from memory %llu, view conversions %llu, shuffles %llu, feedback copies "
+                      "%llu, decodes %llu, uploads %llu, clears %llu, DATE %llu, readbacks %llu, linear %llu, memory "
+                      "%llu, other %llu; shuffle draws: moves %llu (%.1f M px), depth moves %llu (%.1f M px), swaps %llu "
+                      "(%.1f M px), by compute %llu, snapshots %.1f M px copied; zero shuffles%s: zero batches %llu, "
+                      "left out %llu, cut to strips %llu, %.1f M px not drawn; not cut: no zero batch %llu, written "
+                      "since %llu, apart %llu, TEXA/FBA %llu",
+                      (unsigned long long)m[kProfSwizzle], (unsigned long long)m[kProfFromMemory],
+                      (unsigned long long)m[kProfDepthOut], (unsigned long long)m[kProfDepthIn],
+                      (unsigned long long)m[kProfConvert], (unsigned long long)m[kProfShuffle],
+                      (unsigned long long)m[kProfFeedback], (unsigned long long)m[kProfDecode],
+                      (unsigned long long)m[kProfUpload], (unsigned long long)m[kProfClear],
+                      (unsigned long long)m[kProfDate], (unsigned long long)m[kProfReadback],
+                      (unsigned long long)m[kProfLinear], (unsigned long long)m[kProfMemory],
+                      (unsigned long long)m[kProfOther], (unsigned long long)way[kDrawnMove],
+                      double(way_px[kDrawnMove]) / 1e6, (unsigned long long)way[kDrawnDepthMove],
+                      double(way_px[kDrawnDepthMove]) / 1e6, (unsigned long long)way[kDrawnSwap],
+                      double(way_px[kDrawnSwap]) / 1e6, (unsigned long long)computed, double(snap_px) / 1e6,
+                      ZeroShuffles() ? "" : " (off)", (unsigned long long)z[0], (unsigned long long)z[1],
+                      (unsigned long long)z[2], double(z[3]) / 1e6, (unsigned long long)zw[kZeroNever],
+                      (unsigned long long)zw[kZeroWritten], (unsigned long long)zw[kZeroApart],
+                      (unsigned long long)zw[kZeroTexa]);
+        out += work;
+        static std::uint64_t last_zop = 0;
+        out += "; PointwiseDepth's other rows in its pass (no copy): " + std::to_string(g_zop_rows_in_pass - last_zop);
+        last_zop = g_zop_rows_in_pass;
+        static std::uint64_t last_fb[4] = {}, last_fb_px[4] = {};
+        char fb[320];
+        std::snprintf(fb, sizeof fb, "; feedback copies by read: own pixel, drawn once %llu (%.1f M px), SOFT DATE's taps "
+                      "%llu (%.1f M px), texture elsewhere %llu (%.1f M px), own pixel but maybe drawn twice %llu (%.1f "
+                      "M px)",
+                      (unsigned long long)(g_fb_by_read[0] - last_fb[0]), double(g_fb_by_read_px[0] - last_fb_px[0]) / 1e6,
+                      (unsigned long long)(g_fb_by_read[1] - last_fb[1]), double(g_fb_by_read_px[1] - last_fb_px[1]) / 1e6,
+                      (unsigned long long)(g_fb_by_read[2] - last_fb[2]), double(g_fb_by_read_px[2] - last_fb_px[2]) / 1e6,
+                      (unsigned long long)(g_fb_by_read[3] - last_fb[3]), double(g_fb_by_read_px[3] - last_fb_px[3]) / 1e6);
+        for (int i = 0; i < 4; ++i) last_fb[i] = g_fb_by_read[i], last_fb_px[i] = g_fb_by_read_px[i];
+        out += fb;
+        static std::uint64_t last_in = 0, last_in_not[kInPassWhys] = {};
+        std::snprintf(fb, sizeof fb, "; self shuffles in the draws' pass: %llu (not: no pass open on the target %llu, "
+                      "not the local-read layout %llu, outside its area %llu, no pipeline %llu)",
+                      (unsigned long long)(g_in_pass - last_in),
+                      (unsigned long long)(g_in_pass_not[kInPassNoPass] - last_in_not[kInPassNoPass]),
+                      (unsigned long long)(g_in_pass_not[kInPassLayout] - last_in_not[kInPassLayout]),
+                      (unsigned long long)(g_in_pass_not[kInPassArea] - last_in_not[kInPassArea]),
+                      (unsigned long long)(g_in_pass_not[kInPassPipeline] - last_in_not[kInPassPipeline]));
+        last_in = g_in_pass;
+        for (int i = 0; i < kInPassWhys; ++i) last_in_not[i] = g_in_pass_not[i];
+        out += fb;
+        static std::uint64_t last_ch[6] = {};
+        const std::uint64_t ch[6] = {g_chains, g_chain_steps, g_chain_depth, g_chain_in_pass, g_chain_saved_px,
+                                     g_chain_not[kChainNoDraw]};
+        std::snprintf(fb, sizeof fb, "; shuffle chains: %llu drawn of %llu shuffles (%llu with a depth step, %llu in the "
+                      "draws' pass; %.1f M image pixels not drawn again), %llu not drawn (no pipeline or set)",
+                      (unsigned long long)(ch[0] - last_ch[0]), (unsigned long long)(ch[1] - last_ch[1]),
+                      (unsigned long long)(ch[2] - last_ch[2]), (unsigned long long)(ch[3] - last_ch[3]),
+                      double(ch[4] - last_ch[4]) / 1e6, (unsigned long long)(ch[5] - last_ch[5]));
+        for (int i = 0; i < 6; ++i) last_ch[i] = ch[i];
+        out += fb;
+    }
+    // PS2HOST_GPU_COUNT=2: the image pixels drawn by kind of draw (FlushOne's g_pixels_by_kind), the 24 largest.
+    {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> kinds;
+        std::map<std::uint64_t, std::uint64_t> batches;
+        {
+            std::lock_guard<std::mutex> hold(g_pixels_lock);
+            for (const auto& [k, n] : g_pixels_by_kind) kinds.emplace_back(n, k);
+            batches.swap(g_batches_by_kind);
+            g_pixels_by_kind.clear();
+        }
+        if (!kinds.empty()) {
+            std::sort(kinds.rbegin(), kinds.rend());
+            out += "; pixels by kind of draw (target/PSM, primitive, size, texture, depth test/write, may discard, "
+                   "additive, DATE: batches, M image px):";
+            for (std::size_t i = 0; i < kinds.size() && i < 24; ++i) {
+                const std::uint64_t k = kinds[i].second;
+                const std::uint32_t size = std::uint32_t(k & 15u);
+                char tex[32];
+                if (!((k >> 21) & 1u)) std::snprintf(tex, sizeof tex, "untextured");
+                else if ((k >> 22) & 1u) std::snprintf(tex, sizeof tex, "from target %X", unsigned((k >> 23) & 0x1FFu));
+                else std::snprintf(tex, sizeof tex, "from memory");
+                char one[200];
+                std::snprintf(one, sizeof one, "%s %X/%02X %s%s%s %s%u GS px, %s, Z %s%s%s%s: %llu, %.1f M",
+                              i ? "," : "", unsigned((k >> 12) & 0x1FFu), unsigned((k >> 6) & 0x3Fu),
+                              (k >> 5) & 1u ? "sprites" : "triangles", (k >> 4) & 1u ? " blended" : "",
+                              (k >> 35) & 1u ? " additive" : "", size >= 9 ? ">=" : "~", 1u << (2 * size), tex,
+                              (k >> 32) & 1u ? "test" : "-", (k >> 33) & 1u ? "+write" : "",
+                              (k >> 34) & 1u ? ", may discard" : "", (k >> 36) & 1u ? ", DATE" : "",
+                              (unsigned long long)batches[k], double(kinds[i].first) / 1e6);
+                out += one;
+            }
+        }
     }
     return out;
 }

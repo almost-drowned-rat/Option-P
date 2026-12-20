@@ -134,9 +134,30 @@ class Typing:
         self.used_globals = set()        # addresses of scalar globals read or written
         self.used_objects = set()        # (address, type) of global objects
         self.used_global_arrays = set()  # addresses of global arrays indexed
+        self._memo = None                # {id(expr): (expr, root)} during one outermost type_of, else None
 
     def type_of(self, expr):
-        """The recovered type of a value, as a catalog root, or None."""
+        """The recovered type of a value, as a catalog root, or None.
+
+        A load's type needs its address's base's type, which decompose and _candidates each ask for: two calls per
+        level of a pointer chain, 2^depth in all - one GoW 1 function took 320 s (2026-12-14). So the answers are
+        remembered, but only during one outermost call: the catalog reads the type graph live, and evidence
+        (add_derived_evidence) adds fields between calls. The memo holds each expression, so no id is reused."""
+        memo = self._memo
+        if memo is None:
+            self._memo = {}
+            try:
+                return self._type_of(expr)
+            finally:
+                self._memo = None
+        found = memo.get(id(expr))
+        if found is not None:
+            return found[1]
+        root = self._type_of(expr)
+        memo[id(expr)] = (expr, root)
+        return root
+
+    def _type_of(self, expr):
         if isinstance(expr, Arg):
             return self.catalog.slot(self.function, expr.index)
         if isinstance(expr, Load):
@@ -512,14 +533,12 @@ def global_section(catalog, included, globals_used, objects, global_arrays=()) -
     return lines
 
 
-def _walk(expr):
-    yield expr
-    for child in children(expr):
-        yield from _walk(child)
-
-
 def _accesses(derivation):
-    """Every (address, size, signed, is_store) a derivation performs."""
+    """Every (address, size, signed, is_store) a derivation performs.
+
+    The expressions are DAGs: each node is walked once (by identity), in the same preorder as a walk of the full
+    tree - every load comes out in the same order, once, as before. Walking shared subtrees again made this
+    exponential in a few large derivations: GoW 1's struct recovery spent 994 s here (2026-12-14)."""
     seen = set()
     for path in derivation.paths:
         roots = list(path.conditions)
@@ -528,10 +547,17 @@ def _accesses(derivation):
         if path.expression is not None:
             roots.append(path.expression)
         for root in roots:
-            for node in _walk(root):
-                if isinstance(node, Load) and id(node) not in seen:
-                    seen.add(id(node))
+            stack = [root]
+            while stack:
+                node = stack.pop()
+                if id(node) in seen:
+                    continue
+                seen.add(id(node))
+                if isinstance(node, Load):
                     yield node.address, node.size, node.signed, False
+                kids = children(node)
+                if kids:
+                    stack.extend(reversed(kids))
         for store in path.stores:
             yield store.address, store.size, None, True
 

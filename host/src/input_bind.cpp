@@ -86,10 +86,17 @@ void ApplySwaps(Map* m) {
     for (const auto& [a, b] : Swaps())
         for (int i = 0; i < kSources; ++i) std::swap(m->src[a][i], m->src[b][i]);
 }
+// Counts SwapDefaults' changes: KeyboardMap / PadMap make their maps again when it moved - a port may swap once its
+// settings are read, after the maps were first made (God of War I's USE GOW II CONTROLS, P2 2026-12-20).
+unsigned g_swap_generation = 0;
 }  // namespace
 
 void SwapDefaults(int a, int b) {
-    if (a >= 0 && b >= 0 && a < kPadControls && b < kPadControls) Swaps().push_back({a, b});
+    if (a < 0 || b < 0 || a >= kPadControls || b >= kPadControls || a == b) return;
+    for (const auto& s : Swaps())                   // (once: a second call would swap them back)
+        if ((s.first == a && s.second == b) || (s.first == b && s.second == a)) return;
+    Swaps().push_back({a, b});
+    ++g_swap_generation;
 }
 
 void KeyboardDefault(Map* m) {
@@ -203,8 +210,10 @@ bool Uses(Kind kind, const Map& m, u16 src) {
 const Map& KeyboardMap() {
     static Map map;
     static std::string text = "\x01";       // what `map` was made from
+    static unsigned generation = 0;         // ...and with which swaps
     const std::string now = Reset() ? "" : Setting("bind.keyboard");
-    if (now != text) {
+    if (now != text || generation != g_swap_generation) {
+        generation = g_swap_generation;
         Map def;
         KeyboardDefault(&def);
         if (!Parse(Kind::kKeyboard, now, def, &map)) {
@@ -217,11 +226,12 @@ const Map& KeyboardMap() {
 }
 
 const Map& PadMap(const std::string& controller) {
-    struct Entry { std::string text = "\x01"; Map map; };
+    struct Entry { std::string text = "\x01"; unsigned generation = 0; Map map; };
     static std::map<std::string, Entry> maps;
     Entry& e = maps[controller];
     const std::string now = Reset() ? "" : Setting(Key(controller));
-    if (now != e.text) {
+    if (now != e.text || e.generation != g_swap_generation) {
+        e.generation = g_swap_generation;
         Map def;
         PadDefault(&def);
         if (!Parse(Kind::kPad, now, def, &e.map)) {
@@ -269,6 +279,36 @@ void ApplyPad(const Map& m, u16* buttons, u8 pressure[16], u8 extra) {
         pressure[c] = most;
     }
     *buttons = out;
+}
+
+u16 KeyboardHeld(const Map& keyboard, const std::function<bool(u16 source)>& down) {
+    u16 held = 0;
+    for (int c = 0; c < kPadControls; ++c)
+        for (int i = 0; i < kSources; ++i)
+            if (keyboard.src[c][i] && down(keyboard.src[c][i])) held |= u16(1u << c);
+    return held;
+}
+
+u16 ControllerHeld(const Map& pad, u16 buttons, u8 extra) {
+    u8 pressure[16] = {};
+    ApplyPad(pad, &buttons, pressure, extra);
+    return buttons;
+}
+
+u16 StickDpad(u8 x, u8 y) {
+    const int dx = int(x) - 0x80, dy = int(y) - 0x80;
+    return u16((dy < -kStickMenuTilt ? 0x10u : 0u) | (dx > kStickMenuTilt ? 0x20u : 0u) |
+               (dy > kStickMenuTilt ? 0x40u : 0u) | (dx < -kStickMenuTilt ? 0x80u : 0u));
+}
+
+u16 KeyboardStickDpad(const Map& keyboard, const std::function<bool(u16 source)>& down) {
+    auto key = [&](int control) {
+        for (int i = 0; i < kSources; ++i)
+            if (keyboard.src[control][i] && down(keyboard.src[control][i])) return true;
+        return false;
+    };
+    return u16((key(kStickUp) ? 0x10u : 0u) | (key(kStickRight) ? 0x20u : 0u) | (key(kStickDown) ? 0x40u : 0u) |
+               (key(kStickLeft) ? 0x80u : 0u));
 }
 
 }  // namespace bind

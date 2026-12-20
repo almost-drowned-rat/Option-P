@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -23,6 +24,24 @@
 #include "ps2host/gs.h"
 #include "ps2host/host.h"
 #include "ps2host/input_bind.h"
+#include "ps2host/logic_rate.h"
+#include "ps2host/frame_pacing.h"
+#include "ps2host/libkernel_bindings.h"
+#include "ps2host/menu_draw.h"
+#include "ps2host/menu_exit.h"
+#include "ps2host/flp_menu.h"
+#include "ps2gpu/vk_floor_rule.h"
+#include "ps2gpu/gs_renderer.h"
+#include "ps2host/diag.h"
+#include "ps2host/settings.h"
+#include "ps2host/wide_picture.h"
+#include "ps2host/scene_state.h"
+#include "ps2host/game_time.h"
+#include "ps2host/sm_container.h"
+#include "ps2host/guest_types.h"
+#include "ps2host/guest_window.h"
+#include "ps2host/guest_words.h"
+#include "ps2host/log_queue.h"
 #include "ps2host/recomp_options.h"
 #include "ps2host/run.h"
 #include "ps2host/settings.h"
@@ -34,6 +53,7 @@
 #include "ps2host/prompts.h"
 #include "ps2host/memory.h"
 #include "ps2host/vif.h"
+#include "ps2host/vif1_split.h"
 #include "ps2host/path3.h"
 #include "ps2host/surround.h"
 #include "ps2host/texture_pack.h"
@@ -49,6 +69,10 @@
 const ps2host::VuCompiled* VuGeneratedPrograms(std::size_t* count);
 /* iop_corpus.cpp (ioprecomp.py --corpus): random IOP programs, compiled, and their code. */
 const ps2host::iop::CompiledModule* IopGeneratedModules(std::size_t* count);
+namespace ps2host { namespace iop {
+u64 CdReadTimeUsForTest(u32 next_lsn, u64 busy_until_us, u32 sector_us, u64 now_us, u32 lsn, u32 sectors,
+                        u32 spindlctrl, bool cd);
+} }
 const std::uint32_t* IopGeneratedImage(std::size_t i, std::size_t* words);
 
 namespace {
@@ -100,6 +124,151 @@ void ScratchpadAndHooks() {
     Check(writes == 1, "a write hook sees the value");
     Check(m.Read(0x10003000u, 4) == 8, "a read hook shapes the value");
 }
+
+// The lifted code's accessors on the host (generated.h, PS2RT_HOST_MEMORY, P 2026-12-15): RAM at its last word,
+// the scratchpad at its ends, a mirror, a device register and an access running off RAM's end each as the plain
+// forms have them (RamLoad / RamStore, then the port); a watched run's stores - RAM and scratchpad - seen by the
+// watch (through the port), none stored inline.
+void LiftedAccessorsAsThePlainForms() {
+    ps2host::Memory& m = ps2host::GuestMemory();
+    const u32 last = (32u << 20) - 4;
+    generated::Write32(last, 0x89ABCDEFu);
+    Check(m.Read(last, 4) == 0x89ABCDEFu && generated::ReadS32(last) == 0xFFFFFFFF89ABCDEFull &&
+              generated::ReadU32(last) == 0x89ABCDEFull && generated::ReadS16(last + 2) == 0xFFFFFFFFFFFF89ABull &&
+              generated::ReadU8(last + 3) == 0x89u && generated::ReadS8(last + 3) == 0xFFFFFFFFFFFFFF89ull,
+          "accessors: RAM's last word, each width and sign");
+    generated::Write64(0x70003FF8u, 0x0102030405060708ull);
+    generated::Write16(0x70000000u, 0xFFFF8001u);    // (the low half stored)
+    Check(m.Read(0x70003FF8u, 8) == 0x0102030405060708ull && generated::ReadU64(0x70003FF8u) == 0x0102030405060708ull &&
+              generated::ReadU16(0x70000000u) == 0x8001u && generated::ReadS16(0x70000000u) == 0xFFFFFFFFFFFF8001ull,
+          "accessors: the scratchpad at both ends");
+    generated::Write32(0x20100040u, 0x13572468u);    // the uncached mirror: out of line, the same RAM
+    Check(generated::ReadU32(0x00100040u) == 0x13572468u && generated::ReadU32(0x30100040u) == 0x13572468u,
+          "accessors: the mirrors reach RAM");
+    m.Write(0x10001010u, 0x4321u, 4);                 // T1_MODE
+    Check(generated::ReadU32(0x10001010u) == m.Read(0x10001010u, 4), "accessors: a device register through the port");
+    bool faulted = false;
+    try {
+        (void)generated::ReadU32((32u << 20) - 2);  // across RAM's end
+    } catch (...) {
+        faulted = true;
+    }
+    Check(faulted || generated::ReadU32((32u << 20) - 2) == m.Read((32u << 20) - 2, 4),
+          "accessors: an access across RAM's end goes to the port, as the plain form's");
+    m.WatchWrites({0x00100080u});
+    Check(generated::ram_store_base == nullptr, "accessors: watching, no inline store");
+    generated::Write32(0x00100080u, 0x600DF00Du);
+    generated::Write32(0x70000010u, 0x0BADBEEFu);
+    Check(m.Read(0x00100080u, 4) == 0x600DF00Du && m.Read(0x70000010u, 4) == 0x0BADBEEFu,
+          "accessors: watched stores land (through the port)");
+    m.WatchWrites({});
+    Check(generated::ram_store_base == generated::ram_base, "accessors: watch off, stores inline again");
+}
+
+#if PS2RT_HOST_FASTMEM
+// The guest window (guest_window.h, P 2026-12-15): RAM's mirrors its own pages; a device register through the
+// fault path as through the checked accessors (each width and sign the port's PortRead value, a store's whole
+// register to PortWrite, in the code's order); an access across RAM's or the scratchpad's end thrown from the
+// fault as from the checked call; a watched run's stores each through the fault path; a refused window (injected)
+// every access through the fault path with the same results.
+void GuestWindowIsTheCheckedAccessors() {
+    ps2host::Memory& m = ps2host::GuestMemory();
+    const ps2host::GuestWindow& w = ps2host::TheGuestWindow();
+    const bool views = w.kind == ps2host::WindowKind::kViews;
+    std::printf("guest window: %s\n", ps2host::WindowSummary().c_str());
+    Check(generated::guest_window == w.window && m.rdram() == w.ram && generated::ram_base == w.ram &&
+              m.scratchpad() == w.scratchpad,
+          "window: the host's RAM and scratchpad are the window's");
+    // The mirrors: one store, seen at each.
+    u64 faults = ps2host::WindowFaults();
+    generated::Write32(0xA0100100u, 0x2468ACE1u);
+    m.Write(0x70000100u, 0x5A5Au, 2);
+    Check(m.Read(0x00100100u, 4) == 0x2468ACE1u && generated::ReadU32(0x00100100u) == 0x2468ACE1u &&
+              generated::ReadU32(0x20100100u) == 0x2468ACE1u && generated::ReadU32(0x30100100u) == 0x2468ACE1u &&
+              generated::ReadU32(0x80100100u) == 0x2468ACE1u && generated::ReadU16(0x70000100u) == 0x5A5Au,
+          "window: RAM's mirrors are its pages, the scratchpad the host's");
+    if (views) Check(ps2host::WindowFaults() == faults, "window: RAM, its mirrors and the scratchpad without a fault");
+    // A device register: every form through the fault path, as PortRead / PortWrite have it.
+    const u32 reg = 0x1000E0F0u;                       // (no device's)
+    std::vector<u64> events;                           // reads as 1, writes as their value
+    m.OnRead(reg, [&events](u32, u64) -> u64 {
+        events.push_back(1);
+        return 0xFEDC8A81u;
+    });
+    m.OnWrite(reg, [&events](u32, u64 value) { events.push_back(value); });
+    faults = ps2host::WindowFaults();
+    const bool reads = generated::ReadS8(reg) == generated::PortRead(reg, 1, true) &&
+                       generated::ReadU8(reg) == generated::PortRead(reg, 1, false) &&
+                       generated::ReadS16(reg) == generated::PortRead(reg, 2, true) &&
+                       generated::ReadU16(reg) == generated::PortRead(reg, 2, false) &&
+                       generated::ReadS32(reg) == generated::PortRead(reg, 4, true) &&
+                       generated::ReadU32(reg) == generated::PortRead(reg, 4, false) &&
+                       generated::ReadU64(reg) == generated::PortRead(reg, 8, false) &&
+                       generated::ReadS16(reg) == 0xFFFFFFFFFFFF8A81ull;
+    Check(reads, "window: a device register's every width and sign, PortRead's value");
+    if (views) Check(ps2host::WindowFaults() - faults == 8, "window: each device read one fault");
+    events.clear();
+    generated::Write8(reg, 0x1234u);                   // (PortWrite sees the whole value, as before)
+    (void)generated::ReadU32(reg);
+    generated::Write16(reg, 0xABCD1234u);
+    generated::Write32(reg, 0x89ABCDEFu);
+    generated::Write64(reg, 0x0123456789ABCDEFull);
+    Check(events == std::vector<u64>{0x1234u, 1, 0xABCD1234u, 0x89ABCDEFu, 0x0123456789ABCDEFull},
+          "window: device stores and loads reach the port in order, each store's whole value");
+    m.OnRead(reg, nullptr);
+    m.OnWrite(reg, nullptr);
+    // Across RAM's end, kseg0's, the scratchpad's: the port's fault, thrown from the access.
+    int thrown = 0;
+    for (u32 at : {(32u << 20) - 2, 0x81FFFFFEu, 0x70003FFEu}) {
+        try {
+            (void)generated::ReadU32(at);
+        } catch (const ps2host::MemoryFault& fault) {
+            thrown += !fault.write;
+        }
+        try {
+            generated::Write32(at, 0x77u);
+        } catch (const ps2host::MemoryFault& fault) {
+            thrown += fault.write;
+        }
+    }
+    Check(thrown == 6 && generated::ReadU32(0x00100100u) == 0x2468ACE1u,
+          "window: an access across an end throws the port's fault from the access, and the code goes on");
+    // A watched run: every store through the fault path (the views read-only), landing.
+    m.WatchWrites({0x00100200u});
+    faults = ps2host::WindowFaults();
+    generated::Write32(0x00100200u, 0x0D15EA5Eu);
+    generated::Write16(0x70000200u, 0xBEEFu);
+    const u64 stores = ps2host::WindowFaults() - faults;
+    const bool landed = m.Read(0x00100200u, 4) == 0x0D15EA5Eu && generated::ReadU32(0x00100200u) == 0x0D15EA5Eu &&
+                        m.Read(0x70000200u, 2) == 0xBEEFu;
+    m.WatchWrites({});
+    Check(landed && (!views || stores == 2), "window: watched, every store through the fault path to the port");
+    faults = ps2host::WindowFaults();
+    generated::Write32(0x00100200u, 0x1u);
+    Check(m.Read(0x00100200u, 4) == 0x1u && (!views || ps2host::WindowFaults() == faults),
+          "window: the watch off, stores inline again");
+    // The fallback, injected: a refused window - every access through the fault path, the same results.
+    ps2host::GuestWindow trap = ps2host::MakeGuestWindow(true);
+    Check(trap.kind == ps2host::WindowKind::kTrap && trap.window, "window: refused, a trap window");
+    u8* const window = generated::guest_window;
+    generated::guest_window = trap.window;
+    m.Write(0x00100400u, 0x11223344u, 4);
+    faults = ps2host::WindowFaults();
+    generated::Write32(0x00100404u, 0x55667788u);
+    bool same = generated::ReadU32(0x00100400u) == 0x11223344u && m.Read(0x00100404u, 4) == 0x55667788u &&
+                generated::ReadS8(0x20100403u) == 0x11u && generated::ReadU16(0x70000100u) == 0x5A5Au;
+    const u64 trapped = ps2host::WindowFaults() - faults;
+    bool fault = false;
+    try {
+        (void)generated::ReadU32((32u << 20) - 2);
+    } catch (const ps2host::MemoryFault&) {
+        fault = true;
+    }
+    generated::guest_window = window;
+    ps2host::ReleaseGuestWindow(trap);
+    Check(same && trapped == 4 && fault, "window: the fallback takes every access through the fault path, exactly");
+}
+#endif
 
 void Kseg1ReachesDeviceRegisters() {
     ps2host::Memory& m = ps2host::GuestMemory();
@@ -570,6 +739,424 @@ void GsTakesRegisterPacketsInBlocks() {
     }
 }
 
+// Gs::DirectHooks (PS2HOST_GS_DIRECT): whatever `begin` answers and wherever `triangle` says no, the triangles reach
+// the hooks' owner - through `triangle` or through on_draw_batch - as the same ones in the same order as with no
+// hooks; `begin` is not asked again in a generation after kDirectNever or three kDirectLater in a row; every yes
+// has its `end`.
+struct DirectFake {
+    std::vector<ps2host::gs::Vertex> seen;     // every triangle's three vertices, in the order they arrived
+    std::vector<int> answers;                   // begin's answers in turn (then kDirectYes)
+    std::size_t begins = 0, ends = 0, direct = 0, batched = 0, yes = 0;
+    long refuse_at = -1;                        // the direct triangle (counted over the run) `triangle` refuses
+    bool open = false, order_broken = false;
+    std::size_t boxed = 0;                      // triangles that came through triangle_box
+};
+DirectFake g_direct_fake;
+
+void GsDirectTrianglesMatchTheBatch() {
+    using namespace ps2host::gs;
+    // Two strips and a fan of textured Gouraud triangles, PACKED ST RGBA XYZ2 (God of War II's layout), some
+    // vertices with ADC; PRIM by the tag's PRE, the same value for the strips (no new generation between them).
+    std::vector<u32> words;
+    const auto quad = [&](u64 low, u64 high) {
+        words.push_back(u32(low));
+        words.push_back(u32(low >> 32));
+        words.push_back(u32(high));
+        words.push_back(u32(high >> 32));
+    };
+    u32 seed = 12345;
+    const auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    u32 adc_of_16 = 3;                          // how many vertices of 16 have ADC set (the last tags: most - runs
+                                                // of them, vertices no drawn triangle uses: skip_dead_vertices)
+    const auto tag = [&](u32 loops, u32 prim) {
+        quad(u64(loops) | 1ull << 15 | 1ull << 46 | u64(prim) << 47 | 3ull << 60, 0x512);
+        for (u32 i = 0; i < loops; ++i) {
+            const float s = float(next() % 1000) / 1000.0f, t = float(next() % 1000) / 1000.0f, q = 1.0f + float(i);
+            u32 sb, tb, qb;
+            std::memcpy(&sb, &s, 4);
+            std::memcpy(&tb, &t, 4);
+            std::memcpy(&qb, &q, 4);
+            quad(u64(sb) | u64(tb) << 32, qb);
+            quad(u64(next() & 0xFF) | u64(next() & 0xFF) << 32, u64(next() & 0xFF) | u64(next() & 0xFF) << 32);
+            const u32 adc = (i < 2 || next() % 16 < adc_of_16) ? 1u << 15 : 0;
+            quad(u64(0x8000 + next() % 4096) | u64(0x8000 + next() % 4096) << 32, u64(next()) | u64(adc) << 32);
+        }
+    };
+    const u32 strip = 4 | 1u << 3 | 1u << 4, fan = 5 | 1u << 3 | 1u << 4;
+    for (int i = 0; i < 6; ++i) tag(9 + u32(i), strip);
+    tag(7, fan);
+    adc_of_16 = 10;
+    for (int i = 0; i < 3; ++i) tag(48, strip);
+    const auto same_vertex = [](const Vertex& a, const Vertex& b) {
+        return a.x == b.x && a.y == b.y && a.z == b.z && a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a &&
+               a.s == b.s && a.t == b.t && a.q == b.q && a.u == b.u && a.v == b.v && a.fog == b.fog;
+    };
+    // One run: the words in pieces of `piece`, the hooks set or not; what arrived is in g_direct_fake.
+    std::string summary;
+    u64 primitives = 0, dead = 0;
+    bool skip_dead = true, int_box = true;      // (Gs::skip_dead_vertices, Gs::direct_int_box for the next run)
+    const auto run = [&](bool hooks, u32 piece) {
+        DirectFake& f = g_direct_fake;
+        f.seen.clear();
+        f.begins = f.ends = f.direct = f.batched = f.yes = 0;
+        f.open = f.order_broken = false;
+        auto gs = std::make_unique<Gs>();
+        gs->rasterize = false;
+        gs->batch_draws = true;
+        gs->skip_dead_vertices = skip_dead;
+        gs->direct_int_box = int_box;
+        gs->on_draw_batch = [](const Gs::DrawCall* calls, std::size_t count) {
+            DirectFake& fake = g_direct_fake;
+            if (fake.open) fake.order_broken = true;        // (a batch handed over inside a direct tag)
+            for (std::size_t i = 0; i < count; ++i) {
+                if (calls[i].count != 3) continue;
+                fake.seen.insert(fake.seen.end(), calls[i].vertices, calls[i].vertices + 3);
+                ++fake.batched;
+            }
+        };
+        if (hooks) {
+            gs->direct.begin = [](u64, const Context*, u64) {
+                DirectFake& fake = g_direct_fake;
+                const int answer = fake.begins < fake.answers.size() ? fake.answers[fake.begins] : int(Gs::kDirectYes);
+                ++fake.begins;
+                if (answer == Gs::kDirectYes) fake.open = true, ++fake.yes;
+                return answer;
+            };
+            gs->direct.triangle = [](const Vertex* queue) {
+                DirectFake& fake = g_direct_fake;
+                if (!fake.open) fake.order_broken = true;
+                if (long(fake.direct) == fake.refuse_at) {
+                    fake.refuse_at = -1;
+                    return false;
+                }
+                fake.seen.insert(fake.seen.end(), queue, queue + 3);
+                ++fake.direct;
+                return true;
+            };
+            // (The box: 16 times the queue's least and greatest x and y, exactly; then as `triangle`.)
+            gs->direct.triangle_box = [](const Vertex* queue, const s32* box) {
+                DirectFake& fake = g_direct_fake;
+                float lx = queue[0].x, ly = queue[0].y, hx = lx, hy = ly;
+                for (int k = 1; k < 3; ++k) {
+                    lx = std::min(lx, queue[k].x), ly = std::min(ly, queue[k].y);
+                    hx = std::max(hx, queue[k].x), hy = std::max(hy, queue[k].y);
+                }
+                if (float(box[0]) != lx * 16.0f || float(box[1]) != ly * 16.0f || float(box[2]) != hx * 16.0f ||
+                    float(box[3]) != hy * 16.0f)
+                    fake.order_broken = true;
+                ++fake.boxed;
+                if (!fake.open) fake.order_broken = true;
+                if (long(fake.direct) == fake.refuse_at) {
+                    fake.refuse_at = -1;
+                    return false;
+                }
+                fake.seen.insert(fake.seen.end(), queue, queue + 3);
+                ++fake.direct;
+                return true;
+            };
+            gs->direct.end = [] {
+                DirectFake& fake = g_direct_fake;
+                if (!fake.open) fake.order_broken = true;
+                fake.open = false;
+                ++fake.ends;
+            };
+        }
+        gs->WriteRegister(0x4C, u64(10) << 16);             // FRAME
+        for (u32 i = 0; i < words.size();) {
+            const u32 n = std::min(piece, u32(words.size()) - i);
+            gs->Words(1, words.data() + i, n);
+            i += n;
+        }
+        gs->FlushDraws();
+        summary = gs->Summary();
+        primitives = gs->primitives();
+        dead = gs->stats_dead_vertices;
+    };
+    g_direct_fake.answers.clear();
+    g_direct_fake.refuse_at = -1;
+    // The reference: every vertex converted, every triangle through the batch.
+    skip_dead = false;
+    run(false, u32(words.size()));
+    Check(dead == 0, "no vertex is left out with skip_dead_vertices off");
+    {
+        const std::vector<Vertex> all = g_direct_fake.seen;
+        skip_dead = true;
+        run(false, u32(words.size()));
+        bool same = all.size() == g_direct_fake.seen.size();
+        for (std::size_t i = 0; same && i < all.size(); ++i) same = same_vertex(all[i], g_direct_fake.seen[i]);
+        Check(same && dead > 0, "vertices of no drawn triangle left out: the batch's triangles are the same");
+        for (u32 piece : {12u, 36u, 100u}) {
+            run(false, piece);
+            same = all.size() == g_direct_fake.seen.size();
+            for (std::size_t i = 0; same && i < all.size(); ++i) same = same_vertex(all[i], g_direct_fake.seen[i]);
+            Check(same, "vertices left out with the packet in pieces: the same triangles");
+        }
+        // (The float box once, the rest of the test with the integer one.)
+        int_box = false;
+        g_direct_fake.boxed = 0;
+        run(true, u32(words.size()));
+        same = all.size() == g_direct_fake.seen.size() && g_direct_fake.boxed == 0 && !g_direct_fake.order_broken;
+        for (std::size_t i = 0; same && i < all.size(); ++i) same = same_vertex(all[i], g_direct_fake.seen[i]);
+        Check(same, "direct triangles without the integer box are the same");
+        int_box = true;
+        skip_dead = false;
+    }
+    run(false, u32(words.size()));
+    skip_dead = true;
+    const std::vector<Vertex> reference = g_direct_fake.seen;
+    const std::string reference_summary = summary;
+    const u64 reference_primitives = primitives;
+    Check(reference.size() >= 3 * 30 && g_direct_fake.direct == 0, "the direct fixture draws its triangles in batches");
+    const auto matches = [&] {
+        const DirectFake& f = g_direct_fake;
+        if (f.order_broken || f.open || f.ends != f.yes || f.seen.size() != reference.size()) return false;
+        if (summary != reference_summary || primitives != reference_primitives) return false;
+        for (std::size_t i = 0; i < reference.size(); ++i)
+            if (!same_vertex(f.seen[i], reference[i])) return false;
+        return true;
+    };
+    // Every tag direct: nothing left for the batch.
+    run(true, u32(words.size()));
+    Check(matches() && g_direct_fake.batched == 0 && g_direct_fake.direct * 3 == reference.size() &&
+              g_direct_fake.begins == 10,
+          "direct triangles are the batch's, in order, one question a tag");
+    // The words in pieces (a loop cut in two goes register by register into the batch; whole loops direct again -
+    // none where a piece never holds one).
+    for (u32 piece : {5u, 12u, 31u, 64u}) {
+        run(true, piece);
+        Check(matches() && (piece < 64 || g_direct_fake.direct > 0), "direct triangles match with the packet in pieces");
+    }
+    // Not now for the first two tags, then yes.
+    g_direct_fake.answers = {Gs::kDirectLater, Gs::kDirectLater};
+    run(true, u32(words.size()));
+    Check(matches() && g_direct_fake.batched > 0 && g_direct_fake.direct > 0 && g_direct_fake.begins == 10,
+          "a tag not taken now goes the batch's way, the next is asked again");
+    // A triangle refused mid-tag: it and the tag's rest in the batch, the next tag direct again.
+    g_direct_fake.answers.clear();
+    g_direct_fake.refuse_at = 3;
+    run(true, u32(words.size()));
+    Check(matches() && g_direct_fake.batched > 0 && g_direct_fake.direct > 0 && g_direct_fake.begins == 10,
+          "a refused triangle and its tag's rest go the batch's way");
+    // Never: asked once for the strips' generation, once for the fan's (PRIM changes), once for the strips after.
+    g_direct_fake.answers = {Gs::kDirectNever, Gs::kDirectNever, Gs::kDirectNever, Gs::kDirectNever};
+    run(true, u32(words.size()));
+    Check(matches() && g_direct_fake.direct == 0 && g_direct_fake.begins == 3,
+          "a generation answered never is not asked again");
+    // Later three tags in a row: not asked again in that generation (six strips: three questions), then the fan
+    // and the last strips direct.
+    g_direct_fake.answers = {Gs::kDirectLater, Gs::kDirectLater, Gs::kDirectLater};
+    run(true, u32(words.size()));
+    Check(matches() && g_direct_fake.begins == 3 + 1 + 3 && g_direct_fake.direct > 0,
+          "three tags not taken in a row end the questions for the generation");
+    g_direct_fake.answers.clear();
+}
+
+// Gs::DirectBoxOfFixed (a triangle's pixel rectangle and scissor answer from fixed point positions, integers alone)
+// against Gs::DirectBoxOf (the lean path's float expressions): the same for positions over the GS's whole range,
+// about the frame's and the scissor's edges, on whole pixels and a sixteenth beside them, degenerate triangles,
+// triangles off every side.
+void GsDirectBoxInIntegersIsTheFloatOne() {
+    using namespace ps2host::gs;
+    u32 seed = 777;
+    const auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    const auto pick = [&](u32 n) { return (next() >> 8) % n; };
+    bool ok = true;
+    u32 outside = 0, inside = 0;
+    for (int round = 0; ok && round < 400000; ++round) {
+        const s32 width = s32(1 + pick(round % 3 ? 640 : 2048)), height = s32(1 + pick(round % 3 ? 512 : 2048));
+        s32 left = s32(pick(u32(width))), right = left + s32(pick(u32(width)));
+        s32 top = s32(pick(u32(height))), bottom = top + s32(pick(u32(height)));
+        right = std::min(right, width - 1), bottom = std::min(bottom, height - 1);
+        if (round % 7 == 0) left = 0, top = 0, right = width - 1, bottom = height - 1;
+        Vertex v[3] = {};
+        s32 fx[3], fy[3];
+        const s32 edges_x[4] = {0, left * 16, (right + 1) * 16, width * 16};
+        const s32 edges_y[4] = {0, top * 16, (bottom + 1) * 16, height * 16};
+        const int kind = int(pick(6));
+        for (int k = 0; k < 3; ++k) {
+            switch (kind) {
+                case 0:                         // anywhere a 16-bit position less a 16-bit offset can be
+                    fx[k] = s32(pick(131071)) - 65535, fy[k] = s32(pick(131071)) - 65535;
+                    break;
+                case 1:                         // about an edge, to the sixteenth
+                    fx[k] = edges_x[pick(4)] + s32(pick(65)) - 32, fy[k] = edges_y[pick(4)] + s32(pick(65)) - 32;
+                    break;
+                case 2:                         // on whole pixels about the frame
+                    fx[k] = (s32(pick(u32(width) + 8)) - 4) * 16, fy[k] = (s32(pick(u32(height) + 8)) - 4) * 16;
+                    break;
+                case 3:                         // a small triangle somewhere near the frame
+                    fx[k] = (k ? fx[0] : s32(pick(u32(width) * 16 + 512)) - 256) + s32(pick(64));
+                    fy[k] = (k ? fy[0] : s32(pick(u32(height) * 16 + 512)) - 256) + s32(pick(64));
+                    break;
+                case 4:                         // degenerate: one point, or one row
+                    fx[k] = k && round % 2 ? s32(pick(u32(width) * 16)) : (k ? fx[0] : s32(pick(u32(width) * 16)));
+                    fy[k] = k ? fy[0] : s32(pick(u32(height) * 16 + 64)) - 32;
+                    break;
+                default:                        // off one side, by a sixteenth or by far
+                    fx[k] = round % 4 == 0 ? left * 16 - 1 - s32(pick(k ? 4000 : 2))
+                                           : round % 4 == 1 ? (right + 1) * 16 + s32(pick(k ? 4000 : 2))
+                                                            : s32(pick(u32(width) * 16));
+                    fy[k] = round % 4 == 2 ? top * 16 - 1 - s32(pick(k ? 4000 : 2))
+                                           : round % 4 == 3 ? (bottom + 1) * 16 + s32(pick(k ? 4000 : 2))
+                                                            : s32(pick(u32(height) * 16));
+                    break;
+            }
+            v[k].x = float(fx[k]) / 16.0f;
+            v[k].y = float(fy[k]) / 16.0f;
+        }
+        const s32 box[4] = {std::min(fx[0], std::min(fx[1], fx[2])), std::min(fy[0], std::min(fy[1], fy[2])),
+                            std::max(fx[0], std::max(fx[1], fx[2])), std::max(fy[0], std::max(fy[1], fy[2]))};
+        const Gs::DirectBox a = Gs::DirectBoxOf(v, width, height, left, top, right, bottom);
+        const Gs::DirectBox b = Gs::DirectBoxOfFixed(box, width, height, left, top, right, bottom);
+        ok = a.outside == b.outside && (a.outside || (a.x0 == b.x0 && a.x1 == b.x1 && a.y0 == b.y0 && a.y1 == b.y1));
+        ++(a.outside ? outside : inside);
+    }
+    Check(ok, "a triangle's rectangle from fixed point positions is the float one");
+    Check(outside > 20000 && inside > 20000, "the rectangle fixture has triangles inside and outside the scissor");
+}
+
+// ps2gpu::GsAlphaFold (the renderer's alpha-test fold as a function of state and vertices, gs_renderer.h) against
+// the GS's alpha test itself, alpha by alpha: untextured, the fold is 1 exactly where every alpha between the
+// vertices' passes, 2 exactly where none does and AFAIL is FB_ONLY, else 0; with the texel's alpha counting it may
+// say 0 more often but never 1 or 2 where an alpha the texture function can make says otherwise. And
+// ps2gpu::GsQuickSnapOf's table.
+void GpuAlphaFoldIsTheAlphaTest() {
+    using namespace ps2gpu;
+    using ps2host::gs::u32;
+    u32 seed = 4242;
+    const auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    const auto pick = [&](u32 n) { return (next() >> 8) % n; };
+    const auto passes = [](u32 atst, int a, int ref) {
+        switch (atst) {
+            case 0: return false;
+            case 1: return true;
+            case 2: return a < ref;
+            case 3: return a <= ref;
+            case 4: return a == ref;
+            case 5: return a >= ref;
+            case 6: return a > ref;
+            default: return a != ref;
+        }
+    };
+    bool plain = true, textured = true, off = true;
+    u32 folds[4] = {};
+    for (int round = 0; round < 200000; ++round) {
+        GsDrawState state{};
+        state.alpha_test = true;
+        state.atst = pick(8);
+        state.afail = pick(4);
+        GsVertex v[3] = {};
+        const u32 base = pick(256), spread = round % 3 ? 1 + pick(6) : 1 + pick(256);
+        for (GsVertex& one : v) one.a = std::uint8_t(std::min<u32>(255, base + pick(spread)));
+        const int vmin = std::min({v[0].a, v[1].a, v[2].a}), vmax = std::max({v[0].a, v[1].a, v[2].a});
+        // (The reference about the vertices' range, where the answers change.)
+        state.aref = round % 4 ? u32(std::clamp(vmin + int(pick(7)) - 3, 0, 255)) : pick(256);
+        const int ref = int(state.aref);
+        if (round % 2 == 0) {
+            state.textured = round % 4 == 0;        // (a texture whose alpha does not count: the vertices' alone)
+            state.tcc = false;
+            bool all = true, none = true;
+            for (int a = vmin; a <= vmax; ++a) (passes(state.atst, a, ref) ? none : all) = false;
+            // (3: every pixel failing under RGB_ONLY into a 32-bit target - GsRgbOnlyFolds; psm 0 here.)
+            const int expect = state.atst == 1 ? 0 : all ? 1 : none && state.afail == 1 ? 2 : none && state.afail == 3 ? 3 : 0;
+            const int fold = GsAlphaFold(state, v, 3, false, false);
+            plain = plain && fold == expect;
+            ++folds[fold >= 1 && fold <= 3 ? fold : 0];
+            off = off && GsAlphaFold(state, v, 3, false, true) == 0 && GsAlphaFold(state, v, 2, false, false) == 0;
+            state.alpha_test = false;
+            off = off && GsAlphaFold(state, v, 3, false, false) == 0;
+        } else {
+            state.textured = true;
+            state.tcc = true;
+            state.tfx = TextureFunction(pick(4));
+            const int lo = int(pick(250)), hi = lo + int(pick(6));
+            state.tex_alpha_lo = lo, state.tex_alpha_hi = hi;
+            const int fold = GsAlphaFold(state, v, 3, false, false);
+            bool all = true, none = true;
+            for (int at = lo; at <= hi; ++at)
+                for (int av = vmin; av <= vmax; ++av) {
+                    const int a = state.tfx == TextureFunction::Modulate    ? std::min(255, at * av >> 7)
+                                  : state.tfx == TextureFunction::Highlight ? std::min(255, at + av)
+                                                                            : at;
+                    (passes(state.atst, a, ref) ? none : all) = false;
+                }
+            textured = textured && (fold != 1 || all) && (fold != 2 || (none && state.afail == 1)) &&
+                       (fold != 3 || (none && state.afail == 3)) && fold != 4 &&
+                       (state.atst != 1 || fold == 0);
+            off = off && GsAlphaFold(state, v, 3, true, false) == 0;
+            state.tex_alpha_lo = 1, state.tex_alpha_hi = 0;     // the range unknown: no fold
+            off = off && GsAlphaFold(state, v, 3, false, false) == 0;
+        }
+    }
+    Check(plain, "the alpha fold of vertex alphas is the alpha test over their range");
+    Check(folds[1] > 1000 && folds[2] > 1000 && folds[0] > 1000, "the alpha fold fixture has every answer");
+    {
+        // BLEND IDENTITY BY ALPHA: (Cs - Cd) * As + Cd with As 128 throughout is Cs - GsAlphaFold's 4; any other
+        // alpha, operand or a 16-bit target: not.
+        GsDrawState b{};
+        b.blend = true;
+        b.a = BlendColour::Source, b.b = BlendColour::Dest, b.c = BlendAlpha::Source, b.d = BlendColour::Dest;
+        GsVertex w[3] = {};
+        for (GsVertex& one : w) one.a = 128;
+        bool ok = GsAlphaFold(b, w, 3, false, false) == 4;
+        w[1].a = 127;
+        ok = ok && GsAlphaFold(b, w, 3, false, false) == 0;
+        w[1].a = 128;
+        b.textured = true, b.tcc = true, b.tfx = TextureFunction::Modulate;
+        b.tex_alpha_lo = 128, b.tex_alpha_hi = 128;
+        ok = ok && GsAlphaFold(b, w, 3, false, false) == 4;
+        b.tex_alpha_hi = 129;
+        ok = ok && GsAlphaFold(b, w, 3, false, false) == 0;
+        b.tex_alpha_hi = 128, b.tfx = TextureFunction::Highlight;
+        ok = ok && GsAlphaFold(b, w, 3, false, false) == 0;
+        b.textured = false, b.tcc = false;
+        b.d = BlendColour::Zero;
+        ok = ok && GsAlphaFold(b, w, 3, false, false) == 0;
+        b.d = BlendColour::Dest, b.psm = 0x02;
+        ok = ok && GsAlphaFold(b, w, 3, false, false) == 0;
+        Check(ok, "a blend whose alpha is 128 throughout folds to none (Cs), and only such a one");
+    }
+    Check(textured, "the alpha fold with texel alpha never passes or fails what the test would not");
+    Check(off, "no alpha fold without a test, with a switch off, an unknown texel range or under three vertices");
+    GsDrawState s{};
+    s.textured = true;
+    s.tw = 256, s.th = 256;
+    bool snap = GsQuickSnapOf(s, false, true, false, true) == GsQuickSnap::kLater &&
+                GsQuickSnapOf(s, false, true, false, false) == GsQuickSnap::kDecline &&
+                GsQuickSnapOf(s, false, true, true, false) == GsQuickSnap::kNow &&
+                GsQuickSnapOf(s, true, true, true, true) == GsQuickSnap::kNone &&
+                GsQuickSnapOf(s, false, false, true, true) == GsQuickSnap::kNone;
+    s.th = 0;
+    snap = snap && GsQuickSnapOf(s, false, true, false, true) == GsQuickSnap::kNow;
+    s.textured = false;
+    snap = snap && GsQuickSnapOf(s, false, true, true, true) == GsQuickSnap::kNone;
+    Check(snap, "the quick way's snap answer: none, now, later, or not the quick way");
+    // GsPack / GsUnpack (the GPU's vertex form of a run's triangles, step S2): every field back bit for bit, the
+    // CLUT word's bits empty.
+    bool round_trip = true;
+    for (int i = 0; i < 100000 && round_trip; ++i) {
+        GsVertex in{};
+        const std::uint32_t words[6] = {next(), next(), next(), next(), next(), next()};
+        std::memcpy(&in.x, &words[0], 4);
+        std::memcpy(&in.y, &words[1], 4);
+        in.z = words[2];
+        std::memcpy(&in.s, &words[3], 4);
+        std::memcpy(&in.t, &words[4], 4);
+        std::memcpy(&in.q, &words[5], 4);
+        const std::uint32_t c = next(), f = next();
+        in.r = std::uint8_t(c), in.g = std::uint8_t(c >> 8), in.b = std::uint8_t(c >> 16), in.a = std::uint8_t(c >> 24);
+        in.fog = std::uint8_t(f >> 8);
+        PackedVertex packed;
+        GsPack(in, &packed);
+        const GsVertex out = GsUnpack(packed);
+        round_trip = std::memcmp(&in.x, &out.x, 4) == 0 && std::memcmp(&in.y, &out.y, 4) == 0 && in.z == out.z &&
+                     std::memcmp(&in.s, &out.s, 4) == 0 && std::memcmp(&in.t, &out.t, 4) == 0 &&
+                     std::memcmp(&in.q, &out.q, 4) == 0 && in.r == out.r && in.g == out.g && in.b == out.b &&
+                     in.a == out.a && in.fog == out.fog && (packed.fog_clut >> 8) == 0;
+    }
+    Check(round_trip, "a vertex packed for the GPU unpacks to itself");
+}
+
 // SIGNAL, FINISH and LABEL reach on_event in the order the GS takes them (CSR's events, the GS interrupt -
 // God of War II waits on FINISH); other registers do not.
 void GsReportsItsEvents() {
@@ -844,6 +1431,16 @@ void GsKeepsAFlatDepthExact() {
 void RecompOptionsPagesNavigate() {
     namespace options = ps2host::options;
     int value = 0, resets = 0;
+    {
+        // A disc with one language (no SetLanguages, GoW 1 2026-12-14) and no port line on LANGUAGE yet (the
+        // TEST LINEs below are added after this): no LANGUAGE line and no empty LANGUAGE group on the top page.
+        ps2host::SetLanguages({});
+        options::SetTopLines(true, true);
+        bool none = options::Lines(options::kLanguage).empty();
+        for (const auto& l : options::Lines(options::kTop))
+            none = none && !(l.kind == options::Kind::kGroup && l.arg == options::kLanguage) && l.label != "LANGUAGE";
+        Check(none, "no languages: no LANGUAGE line, no empty LANGUAGE group");
+    }
     options::AddPortLine({options::kLanguage, "TEST LINE", [&] { return std::to_string(value); }, {},
                           [&](int step) { value += step; }, [&] { value = 0, ++resets; }});
     // A start-only port line (God of War II's FRAME RATE): RESTART NEEDED while it differs from the pages' first open.
@@ -994,6 +1591,763 @@ void RecompOptionsPagesNavigate() {
     Check(!SymbolVetoed(420, 400, 450, 430), "symbol veto: cleared, nothing vetoed");
 }
 
+// Both God of War ports' tables as logic_rate_sites.py generates them from game.json "logic_rate" (A.2; fixtures in
+// tests/logic_rate/<game>/game.json, the .inc regenerated and compared by tests/test_logic_rate.py).
+namespace generated_gow2 {
+#include "logic_rate/gow2.inc"
+const ps2host::logic_rate::Spec& Spec() { return kLogicRateSpec; }
+}  // namespace generated_gow2
+namespace generated_gow1 {
+#include "logic_rate/gow1.inc"
+const ps2host::logic_rate::Spec& Spec() { return kLogicRateSpec; }
+}  // namespace generated_gow1
+
+// The logic rate (logic_rate.h), shaped by both God of War ports: their site tables, written as sites, give exactly
+// the values each port sets today (gow2 overrides.cpp kRates + MainRoutine at 2026-12-14, gow1 overrides.cpp kRates +
+// MainRoutine at 2026-12-14) - at 60, at 120, and the PAL values at 50; the keep mask and the data words too.
+void LogicRateGivesBothGodOfWarPortsTheirValues() {
+    using namespace ps2host::logic_rate;
+    const u64 K = kKeep;
+    struct Want { u64 at60, at120; };
+
+    // God of War II (SCES_542.06): 28 immediates, 3 data words.
+    const Site gow2_sites[] = {
+        RateInt("0x186CC4 addiu 50"), RateInt("0x189F6C addiu 50"),
+        RateHi("0x12B9C4 lui 50.0"), RateHi("0x18A030 lui 50.0"), RateHi("0x1A0D50 lui 50.0"),
+        RateHi("0x1B8C00 lui 50.11", 0.11), RateHi("0x1BE850 lui 50.0"), RateHi("0x1BEA20 lui 50.0"),
+        RateHi("0x1BF87C lui 50.0"), RateHi("0x1F68D0 lui 50.15", 0.15), RateHi("0x1F7CB8 lui 50.0"),
+        RateHi("0x1F92D0 lui 50.0"), RateHi("0x1FB214 lui 50.0"),
+        Keep("0x21B084 lui 50.0 (the red souls: not a rate)"),
+        RateHi("0x227E28 lui 50.0"), RateHi("0x228720 lui 50.0"), RateHi("0x2388C0 lui 50.0"),
+        RateHi("0x23ED80 lui 50.0"), RateHi("0x242BC0 lui 50.0"), RateHi("0x243120 lui 50.0"),
+        RateHi("0x24430C lui 50.0"), RateHi("0x24DA20 lui 50.0"),
+        Timer0Hi("0x189FD8 lui 115.2"), Timer0Lo("0x189FDC ori 115.2"),
+        RecipSqHi("0x102860 lui 1/2500"), RecipSqLo("0x102864 ori 1/2500"),
+        // The low halves of 50.11 / 50.15: kept at 60 (the US game's 60.11 / 60.15 have the same halves), set at 120.
+        Values(K, 0x3852, "0x1B8C14 ori 0x70A4"), Values(K, 0x4CCD, "0x1F68E0 ori 0x999A"),
+    };
+    const Want gow2_want[] = {
+        {0x3C, 0x78}, {0x3C, 0x78},
+        {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000},
+        {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000},
+        {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000},
+        {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000},
+        {K, K},
+        {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000},
+        {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000},
+        {0x42700000, 0x42F00000}, {0x42700000, 0x42F00000},
+        {0x42C00000, 0x42400000}, {0x3333, 0x3333},
+        {0x39910000, 0x38910000}, {0xA2B4, 0xA2B4},
+        {K, 0x3852}, {K, 0x4CCD},
+    };
+    const DataWord gow2_words[] = {{0x002D7A48u, Word::Rate}, {0x002D7A68u, Word::Recip}, {0x002D7A6Cu, Word::Recip}};
+
+    // God of War (SCES_531.33): 30 immediates, 4 data words.
+    const Site gow1_sites[] = {
+        RateInt("0x17D8E8 addiu 50"), RateInt("0x1E8D60 addiu 50"),
+        RateHi("0x17D8F4 lui 50.0"), RateHi("0x17DA00 lui 50.0"), RateHi("0x1922E4 lui 50.0"),
+        RateHi("0x192344 lui 50.0"), RateHi("0x194FFC lui 50.0"), RateHi("0x198210 lui 50.0"),
+        RateHi("0x1C9120 lui 50.0"), RateHi("0x1CA530 lui 50.0"), RateHi("0x1E0AE4 lui 50.0"),
+        RateHi("0x1E8CB8 lui 50.0"), RateHi("0x1EAE7C lui 50.0"), RateHi("0x1EB6F0 lui 50.0"),
+        RateHi("0x1F30BC lui 50.0"), RateHi("0x1FB904 lui 50.0"), RateHi("0x1FE888 lui 50.0"),
+        RateHi("0x1FEA60 lui 50.0"), RateHi("0x2001D0 lui 50.0"), RateHi("0x2002C4 lui 50.0"),
+        RateHi("0x2007C4 lui 50.0"), RateHi("0x200810 lui 50.0"), RateHi("0x20789C lui 50.0"),
+        RateHi("0x217C64 lui 50.0"),
+        RecipHi("0x21A684 lui 1/50"), RecipLo("0x21A688 ori 1/50"),
+        // 1/3600's low half as the US game has it (0xA2B5), one above the rounded maths (0xA2B4).
+        RecipSqHi("0x102974 lui 1/2500"), Values(0xA2B5, 0xA2B5, "0x102978 ori 1/2500"),
+        Timer0Hi("0x17D9B0 lui 115.2"), Timer0Lo("0x17D9B4 ori 115.2"),
+    };
+    Want gow1_want[30];
+    for (int k = 0; k < 2; ++k) gow1_want[k] = {0x3C, 0x78};
+    for (int k = 2; k < 24; ++k) gow1_want[k] = {0x42700000, 0x42F00000};
+    gow1_want[24] = {0x3C880000, 0x3C080000};
+    gow1_want[25] = {0x8889, 0x8889};
+    gow1_want[26] = {0x39910000, 0x38910000};
+    gow1_want[27] = {0xA2B5, 0xA2B5};
+    gow1_want[28] = {0x42C00000, 0x42400000};
+    gow1_want[29] = {0x3333, 0x3333};
+    const DataWord gow1_words[] = {{0x0029D280u, Word::Rate}, {0x0029D28Cu, Word::Recip}, {0x0029D290u, Word::Recip},
+                                   {0x0029D298u, Word::Recip}};
+
+    struct Game { const char* name; Spec spec; const Want* want; };
+    const Game games[] = {
+        {"God of War II", {gow2_sites, 28, gow2_words, 3}, gow2_want},
+        {"God of War", {gow1_sites, 30, gow1_words, 4}, gow1_want},
+    };
+    for (const Game& g : games) {
+        for (int hz : {60, 120}) {
+            const Plan plan = MakePlan(g.spec, hz, 0, false);
+            int wrong = 0;
+            for (int k = 0; k < g.spec.site_count; ++k)
+                if (plan.immediates[std::size_t(k)] != (hz == 120 ? g.want[k].at120 : g.want[k].at60)) {
+                    std::printf("  %s %d Hz: immediate %d (%s) = %llX\n", g.name, hz, k, g.spec.sites[k].what,
+                                (unsigned long long)plan.immediates[std::size_t(k)]);
+                    ++wrong;
+                }
+            Check(wrong == 0, hz == 60 ? "logic rate: a God of War port's immediates at 60 Hz"
+                                       : "logic rate: a God of War port's immediates at 120 Hz");
+            bool words = plan.words.size() == std::size_t(g.spec.word_count);
+            for (std::size_t i = 0; words && i < plan.words.size(); ++i) {
+                const u32 want = g.spec.words[i].kind == Word::Rate ? u32(hz) : (hz == 120 ? 0x3C088889u : 0x3C888889u);
+                words = plan.words[i].first == g.spec.words[i].address && plan.words[i].second == want;
+            }
+            Check(words, "logic rate: a God of War port's data words (fps, 1/60 or 1/120)");
+        }
+        const Plan pal = MakePlan(g.spec, 50, 0, false);
+        bool all_kept = pal.words.empty();
+        for (u64 v : pal.immediates) all_kept = all_kept && v == K;
+        Check(all_kept, "logic rate: 50 Hz keeps every PAL value");
+        const Plan masked = MakePlan(g.spec, 60, 0x3, true);
+        Check(masked.immediates[0] == K && masked.immediates[1] == K && masked.immediates[2] != K && masked.words.empty(),
+              "logic rate: logic_keep_pal's bits and logic_keep_pal_data keep the PAL values");
+    }
+    // The tables generated from game.json give the hand-written tables' plans at every rate and mask (A.2).
+    const Spec* generated[] = {&generated_gow2::Spec(), &generated_gow1::Spec()};
+    bool same = true;
+    for (int i = 0; i < 2; ++i) {
+        const Spec& hand = games[i].spec;
+        const Spec& made = *generated[i];
+        same = same && made.site_count == hand.site_count && made.word_count == hand.word_count;
+        for (int hz : {50, 60, 120})
+            for (u64 mask : {u64(0), u64(0x2000)})
+                for (bool data : {false, true}) {
+                    const Plan a = MakePlan(hand, hz, mask, data), b = MakePlan(made, hz, mask, data);
+                    same = same && a.hz == b.hz && a.immediates == b.immediates && a.words == b.words;
+                }
+        for (int k = 0; same && k < hand.site_count; ++k)
+            same = std::strcmp(hand.sites[k].what, made.sites[k].what) == 0;
+    }
+    Check(same, "logic rate: the tables generated from game.json give both ports' plans (A.2)");
+    // The maths behind the two tables' shared values.
+    Check(SiteValue(RateLo("x", 0.11), 60) == 0x70A4 && SiteValue(RateLo("x", 0.11), 120) == 0x3852,
+          "logic rate: 60.11's low half is PAL 50.11's (God of War II keeps it), 120.11's is 0x3852");
+    Check(SiteValue(RecipSqLo("x"), 60) == 0xA2B4, "logic rate: 1/3600 rounds to ...A2B4 (God of War has the US's A2B5)");
+}
+
+// The Santa Monica container (sm_container.h), both GODOFWAR.TOC layouts hand-built: God of War II's count + 36-byte
+// entries with their copies in the location table (one on PART2, past 10,000,000) and its speech runs as the port's
+// SetSpeechSectors made them; God of War's 24-byte {name[12], part, size, sector} records - a 12-character name on
+// PART2 (the toolkit's old layout read them as name[16] and lost the part) - ending at a zero name.
+void SmContainerReadsBothGodOfWarTables() {
+    using namespace ps2host::smc;
+    auto put = [](std::vector<std::uint8_t>& b, std::uint32_t v) {
+        for (int i = 0; i < 4; ++i) b.push_back(std::uint8_t(v >> (8 * i)));
+    };
+    auto name = [](std::vector<std::uint8_t>& b, const char* s, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) b.push_back(i < std::strlen(s) ? std::uint8_t(s[i]) : 0);
+    };
+    std::vector<std::uint8_t> g2;
+    put(g2, 3);
+    name(g2, "BOOT.WAD", 24), put(g2, 5000), put(g2, 1), put(g2, 0);
+    name(g2, "A.VAG", 24), put(g2, 2049), put(g2, 2), put(g2, 1);
+    name(g2, "C.VP3", 24), put(g2, 1), put(g2, 1), put(g2, 3);
+    for (std::uint32_t loc : {100u, 10u, 10000007u, 30u}) put(g2, loc);
+    std::vector<Entry> e;
+    Check(Parse(g2.data(), g2.size(), Layout::kGodOfWarII, &e) && e.size() == 3 && e[0].copies.size() == 1 &&
+              e[0].copies[0].part == 0 && e[0].copies[0].sector == 100 && e[0].Sectors() == 3,
+          "sm container: God of War II's entries and their locations");
+    Check(e[1].copies.size() == 2 && e[1].copies[1].part == 1 && e[1].copies[1].sector == 7,
+          "sm container: a copy past 10,000,000 on PART2");
+    const std::uint32_t parts[2] = {1000u, 2081163u};
+    const auto runs = SectorRuns(e, [](const std::string& n) { return n.find(".V") != std::string::npos; }, parts);
+    Check(runs.size() == 3 && runs[0] == std::make_pair(1010u, 1012u) && runs[1] == std::make_pair(2081170u, 2081172u) &&
+              runs[2] == std::make_pair(1030u, 1031u),
+          "sm container: speech runs as the port's SetSpeechSectors made them");
+    std::vector<std::uint8_t> bad(g2.begin(), g2.end() - 4);
+    Check(!Parse(bad.data(), bad.size(), Layout::kGodOfWarII, &e) && e.empty(), "sm container: a cut table refused");
+
+    std::vector<std::uint8_t> g1;
+    name(g1, "R_SAVEPT.WAD", 12), put(g1, 0), put(g1, 3000), put(g1, 40);
+    name(g1, "R_SAVEPT.WAD", 12), put(g1, 1), put(g1, 3000), put(g1, 9);
+    name(g1, "MOVIE.PSS", 12), put(g1, 0), put(g1, 2048), put(g1, 77);
+    g1.resize(g1.size() + 12, 0);
+    Check(Parse(g1.data(), g1.size(), Layout::kGodOfWar, &e) && e.size() == 3 && e[0].name == "R_SAVEPT.WAD" &&
+              e[1].copies[0].part == 1 && e[1].copies[0].sector == 9 && e[2].size == 2048,
+          "sm container: God of War's records, a 12-character name on PART2, the zero end");
+    const Entry* f = Find(e, "movie.pss");
+    Check(f && f->copies[0].sector == 77 && Lsn(e[1].copies[0], parts) == 2081172u && !Find(e, "NONE.BIN"),
+          "sm container: find by name (case ignored), a PART2 copy's sector");
+    g1[12] = 2;                                     // a part God of War does not have
+    Check(!Parse(g1.data(), g1.size(), Layout::kGodOfWar, &e), "sm container: part 2 refused");
+}
+
+// The game's own time (game_time.h, A.4): God of War II's [gametime] line and God of War's "game time" note as one
+// meter - steps of 1/60 over a guest second read x1.0000; the unpatched PAL logic's 1/50 steps x1.2; the real column
+// against a slower real clock; the measured blanks only where the port names them; a 10-second window as GoW 1's.
+void GameTimeGivesBothPortsTheirCheck() {
+    using ps2host::game_time::Meter;
+    const double hz = 59.94;
+    const std::uint64_t blank_ns = std::uint64_t(1e9 / hz + 0.5);
+    auto run = [&](Meter& m, float step, double measured, double real_per_blank, double window, int blanks) {
+        int lines = 0;
+        for (int b = 0; b <= blanks; ++b)
+            if (m.Add(step, measured, std::uint64_t(b) * blank_ns, std::uint64_t(b), b * real_per_blank, window, hz))
+                ++lines;
+        return lines;
+    };
+    Meter ntsc;
+    const int one = run(ntsc, float(1.0 / hz), -1.0, 1.0 / hz, 1.0, 60);
+    Check(one == 1 && ntsc.Line().find("x1.0000 guest") != std::string::npos &&
+              ntsc.Line().find("100.0 % real") != std::string::npos &&
+              ntsc.Line().find("measured") == std::string::npos && ntsc.Line().rfind("[gametime] guest 1.001 s", 0) == 0,
+          "game time: 1/59.94 steps over a guest second read x1.0000 and 100 % (no measured blanks named)");
+    Meter pal;
+    run(pal, 1.0f / 50.0f, 1.0, 1.0 / hz, 1.0, 60);
+    Check(pal.Line().find("x1.19") != std::string::npos && pal.Line().find("measured blanks a picture 1.00-1.00") !=
+                                                               std::string::npos,
+          "game time: the unpatched PAL logic's 1/50 steps read x1.2; the measured blanks where named");
+    Meter slow;
+    run(slow, float(1.0 / hz), -1.0, 2.0 / hz, 1.0, 60);
+    Check(slow.Line().find("x1.0000 guest") != std::string::npos && slow.Line().find("50.0 % real") != std::string::npos,
+          "game time: a run at half speed - right logic on the guest clock, 50 % on the real one");
+    Meter ten;
+    Check(run(ten, float(1.0 / hz), -1.0, 1.0 / hz, 10.0, 600) == 1 && ten.Line().find("600 pictures") != std::string::npos,
+          "game time: a 10-second window (God of War's M3 check) gives one line of 600 pictures");
+}
+
+// What is on the screen (scene_state.h), shaped by ZOE's and God of War II's ports: ZOE's 3D sign by its game steps
+// (a hitch is no 4:3 screen), its SELECT in gameplay only (3D + HUD within 10 blanks, no movie), a movie's 10-blank
+// tail; God of War II's HUD seen in the last pictures and its engine scene / menu marks as port flags.
+void SceneStateAnswersBothPortsQuestions() {
+    using namespace ps2host::scene;
+    Registry r;
+    const std::uint64_t b = kBlankNs, t0 = 1000 * b;
+    Check(!r.SeenWithin(k3d, 10, t0) && !r.StepsWithin(k3d, 10, 5) && r.LastNs(kMovie) == 0, "scene: nothing marked, nothing seen");
+    r.Note(k3d, t0, 500);
+    r.Note(kHud, t0);
+    Check(r.SeenWithin(k3d, 10, t0 + 10 * b) && !r.SeenWithin(k3d, 10, t0 + 11 * b), "scene: seen within N blanks, not after");
+    // ZOE: a load / hitch - blanks pass, the game does not step: still 3D by its steps.
+    Check(!r.SeenWithin(k3d, 30, t0 + 60 * b) && r.StepsWithin(k3d, 10, 505) && !r.StepsWithin(k3d, 10, 510),
+          "scene: ZOE's 3D sign by its game steps (fewer than 10)");
+    Check(!r.StepsWithin(kHud, 10, 500), "scene: a mark without a step has none");
+    r.Note(k3d, t0, 0xFFFFFFFEu);
+    Check(r.StepsWithin(k3d, 10, 3u), "scene: the game's step counter wrapping");
+    // A movie: its pictures, then ten blanks of tail.
+    r.Note(kMovie, t0 + 5 * b);
+    Check(r.SeenWithin(kMovie, 10, t0 + 15 * b) && !r.SeenWithin(kMovie, 10, t0 + 16 * b), "scene: a movie's 10-blank tail");
+    // A port's own marks (God of War II: the Start screens, its menu movie).
+    r.Note(kPortFirst + 2, t0);
+    Check(r.SeenWithin(kPortFirst + 2, 0, t0) && !r.SeenWithin(kPortFirst + 3, 100, t0), "scene: a port's own marks");
+    r.Note(kMarks, t0);
+    r.Note(-1, t0);
+    Check(r.LastNs(kMarks) == 0 && r.LastNs(-1) == 0, "scene: marks out of range ignored");
+    r.Clear();
+    Check(r.LastNs(k3d) == 0 && !r.StepsWithin(k3d, 10, 3u), "scene: cleared");
+    r.Note(kEngineScene, 0);
+    Check(r.SeenWithin(kEngineScene, 0, 0) && !r.SeenWithin(kHud, 1000, 0), "scene: a mark at clock 0 is still a mark");
+
+    // The toolkit's registry: its movie mark is NoteMoviePicture's (LastMoviePictureNs from it).
+    ps2host::NoteMoviePicture();
+    Check(LastNs(kMovie) == ps2host::LastMoviePictureNs() && MoviePlaying(0), "scene: NoteMoviePicture marks the registry");
+    Check(!ps2host::wide::ShowsWide(true, 10) && ps2host::wide::ShowsWide(false, 10) == false,
+          "scene: ShowsWide 4:3 while the registry's movie plays");
+}
+
+// A 4:3 game in a wide picture (wide_picture.h), shaped by ZOE's and God of War II's ports: the scale both use (ZOE's
+// S, God of War II's UI k), God of War II's Hor+ zoom (aspect x 0.75), ZOE's FIELD OF VIEW zoom, the "wide but for
+// movies unless STRETCH CUTSCENES" rule (God of War II's issue #4), ZOE's HUD zones and God of War II's centring.
+void WidePictureGivesBothPortsTheirNumbers() {
+    using namespace ps2host::wide;
+    const float wide169 = 16.0f / 9.0f, wide329 = 32.0f / 9.0f;
+    Check(HorizontalScale(wide169) == 0.75f && HorizontalScale(wide329) == 0.375f && HorizontalScale(4.0f / 3.0f) == 1.0f &&
+              HorizontalScale(1.25f) == 1.0f,
+          "wide: S = (4/3) / aspect, 1 at 4:3 or narrower");
+    Check(std::fabs(HorPlusZoom(wide169) - wide169 * 0.75f) < 1e-6f && std::fabs(HorPlusZoom(wide329) - wide329 * 0.75f) < 1e-6f,
+          "wide: God of War II's Hor+ zoom is aspect x 0.75");
+    const float half = std::atan(256.0f / 500.0f), deg = 3.14159265f / 180.0f;
+    bool fov = FovZoom(half, 0) == 1.0f;
+    for (int extra = 5; extra <= 30; extra += 5) {
+        const float zoom = FovZoom(half, extra);
+        // The whole view after the zoom: 2 atan(tan(half) / zoom) = 54.2 + extra degrees.
+        fov = fov && zoom < 1.0f && std::fabs(2.0f * std::atan(std::tan(half) / zoom) - (2.0f * half + extra * deg)) < 1e-4f;
+    }
+    Check(fov, "wide: ZOE's FIELD OF VIEW zoom widens its 54.2-degree view by exactly the extra degrees");
+    Check(WideRule(true, false, false) && !WideRule(true, true, false) && WideRule(true, true, true) &&
+              !WideRule(false, false, true),
+          "wide: wide but for movies, unless STRETCH CUTSCENES (God of War II's issue #4)");
+
+    // ZOE's HUD at 16:9 (S 0.75): the boss bar's name, frame and fill keep left together; a right-hand piece keeps
+    // right; the cockpit's middle stays in the middle; nearly the whole width is left alone.
+    const float s = HorizontalScale(wide169);
+    Check(ZoneOf(24.0f, 80.0f) == Zone::kLeft && ZoneOf(86.0f, 494.0f) == Zone::kLeft && ZoneOf(88.0f, 300.0f) == Zone::kLeft &&
+              ZoneOf(400.0f, 480.0f) == Zone::kRight && ZoneOf(300.0f, 350.0f) == Zone::kRight &&
+              ZoneOf(230.0f, 280.0f) == Zone::kCentre && ZoneOf(0.0f, 500.0f) == Zone::kWhole,
+          "wide: ZOE's HUD zones (edges 128 / 384, centre band 215..297, whole width 0.9)");
+    Check(Place(24.0f, Anchor::kLeft, s) == 18.0f && Place(494.0f, Anchor::kRight, s) == 498.5f &&
+              Place(256.0f, Anchor::kCentre, s) == 256.0f && Place(156.0f, Anchor::kCentre, s) == 181.0f,
+          "wide: a piece kept to its edge or the middle, narrowed by S");
+    // God of War II's UI centring in GS coordinates (12.4 fixed point about 0x8000): k = S about the middle.
+    Check(Place(float(0x8000 + 0x1000), Anchor::kCentre, s, float(0x10000)) == float(0x8000 + 0xC00),
+          "wide: God of War II's 4:3 UI pressed about the GS middle 0x8000");
+}
+
+// EXIT GAME under the title menu (menu_exit.h), shaped by ZOE's and God of War II's ports: ZOE's three rows + EXIT
+// GAME wrapping round four and quitting at once (overrides.cpp 1259-1270); God of War II's four + EXIT GAME asking
+// Yes / No with No first, Back closing it (options_page.cpp 862-899).
+void MenuExitRowKeepsBothPortsTitleMenus() {
+    using ps2host::menu::ExitRow;
+    using In = ExitRow::Input;
+    using St = ExitRow::Step;
+    ExitRow zoe(3, false);
+    zoe.Start(0);
+    const St up = zoe.Press(In::kUp);
+    Check(up == St::kMoved && zoe.picked() == 3 && zoe.on_exit(), "menu exit: ZOE's wheel goes round to EXIT GAME");
+    Check(zoe.Press(In::kDown) == St::kMoved && zoe.picked() == 0, "menu exit: and back round to NEW GAME");
+    zoe.Press(In::kDown);
+    Check(zoe.Press(In::kConfirm) == St::kToGame && zoe.picked() == 1, "menu exit: a game row's confirm is the game's");
+    zoe.Press(In::kDown);
+    zoe.Press(In::kDown);
+    Check(zoe.on_exit() && zoe.Press(In::kConfirm) == St::kQuit, "menu exit: ZOE quits at once on EXIT GAME");
+
+    ExitRow gow(4, true);
+    gow.Start(7);                                  // clamped to its rows
+    Check(gow.picked() == 3 && !gow.on_exit(), "menu exit: the start clamps to the game's rows");
+    gow.Press(In::kDown);
+    const St ask = gow.Press(In::kConfirm);
+    Check(ask == St::kAsk && gow.asking() && !gow.yes(), "menu exit: God of War II asks first, No chosen");
+    Check(gow.Press(In::kConfirm) == St::kClosed && !gow.asking(), "menu exit: No closes the question");
+    gow.Press(In::kConfirm);
+    Check(gow.Press(In::kUp) == St::kAnswer && gow.yes(), "menu exit: up / down choose Yes");
+    Check(gow.Press(In::kBack) == St::kClosed && !gow.asking() && gow.on_exit(), "menu exit: Back closes it too");
+    gow.Press(In::kConfirm);
+    gow.Press(In::kDown);
+    Check(gow.Press(In::kConfirm) == St::kQuit, "menu exit: Yes quits");
+    Check(gow.Press(In::kBack) == St::kNone, "menu exit: Back on the rows does nothing (the title has no way back)");
+}
+
+// A port's own menu pages in the game's look (menu_draw.h), shaped by ZOE's and God of War II's ports: ZOE's text /
+// box lambdas give the same GameTexts in its 512 x 448 frame, both ports' scrolling window (ZOE 12 rows, God of War
+// II 9), the squeeze into a wide picture's 4:3 middle (a ground over the whole picture kept whole), the pad signs.
+void MenuDrawGivesBothPortsTheirPrimitives() {
+    using namespace ps2host::menu;
+    const Frame zoe{512.0f, 448.0f, 13.0f, 1.2f, 2.0f};
+    const ps2host::GameText t = Text(zoe, "SOUND", 82.0f, 66.0f, 0x46F098u);
+    // ZOE's lambda: GameText{s, x / 512, (y + 2) / 448, kLetters / 448, colour, false, kStretch}.
+    Check(t.text == "SOUND" && t.x == 82.0f / 512.0f && t.y == 68.0f / 448.0f && t.height == 13.0f / 448.0f &&
+              t.colour == 0x46F098u && !t.right && t.stretch == 1.2f,
+          "menu draw: a text in ZOE's frame is its lambda's GameText");
+    const ps2host::GameText b = Box(zoe, 166.0f, 160.0f, 180.0f, 116.0f, 0x000000u, 176);
+    Check(b.mask_w == 4 && b.mask_h == 4 && b.mask.size() == 16 && b.mask[5] == 176 && b.x == 166.0f / 512.0f &&
+              b.width == 180.0f / 512.0f && b.height == 116.0f / 448.0f,
+          "menu draw: a box is ZOE's 4 x 4 mask of one coverage");
+    std::vector<ps2host::GameText> frame;
+    Outline(frame, zoe, 64.0f, 54.0f, 384.0f, 288.0f, 1.0f, 0x2CC488u);
+    Check(frame.size() == 4u && frame[1].y == 341.0f / 448.0f && frame[3].x == 447.0f / 512.0f,
+          "menu draw: an outline is ZOE's four lines (bottom at 341, right at 447)");
+
+    // Both ports' window: clamp(picked - shown / 2, 0, rows - shown).
+    const Window w0 = ListWindow(30, 0, 12), w1 = ListWindow(30, 15, 12), w2 = ListWindow(30, 29, 12);
+    const Window g = ListWindow(20, 10, 9), few = ListWindow(5, 4, 9), none = ListWindow(0, 0, 9);
+    Check(w0.first == 0 && w0.end == 12 && w1.first == 9 && w1.end == 21 && w2.first == 18 && w2.end == 30 &&
+              g.first == 6 && g.end == 15 && few.first == 0 && few.end == 5 && none.first == 0 && none.end == 0,
+          "menu draw: the scrolling window keeps the picked row in the middle, clamped to the list");
+
+    std::vector<ps2host::GameText> wide{Text(zoe, "A", 256.0f, 10.0f, 0u), Text(zoe, "B", 0.0f, 10.0f, 0u),
+                                        Box(zoe, 0.0f, 0.0f, 512.0f, 448.0f, 0u, 176),
+                                        Box(zoe, 128.0f, 0.0f, 256.0f, 10.0f, 0u)};
+    Squeeze(wide, 0.75f);
+    Check(wide[0].x == 0.5f && std::fabs(wide[1].x - 0.125f) < 1e-6f && wide[2].x == 0.0f && wide[2].width == 1.0f &&
+              std::fabs(wide[3].x - 0.3125f) < 1e-6f && std::fabs(wide[3].width - 0.375f) < 1e-6f,
+          "menu draw: the squeeze presses a page into the 4:3 middle, a whole-picture ground kept whole");
+
+    Check(SignOf(0x4000u) == Sign::kCross && SignOf(0x1000u) == Sign::kTriangle && SignOf(0x8000u) == Sign::kSquare &&
+              SignOf(0x2000u) == Sign::kCircle,
+          "menu draw: the pad's button bits name their signs");
+    const auto at = [](const std::vector<std::uint8_t>& m, unsigned n, unsigned x, unsigned y) { return m[y * n + x]; };
+    const auto ring = SignMask(Sign::kCircle, 16), cross = SignMask(Sign::kCross, 16);
+    const auto disc = SignMask(Sign::kDisc, 32), square = SignMask(Sign::kSquare, 32, 0.14f, 0.25f);
+    Check(at(ring, 16, 8, 8) == 0 && at(ring, 16, 8, 2) > 128 && at(ring, 16, 2, 8) > 128 && at(ring, 16, 0, 0) == 0,
+          "menu draw: a circle sign is a ring, empty in its middle");
+    Check(at(cross, 16, 8, 8) > 200 && at(cross, 16, 4, 4) > 128 && at(cross, 16, 11, 4) > 128 && at(cross, 16, 8, 3) < 64,
+          "menu draw: a cross sign covers both diagonals, not between them");
+    Check(at(disc, 32, 16, 16) == 255 && at(disc, 32, 0, 0) == 0 && at(square, 32, 16, 16) == 0 &&
+              at(square, 32, 16, 8) > 128 && at(square, 32, 8, 16) > 128,
+          "menu draw: a disc is filled, a square sign is its outline");
+    const auto tri = SignMask(Sign::kTriangle, 32, 0.14f, 0.25f);
+    bool mirrored = true;
+    for (unsigned y = 0; y < 32; ++y)
+        for (unsigned x = 0; x < 32; ++x) mirrored = mirrored && at(tri, 32, x, y) == at(tri, 32, 31 - x, y);
+    Check(mirrored && at(tri, 32, 16, 16) == 0, "menu draw: a triangle sign is upright and hollow");
+
+    // The legend: ZOE's hint line "O SELECT  X BACK" (AddHints: signs at 300 / 356, words at 310 / 366, line 352),
+    // laid out from its words' widths; God of War II's, centred, its signs in discs of the button's colour.
+    struct Words {
+        static void Draw(std::vector<ps2host::GameText>& out, const std::string& w, float x, float y, void*) {
+            out.push_back(Text(Frame{}, w, x, y, 0x808080u));
+        }
+        static float Width(const std::string& w, void*) { return w == "SELECT" ? 36.0f : 20.0f; }
+    };
+    SignStyle zoe_signs;
+    zoe_signs.keyboard_icons = false;          // ZOE keeps its own drawn signs (12-13)
+    LegendLayout zoe_line;
+    zoe_line.sign = 7.0f;
+    zoe_line.word_gap = 3.0f;
+    zoe_line.item_gap = 10.0f;
+    std::vector<ps2host::GameText> legend;
+    Legend(legend, zoe, {{0x2000u, "SELECT"}, {0x4000u, "BACK"}}, 300.0f, 352.0f, zoe_line, zoe_signs, Words::Draw,
+           Words::Width);
+    Check(legend.size() == 4u && std::fabs(legend[0].x * 512.0f - 300.0f) < 1e-3f &&
+              std::fabs(legend[1].x * 512.0f - 310.0f) < 1e-3f && std::fabs(legend[2].x * 512.0f - 356.0f) < 1e-3f &&
+              std::fabs(legend[3].x * 512.0f - 366.0f) < 1e-3f && legend[0].mask_w == 16 && legend[0].colour == 0x808080u,
+          "menu draw: ZOE's hint line, signs and words where AddHints puts them");
+    SignStyle gow_signs;
+    gow_signs.keyboard_icons = false;
+    gow_signs.resolution = 32;
+    gow_signs.disc = true;
+    gow_signs.line = 0.07f;
+    gow_signs.extent = 0.25f;
+    gow_signs.cross = 0x7C9CE0u;
+    LegendLayout gow_line;
+    gow_line.sign = 14.0f;
+    gow_line.sign_dy = 3.0f;
+    gow_line.item_gap = 28.0f;
+    gow_line.centre = true;
+    legend.clear();
+    Legend(legend, Frame{512.0f, 512.0f}, {{0x4000u, "SELECT"}, {0x2000u, "BACK"}}, 256.0f, 400.0f, gow_line,
+           gow_signs, Words::Draw, Words::Width);
+    // Total: (14 + 3 + 36) + 28 + (14 + 3 + 20) = 118, from 256 - 59 = 197.
+    Check(legend.size() == 6u && legend[0].colour == 0x06080Cu && legend[1].colour == 0x7C9CE0u &&
+              std::fabs(legend[0].x * 512.0f - 197.0f) < 1e-3f && std::fabs(legend[0].y * 512.0f - 403.0f) < 1e-3f &&
+              std::fabs(legend[3].x * 512.0f - 278.0f) < 1e-3f,
+          "menu draw: God of War II's legend, centred, each sign in a disc of its button's colour");
+}
+
+// libkernel's COP0 / eret sites and libmc2's handlers bound from each game's table (libkernel_bindings.h, mc2.h
+// BindHandlers), shaped by both God of War ports: their tables give exactly the overrides the ports register today
+// (God of War II overrides.cpp 2832-2854, God of War 308-330), and the bodies do what the ports' did.
+namespace bind_test {
+struct Bound { u32 at; void (*function)(lifted::Context&); std::string name; };
+std::vector<Bound> g_bound;
+void Record(u32 at, void (*function)(lifted::Context&), const char* name) { g_bound.push_back({at, function, name}); }
+}  // namespace bind_test
+
+void SdkBindingsGiveBothGodOfWarPortsTheirOverrides() {
+    using bind_test::g_bound;
+    struct Game {
+        ps2host::libkernel::Sites kernel;
+        u32 mc2[ps2host::mc2::kCommands];
+    };
+    const Game games[] = {
+        // God of War II
+        {{0x002CFC08u, 0x002D4718u, 0x002D4768u, 0x002D4D08u, 0x002D4D78u, 0x002D4D88u, 0x002D4D98u},
+         {0, 0, 0x002B9950u, 0x002B9CE8u, 0x002BA618u, 0x002BBBF0u, 0x002BBDE0u, 0x002BB6A0u, 0x002BC3A0u,
+          0x002BCCC0u, 0x002BC6D0u, 0x002BB6A0u, 0x002BC5B8u, 0x002BCBF0u, 0x002BAA78u, 0x002BCE90u, 0x002BE370u,
+          0x002BE528u}},
+        // God of War: every libmc2 handler 0x3AE10 below God of War II's
+        {{0x00295258u, 0x00299E70u, 0x00299EC0u, 0x0029A460u, 0x0029A4D0u, 0x0029A4E0u, 0x0029A4F0u},
+         {0, 0, 0x0027EB40u, 0x0027EED8u, 0x0027F808u, 0x00280DE0u, 0x00280FD0u, 0x00280890u, 0x00281590u,
+          0x00281EB0u, 0x002818C0u, 0x00280890u, 0x002817A8u, 0x00281DE0u, 0x0027FC68u, 0x00282080u, 0x00283560u,
+          0x00283718u}},
+    };
+    for (const Game& g : games) {
+        g_bound.clear();
+        ps2host::libkernel::Bind(g.kernel, bind_test::Record);
+        ps2host::mc2::BindHandlers(g.mc2, bind_test::Record);
+        // 7 libkernel + 15 libmc2 (0x0B is Create's own handler: one override), as each port registers today.
+        Check(g_bound.size() == 22u, "sdk bindings: each God of War port's 22 libkernel / libmc2 overrides");
+        std::set<u32> at;
+        for (const auto& b : g_bound) at.insert(b.at);
+        Check(at.size() == g_bound.size(), "sdk bindings: no address bound twice");
+    }
+    Check(games[0].mc2[0x05] - games[1].mc2[0x05] == 0x3AE10u && games[0].mc2[0x11] - games[1].mc2[0x11] == 0x3AE10u,
+          "sdk bindings: God of War's libmc2 table sits 0x3AE10 below God of War II's");
+
+    lifted::Context c{};
+    c.interrupts_off = 0;
+    ps2host::libkernel::DisableIntr(c);
+    const bool was_on = c.r[2] == 1 && c.interrupts_off == 1;
+    ps2host::libkernel::DisableIntr(c);
+    const bool was_off = c.r[2] == 0;
+    ps2host::libkernel::EnableIntr(c);
+    Check(was_on && was_off && c.r[2] == 0 && c.interrupts_off == 0,
+          "sdk bindings: DisableIntr / EnableIntr return whether EIE was set and follow di/ei");
+    ps2host::libkernel::InterruptsDisabled(c);
+    Check(c.r[2] == 0, "sdk bindings: a thread reads interrupts enabled");
+    c.r[4] = 0xA0300020u;                      // uncached KSEG1 (RAM's mirror) -> physical 0x00300020
+    c.r[5] = 0x1234ABCDu;
+    ps2host::libkernel::KernelStore(c);
+    Check(generated::ReadU32(0x00300020u) == 0x1234ABCDu, "sdk bindings: the kernel-mode store stores one word");
+
+    bool stopped = false;
+    for (const auto& b : g_bound)
+        if (b.at == 0x002817A8u)               // God of War's 0x0C (Chdir?) - unbound
+            try { b.function(c); } catch (const ps2host::Unimplemented&) { stopped = true; }
+    Check(stopped, "sdk bindings: an unbound libmc2 command stops the run cleanly");
+}
+
+// Frame pacing building blocks (frame_pacing.h), shaped by both God of War ports: the picture-end wait leaves the
+// registers as each game's original (God of War II 0x18ABC8: flag 0x2D7A94, a0 0x2D0000; God of War 0x183968: flag
+// 0x29D410, a0 0x2A0000), the Timer0 frame clock counts a wrap, and a 25-fps movie keeps its speed on 59.94 and
+// 119.88-Hz blanks (2 or 3 blanks a picture, 4 or 5) without a burst after a late picture.
+void GuestWordsAreSetForOneCallOnly() {
+    const u32 pad = 0x00300200u;
+    generated::Write32(pad + 0x28, 0x11u);
+    generated::Write32(pad + 0x2C, 0x22u);
+    generated::Write64(pad + 0x30, 0x3333333344444444ull);
+    u32 seen28 = 0, seen2c = 0;
+    {
+        ps2host::GuestWords words;
+        words.Set32(pad + 0x2C, 0x5u);
+        words.Set32(pad + 0x28, 0x6u);
+        words.Set32(pad + 0x28, 0x7u);                    // set twice: back to its first value
+        words.Set64(pad + 0x30, 1u);
+        seen28 = u32(generated::ReadU32(pad + 0x28));
+        seen2c = u32(generated::ReadU32(pad + 0x2C));
+    }
+    Check(seen28 == 0x7u && seen2c == 0x5u && generated::ReadU32(pad + 0x28) == 0x11u &&
+              generated::ReadU32(pad + 0x2C) == 0x22u && generated::ReadU64(pad + 0x30) == 0x3333333344444444ull,
+          "guest words: set for the call, every word back after it (a word set twice too)");
+    lifted::Context c{};
+    u32 during = 0;
+    ps2host::WithGuestWord(c, pad + 0x28, 1u, [&](lifted::Context&) { during = u32(generated::ReadU32(pad + 0x28)); });
+    Check(during == 1u && generated::ReadU32(pad + 0x28) == 0x11u, "guest words: WithGuestWord for one call");
+    {
+        ps2host::GuestWords words;
+        words.Set32(pad + 0x28, 0x9u, ps2host::GuestWords::kIfUnchanged);
+        words.Set32(pad + 0x2C, 0x9u, ps2host::GuestWords::kIfUnchanged);
+        generated::Write32(pad + 0x2C, 0x55u);           // the game wrote its own value meanwhile
+    }
+    Check(generated::ReadU32(pad + 0x28) == 0x11u && generated::ReadU32(pad + 0x2C) == 0x55u,
+          "guest words: kIfUnchanged puts back only what still holds the value written");
+}
+
+/* diag.h's convention (A.8): a --setting beats the environment, lists and ranges parsed in one place, a log limit. */
+void DiagnosisSwitchesReadOnePlace() {
+    ps2host::RunSetting("diag.test_list", "0x1A0, 200-203,7");
+    const ps2host::DiagList l = ps2host::DiagValues("test_list", 16);
+    Check(l.ranges.size() == 3 && l.Has(0x1A0) && l.Has(0x201) && l.Has(7) && !l.Has(0x204), "diag: hex list + range");
+    Check(ps2host::ParseDiagList("10-5,", 10).Has(7) && ps2host::ParseDiagList("", 10).Empty(),
+          "diag: a reversed range, a trailing comma, empty");
+    Check(ps2host::ParseDiagList("3,x,9", 10).ranges.size() == 1, "diag: stops at what is no number");
+    ps2host::RunSetting("diag.test_n", "0x20");
+    Check(ps2host::DiagInt("test_n", 5) == 32 && ps2host::DiagInt("test_absent", 5) == 5, "diag: numbers");
+    Check(!ps2host::DiagOn("test_absent"), "diag: an unset switch is off");
+#ifdef _WIN32
+    _putenv_s("PS2HOST_TEST_ENV_SWITCH", "1");
+#else
+    setenv("PS2HOST_TEST_ENV_SWITCH", "1", 1);
+#endif
+    Check(ps2host::DiagOn("test_env_switch"), "diag: the old environment variable still works");
+    ps2host::RunSetting("diag.test_env_switch", "0");
+    Check(!ps2host::DiagOn("test_env_switch"), "diag: the setting wins over the environment");
+    int passed = 0;
+    for (int i = 0; i < 10; ++i) passed += ps2host::LogLimited("test_limit", 4) ? 1 : 0;
+    Check(passed == 4, "diag: LogLimited lets max lines through");
+}
+
+/* The Vulkan floor's rule (ps2gpu/vk_floor_rule.h), the one the game and the release launcher both apply (A.14). */
+void VulkanFloorRuleNamesWhatIsMissing() {
+    char why[320];
+    Ps2gpuVkOffer o{};
+    o.api_major = 1, o.api_minor = 3;
+    Check(ps2gpu_vk_floor(&o, why, sizeof why) == PS2GPU_VK_FLOOR_13 && !why[0], "vk floor: 1.3 core");
+    o.api_minor = 0;
+    Check(ps2gpu_vk_floor(&o, why, sizeof why) == PS2GPU_VK_FLOOR_NONE && std::string(why) == "Vulkan 1.1",
+          "vk floor: 1.0 lacks Vulkan 1.1");
+    o.api_minor = 2, o.dynamic_rendering_ext = 1, o.dynamic_rendering_feature = 1, o.extended_dynamic_state_feature = 1;
+    Check(ps2gpu_vk_floor(&o, why, sizeof why) == PS2GPU_VK_FLOOR_NONE &&
+              std::string(why) == "Vulkan 1.3, or 1.1 with VK_EXT_extended_dynamic_state",
+          "vk floor: 1.2 without extended dynamic state");
+    o.extended_dynamic_state_ext = 1;
+    Check(ps2gpu_vk_floor(&o, why, sizeof why) == PS2GPU_VK_FLOOR_11, "vk floor: 1.2 + the two extensions");
+    o.api_minor = 1;
+    Check(ps2gpu_vk_floor(&o, why, sizeof why) == PS2GPU_VK_FLOOR_NONE &&
+              std::string(why) == "Vulkan 1.3, or 1.1 with VK_KHR_depth_stencil_resolve, VK_KHR_create_renderpass2",
+          "vk floor: 1.1 needs what 1.2 has built in");
+    o.depth_stencil_resolve_ext = o.create_renderpass2_ext = 1, o.extended_dynamic_state_feature = 0;
+    Check(ps2gpu_vk_floor(&o, why, sizeof why) == PS2GPU_VK_FLOOR_NONE &&
+              std::string(why) == "Vulkan 1.3, or 1.1 with extendedDynamicState",
+          "vk floor: an extension there but its feature off");
+}
+
+/* ps2platform::ToUtf8: a Japanese disc's text to UTF-8 on every system (A.10) - "日本" in EUC-JP and Shift-JIS. */
+void LegacyTextBecomesUtf8() {
+    using ps2platform::TextEncoding;
+    const std::string nihon = "\xE6\x97\xA5\xE6\x9C\xAC";
+    Check(ps2platform::ToUtf8("\xC6\xFC\xCB\xDC", TextEncoding::kEucJp) == nihon &&
+              ps2platform::ToUtf8("\x93\xFA\x96\x7B", TextEncoding::kShiftJis) == nihon &&
+              ps2platform::ToUtf8("ZOE 2", TextEncoding::kEucJp) == "ZOE 2" &&
+              ps2platform::ToUtf8("", TextEncoding::kShiftJis).empty(),
+          "platform: EUC-JP and Shift-JIS to UTF-8, ASCII unchanged");
+}
+
+void GuestTypesReadWhatTheGameStores() {
+    namespace g = ps2host::guest;
+    const u32 at = 0x00300300u;
+    g::WriteF32(at, 1.5f);
+    Check(generated::ReadU32(at) == 0x3FC00000u && g::ReadF32(at) == 1.5f && g::AsBits(g::AsFloat(0x7FC00001u)) ==
+              0x7FC00001u, "guest types: floats as their bits, a NaN's payload kept");
+    const char text[] = "Hi\x01!";
+    for (u32 i = 0; i < sizeof text; ++i) generated::Write8(at + 8 + i, u8(text[i]));
+    Check(g::String(at + 8, 64) == "Hi\x01!" && g::String(at + 8, 64, true) == "Hi?!" && g::String(at + 8, 2) == "Hi",
+          "guest types: a guest string to its NUL, printable, at most max");
+    Check(g::InGameRam(0x00100000u) && !g::InGameRam(0u) && !g::InGameRam(0x000FFFFCu) &&
+              !g::InGameRam(0x01FFFFFEu, 4) && g::InGameRam(0x01FFFFFCu, 4),
+          "guest types: a pointer in the game's RAM, not null, not past the end");
+}
+
+/* flp::Walk on God of War's movie form (magic 0x21, count / pointer pairs): a small movie as the game leaves one in
+   memory - one sprite with a row, the root placing that sprite - read back as God of War II's form is (1.8). */
+void FlpWalksGodOfWarsMovieForm() {
+    namespace flp = ps2host::flp;
+    const u32 b = 0x00400000u;
+    for (u32 i = 0; i < 0x200; i += 4) generated::Write32(b + i, 0);
+    auto w32 = [](u32 a, u32 v) { generated::Write32(a, v); };
+    auto w16 = [](u32 a, u32 v) { generated::Write16(a, u16(v)); };
+    w32(b, 0x21);
+    w32(b + 0x0C, 2), w32(b + 0x10, b + 0x60);             // graphics: the sprite (kind 7, 0), a mesh (kind 1)
+    w16(b + 0x60, 7), w16(b + 0x62, 0), w16(b + 0x64, 1), w16(b + 0x66, 0);
+    w32(b + 0x3C, 1), w32(b + 0x40, b + 0x80);             // one sprite timeline
+    w32(b + 0x44, b + 0xA0);                               // the root
+    w16(b + 0x82, 1), w32(b + 0x90, b + 0xC0);             // sprite: one element
+    w16(b + 0xA2, 1), w32(b + 0xB0, b + 0xC8);             // root: one element
+    w16(b + 0xC2, 1), w32(b + 0xC4, b + 0xD0);             // each element one key
+    w16(b + 0xCA, 1), w32(b + 0xCC, b + 0xE0);
+    w16(b + 0xD2, 1), w16(b + 0xD6, 0), w16(b + 0xD8, 0);  // the sprite's key: the mesh, colour 0, "Row"
+    w16(b + 0xE2, 0), w16(b + 0xE6, 0), w16(b + 0xE8, 4);  // the root's: the sprite, colour 0, "Panel"
+    w32(b + 0x48, 2), w32(b + 0x4C, b + 0x100);            // two 0x14 records, then the colours
+    w16(b + 0x50, 2), w32(b + 0x54, b + 0x128);
+    w16(b + 0x128, 10), w16(b + 0x12A, 10), w16(b + 0x12C, 10), w16(b + 0x12E, 128);
+    w16(b + 0x130, 256), w16(b + 0x132, 256), w16(b + 0x134, 256), w16(b + 0x136, 0);    // transparent = 1
+    const char pool[] = "Row\0Panel\0_level0/:Options_State";
+    w32(b + 0x58, sizeof pool), w32(b + 0x5C, b + 0x138);
+    for (u32 i = 0; i < sizeof pool; ++i) generated::Write8(b + 0x138 + i, u8(pool[i]));
+    flp::Movie m;
+    Check(flp::Walk(b, m) && m.timelines.size() == 2 && m.transparent == 1 && m.graphic_count == 2,
+          "flp: God of War's movie form walks (the sprite, then the root)");
+    std::vector<std::size_t> holders;
+    const std::vector<flp::Key> rows = flp::KeysNamed(m, "Row", &holders);
+    Check(rows.size() == 1 && holders == std::vector<std::size_t>{0} && rows[0].at == b + 0xD0 &&
+              flp::SpriteNamed(m, "Panel") == 0 && flp::PoolStringsEndingWith(m, "/:Options_State").size() == 1,
+          "flp: its keys by name, the sprite a key places, the pool's rooted names");
+    // God of War II's own helpers taken over (C.3): a pool substring (its PoolHas) and a timeline's key names.
+    Check(flp::PoolContains(m, "Options_State") && flp::PoolContains(m, "anel") && !flp::PoolContains(m, "Shell") &&
+              flp::KeyNames(m, 0) == std::vector<std::string>{"Row"} &&
+              flp::KeyNames(m, 1) == std::vector<std::string>{"Panel"} && flp::KeyNames(m, 2).empty(),
+          "flp: a substring anywhere in the pool, a timeline's key names");
+    // SetVarText's name form: rooted first finds "_level0/:Options_State"; bare only (God of War II's pause) looks for
+    // the bare spelling alone, which this pool does not have - so it sets nothing.
+    static u32 set_name = 0;
+    set_name = 0;
+    flp::GameCalls calls;
+    calls.set_variable = [](lifted::Context& k) { set_name = u32(k.r[5]); };
+    lifted::Context ctx{};
+    const bool rooted = flp::SetVarText(ctx, calls, m, 0x00500000u, "Options_State", "Row");
+    const u32 rooted_name = set_name;
+    set_name = 0;
+    const bool bare = flp::SetVarText(ctx, calls, m, 0x00500000u, "Options_State", "Row", flp::NameForm::kBare);
+    Check(rooted && rooted_name == b + 0x138 + 10 && !bare && set_name == 0,
+          "flp: SetVarText rooted first by default, the bare name only where asked");
+    // VarTracker (A.5): both ports' followed pause variables, by bare name whatever the root, a change reported once.
+    flp::VarTracker pause("pause");
+    const int menu = pause.Follow("PauseMenu_State");
+    Check(menu == 0 && pause.Follow("PauseRestart_State") == 1 && pause.Follow("PauseMenu_State") == 0,
+          "flp: VarTracker follows names once each");
+    auto set = [](const char* root, const char* name, const char* value) {
+        flp::SetVarCall c;
+        c.root = root;
+        c.rooted = *root != 0;
+        c.name = name;
+        c.value = value;
+        return c;
+    };
+    const auto first = pause.Note(set("_level0/:", "PauseMenu_State", "2"));
+    const auto again = pause.Note(set("", "PauseMenu_State", "2"));
+    const auto other = pause.Note(set("/:", "Options_State", "5"));
+    const auto restart = pause.Note(set("/:", "PauseRestart_State", "1"));
+    Check(first.changed && first.index == menu && first.before == 0 && first.now == 2 && !again.changed &&
+              other.index == -1 && !other.changed && restart.changed && pause.Value("PauseMenu_State") == 2 &&
+              pause.Value(1) == 1 && pause.Value("Options_State") == 0,
+          "flp: VarTracker - a change by any root, the same value no change, an unfollowed name ignored");
+    flp::ShowKeys(m, rows, false);
+    const bool hidden = generated::ReadU16(b + 0xD6) == 1;
+    flp::ShowKeys(m, rows, true);
+    Check(hidden && generated::ReadU16(b + 0xD6) == 0, "flp: a row hidden (the transparent colour) and shown again");
+    flp::Movie found;
+    Check(flp::Find([](const flp::Movie& x) { return !flp::KeysNamed(x, "Row").empty(); }, found) && found.base == b,
+          "flp: Find scans for God of War's form too");
+    w32(b + 0x4C, b + 0x104);                              // a section not ending where the next starts
+    Check(!flp::Walk(b, m) && m.timelines.empty(), "flp: a layout whose sections do not meet is not a movie");
+    for (u32 i = 0; i < 0x200; i += 4) generated::Write32(b + i, 0);
+}
+
+void CallGuestKeepsRegistersNotTheRunState() {
+    lifted::Context c{};
+    c.r[4] = 0x44u, c.r[31] = 0x00123456u, c.budget = 1000, c.attention = 0;
+    const u64 v0 = ps2host::CallGuest(
+        c, [](lifted::Context& k) { k.r[4] = 7u; },
+        [](lifted::Context& k) {
+            k.r[2] = k.r[4] * 6u;                         // the callee's answer
+            k.r[4] = 0xDEADu, k.r[31] = 0u;               // and registers it clobbers
+            k.budget -= 300;                              // its loops spent budget
+            k.attention = 1u;                             // the blank timer asked for attention meanwhile
+        });
+    Check(v0 == 42u && c.r[4] == 0x44u && c.r[31] == 0x00123456u && c.r[2] == 0u,
+          "call guest: v0 returned, every register as before the call");
+    Check(c.budget == 700 && c.attention == 1u, "call guest: the loop budget and the timer's attention kept");
+}
+
+void LogQueueWritesEveryLineFromManyThreads() {
+    // Four threads queue 250 lines each; the flush returns only when all 1000 are written (to stderr: the run's
+    // log shows them; the check is that FlushLogQueue returns, and a too-long line is cut, not overrun).
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t)
+        threads.emplace_back([t] {
+            for (int i = 0; i < 250; ++i) ps2host::LogQueued("[logq-test] thread %d line %d", t, i);
+        });
+    for (std::thread& t : threads) t.join();
+    const std::string long_line(5000, 'x');
+    ps2host::LogQueued("[logq-test] %s", long_line.c_str());
+    const auto start = std::chrono::steady_clock::now();
+    ps2host::FlushLogQueue();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    Check(s < 10.0, "log queue: every queued line written, the flush returns");
+}
+
+void FramePacingKeepsBothGodOfWarPortsWaitsAndClocks() {
+    using namespace ps2host::frame_pacing;
+    struct Wait { u32 flag, a0; };
+    for (const Wait w : {Wait{0x002D7A94u, 0x002D0000u}, Wait{0x0029D410u, 0x002A0000u}}) {
+        generated::Write32(w.flag, 2u);                       // the picture already ended: no wait
+        lifted::Context c{};
+        PictureEndWait(c, w.flag, 20000u, nullptr);
+        Check(c.r[2] == 20000u && c.r[3] == 1u && c.r[4] == w.a0,
+              "frame pacing: the picture-end wait leaves v0 / v1 / a0 as the game's original");
+    }
+    const FrameClock clock{0x00300000u, 0x00300008u, 0x00300010u, 0x00300014u};
+    generated::Write32(clock.last, 0xFFF0u);
+    generated::Write64(clock.high, 0x10000u);
+    generated::Write32(clock.base, 0x100u);
+    const u64 a = AdvanceFrameClock(clock, 0x20u);            // Timer0 wrapped since 0xFFF0
+    const u64 b = AdvanceFrameClock(clock, 0x40u);            // not since 0x20
+    Check(a == 0x20020u && b == 0x20040u && generated::ReadU32(clock.last) == 0x40u &&
+              generated::ReadU32(clock.stamp) == 0x20040u - 0x100u,
+          "frame pacing: the Timer0 frame clock counts a wrap and stamps clock - base");
+    for (const double hz : {59.94, 119.88}) {
+        MovieCadence movie(0x00300100u, 0x00300104u);
+        unsigned shown = 0, gap = 0, min_gap = 99, max_gap = 0;
+        for (int blank = 0; blank < 600; ++blank) {
+            ++gap;
+            if (movie.Step(1, hz)) {
+                if (shown++) { min_gap = std::min(min_gap, gap); max_gap = std::max(max_gap, gap); }
+                gap = 0;
+            }
+        }
+        const bool sixty = hz < 100;
+        Check(shown == (sixty ? 250u : 125u) && min_gap == (sixty ? 2u : 4u) && max_gap == (sixty ? 3u : 5u),
+              "frame pacing: a 25-fps movie on the guest blanks keeps its speed (2-3 / 4-5 blanks a picture)");
+    }
+    MovieCadence late(0x00300100u, 0x00300104u);
+    for (int blank = 0; blank < 30; ++blank) late.Step(0, 59.94);   // the decoder behind for half a second
+    const bool first = late.Step(1, 59.94), second = late.Step(1, 59.94);
+    Check(first && !second, "frame pacing: a late movie picture shows at once, without a burst after it");
+    MovieCadence begun(0x00300100u, 0x00300104u);
+    begun.Restart();
+    const bool at_once = begun.Step(1, 59.94), then = begun.Step(1, 59.94);
+    Check(at_once && !then, "frame pacing: a movie's first picture shows on the blank it is queued (Restart)");
+}
+
 // The guest's blank rate (GuestHz): NTSC's virtual-clock grid exactly by default and for 59.94, a port's 120 Hz
 // half of it, nonsense refused (God of War II's 120 Hz mode, 2026-11-26).
 void GuestBlankRateIsTheSettings() {
@@ -1125,6 +2479,43 @@ void GsAntialiasesTriangleEdges() {
    PCSX2 hashes them (the reference from xxhash's own XXH3 over the same
    blocks, in PCSX2's order), its CLUT's 16 entries from CSA's; and file
    names of every form read back. */
+/* A port's draw veto (Gs::draw_veto): two triangles by GIF path 1 (A+D), the black one dropped - never reaching
+   on_draw, counted in `vetoed`, with the path it came by - and the other drawn; none dropped without a veto. */
+void GsDrawVetoDropsAPortsDraws() {
+    using ps2host::gs::Gs;
+    Gs gs;
+    gs.rasterize = false;
+    std::vector<u32> drawn;                         // each draw's last vertex colour
+    gs.on_draw = [&](const Gs::DrawCall& c) {
+        const auto& v = c.vertices[c.count - 1];
+        drawn.push_back(u32(v.r) | u32(v.g) << 8 | u32(v.b) << 16 | u32(v.a) << 24);
+    };
+    static int seen_path = -1;
+    const auto send = [&](u64 rgbaq) {
+        const u64 tag = 5 | 1ull << 15 | 1ull << 60;  // NLOOP 5, EOP, PACKED, NREG 1
+        gs.Qword(1, tag, 0xE);                       // A+D
+        gs.Qword(1, 3, 0x00);                        // PRIM: a triangle
+        gs.Qword(1, rgbaq, 0x01);                    // RGBAQ
+        gs.Qword(1, (u64(16) << 4) | (u64(16) << 4) << 16, 0x05);
+        gs.Qword(1, (u64(48) << 4) | (u64(16) << 4) << 16, 0x05);
+        gs.Qword(1, (u64(16) << 4) | (u64(48) << 4) << 16, 0x05);
+    };
+    send(0x80000000ull);                             // black, opaque
+    send(0x80FFFFFFull);                             // white
+    Check(drawn.size() == 2 && gs.vetoed == 0, "no veto: every draw");
+    drawn.clear();
+    gs.draw_veto = [](const Gs::DrawCall& c, int path) {
+        seen_path = path;
+        const auto& v = c.vertices[c.count - 1];
+        return (c.prim & 7) == 3 && v.r == 0 && v.g == 0 && v.b == 0;
+    };
+    send(0x80000000ull);
+    send(0x80FFFFFFull);
+    Check(drawn.size() == 1 && drawn[0] == 0x80FFFFFFu, "the veto drops the black triangle, the white one drawn");
+    Check(gs.vetoed == 1, "the drop counted");
+    Check(seen_path == 1, "the veto told the GIF path");
+}
+
 void TexturePackNamesAsPcsx2() {
     namespace texture_pack = ps2host::texture_pack;
     ps2host::gs::Memory memory;
@@ -1706,6 +3097,54 @@ void VifRunsMicroprogramsOnAVu() {
     vif.Word(0x01000101u);
     vif.Word(0x14000004u);                                  // MSCAL 4 (byte 32)
     Check(kicked.size() == 2 && (kicked[0] & 0x7FFF) == 1, "XGKICK sends the tag and its data");
+
+    // whole_kicks: two packets (the second with EOP) as one block - through the block's buffer, and straight into
+    // room the receiver gives (on_kick_reserve / on_kick_commit), the same words either way; no room given: the
+    // buffer's way again.
+    tag[0] = 1u;                                            // NLOOP 1, no EOP
+    std::uint32_t* second = vu.Quad(4);
+    const std::uint32_t kept[4] = {second[0], second[1], second[2], second[3]};
+    second[0] = 1u | 1u << 15;
+    second[1] = 1u << 28;
+    second[2] = 0xE;
+    second[3] = 0;
+    vu.Quad(5)[0] = 0x1234;
+    // (the receiver's functions are plain ones - no std::function a kick -, so what they share with the test is
+    // static)
+    std::vector<std::uint32_t> block;
+    static std::vector<std::uint32_t> direct;
+    static std::uint32_t direct_count, asked, ends, committed_at_end;
+    static bool give_room;
+    direct.assign(64, 0xDEADBEEFu);
+    direct_count = asked = ends = committed_at_end = 0;
+    give_room = true;
+    vu.whole_kicks = true;
+    vu.on_kick_block = [&](const std::uint32_t* words, std::uint32_t count) { block.assign(words, words + count); };
+    vif.Word(0x14000004u);
+    vu.on_kick_reserve = [](std::uint32_t count) -> std::uint32_t* {
+        asked = count;
+        return give_room && count <= direct.size() ? direct.data() : nullptr;
+    };
+    vu.on_kick_commit = [](std::uint32_t* words, std::uint32_t count) {
+        if (words == direct.data()) direct_count = count;
+    };
+    // The run's end told once, after its kick (a receiver that hands a run's kicks on together).
+    vu.on_kicks_end = [] {
+        ++ends;
+        committed_at_end = direct_count;
+    };
+    const std::vector<std::uint32_t> by_buffer = block;
+    block.clear();
+    vif.Word(0x14000004u);
+    Check(by_buffer.size() == 16 && asked == 16 && direct_count == 16 && block.empty() &&
+              std::equal(by_buffer.begin(), by_buffer.end(), direct.begin()) && direct[16] == 0xDEADBEEFu,
+          "a whole XGKICK straight into the receiver's room: the same words as through the buffer");
+    Check(ends == 1 && committed_at_end == 16, "a run that kicked tells its end once, after the kick");
+    give_room = false;
+    direct_count = 0;
+    vif.Word(0x14000004u);
+    Check(direct_count == 0 && block == by_buffer, "no room given: the whole XGKICK through the buffer");
+    std::memcpy(second, kept, sizeof kept);
 }
 
 // The VU's visible timing: the flags reach FMAND four cycles after the FMAC
@@ -1807,6 +3246,55 @@ void MacroChainIsItsOpsOneAtATime() {
     std::snprintf(what, sizeof what, "a macro FMAC chain is its ops one at a time (%u of 120000 differ)", wrong);
     Check(wrong == 0, what);
 }
+
+// The macro FMAC by its form (lifted.h MacroFmac: one function per form, the VU mode's lanes - ClampLanes in, no
+// clean out) gives what the plain form (MacroFmacPlain: chosen as it runs, cleaned in and out) gives - registers,
+// ACC, MAC and STATUS - for every FMAC word's form, dest, register and operand rich in denormals, exponents of 255
+// and values near overflow and underflow (P 2026-12-15).
+void MacroLanesUnderTheVuModeAreTheCleanOnes() {
+    auto fast = std::make_unique<lifted::Context>(), plain = std::make_unique<lifted::Context>();
+    u32 seed = 1215, wrong = 0, runs = 0;
+    auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    auto value = [&]() -> u32 {
+        const u32 r = next(), sign = r & 0x80000000u;
+        switch ((r >> 8) % 8) {
+            case 0: return sign;
+            case 1: return sign | (r & 0x007FFFFFu);
+            case 2: return sign | 0x7F800000u | (next() & 0x007FFFFFu);
+            case 3: return sign | 0x7F000000u | (next() & 0x007FFFFFu);
+            case 4: return sign | 0x00800000u | (next() & 0x00FFFFFFu);
+            case 5: return sign | 0x3F800000u | (next() & 0x007FFFFFu);
+            default: return next();
+        }
+    };
+    for (int i = 0; i < 300000; ++i) {
+        const u32 word = 0x4A000000u | (next() & 0x01FFFFFFu);      // COP2, CO: any dest, registers, funct
+        const lifted::FmacForm f = lifted::FmacFormOf(word);
+        if (!f.valid) continue;
+        for (auto& v : fast->vf) for (u32& lane : v) lane = value();
+        for (u32 lane = 0; lane < 4; ++lane) fast->vf[0][lane] = lane == 3 ? 0x3F800000u : 0;
+        for (u32& lane : fast->vacc) lane = value();
+        fast->vc[21] = value();
+        fast->vc[22] = value();
+        fast->vc[16] = next() & 0xFFFu;
+        fast->vc[17] = next() & 0xFFu;
+        *plain = *fast;
+        const bool flags = (i & 1) != 0;
+        if (flags) {
+            lifted::MacroFmac<true>(*fast, word, f);
+            lifted::MacroFmacPlain<true>(*plain, word, f);
+        } else {
+            lifted::MacroFmac<false>(*fast, word, f);
+            lifted::MacroFmacPlain<false>(*plain, word, f);
+        }
+        ++runs;
+        if (std::memcmp(fast.get(), plain.get(), sizeof(lifted::Context)) != 0) ++wrong;
+    }
+    char what[112];
+    std::snprintf(what, sizeof what, "macro FMAC by its form, VU mode lanes = the plain clean form (%u of %u differ)",
+                  wrong, runs);
+    Check(wrong == 0 && runs > 100000, what);
+}
 #endif
 
 // The VU adder drops an operand 25 or more exponents below the other (ps2autotests vu/games/triace: ADDi of
@@ -1859,6 +3347,15 @@ void PromptIcons() {
         Check(texels[5] == 0x80FF0000u && texels[6] == 0x8000FF00u && texels[4] == 0x80FFFFFFu &&
                   texels[1] == 0x80FFFFFFu,
               "texture pack: cells painted into their rectangle alone");
+        // A gain (God of War I's mash disc, vertex 404040): the rest divided by it, the cell's icon as it is.
+        {
+            std::vector<pack::Cell> bright = got;
+            bright[0].gain = 2.0f;
+            std::vector<u32> half(4 * 2, 0x80C86432u);
+            pack::PaintCells(bright, &half, 4, 2);
+            Check(half[5] == 0x80FF0000u && half[6] == 0x8000FF00u && half[0] == 0x80643219u,
+                  "texture pack: a cell's gain - the game's texels divided, the icon as it is");
+        }
         Check(pack::SetCells(name.Text(), {}) && !pack::CellsFor(name, &got), "texture pack: cells cleared");
         // Read back (P1 2026-12-11): an override's whole class, unless pinned to its TBPs.
         pack::Name mapped;
@@ -1873,6 +3370,21 @@ void PromptIcons() {
         pack::ReadBackOnlyAt(mapped.Text(), {});
         pack::ClearOverrides();
         Check(!pack::ReadBack(0x1994, 0x3D0), "texture pack: no override, no read-back");
+        // A cell pinned as an image is (P 2026-12-15: a cell's class read back anywhere whatever its pin - God of
+        // War II's Circle sign, a cell since 12-13, had every 64x64 T8H of the fight read back).
+        pack::Name sign;
+        sign.texture = 0x9ABCull;
+        sign.bits = 0x199B;                                     // T8H (0x1B), 64x64
+        Check(pack::SetCells(sign.Text(), {{8, 8, 2, 2, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}, true}}) &&
+                  pack::ReadBack(0x199B, 0x490),
+              "texture pack: a cell's class read back anywhere");
+        Check(pack::ReadBackOnlyAt(sign.Text(), {0x3D0}) && pack::ReadBack(0x199B, 0x3D0) &&
+                  !pack::ReadBack(0x199B, 0x490) && !pack::ReadBack(0x199B, 0x100),
+              "texture pack: a pinned cell read back only at its TBP");
+        pack::ReadBackOnlyAt(sign.Text(), {});
+        pack::SetCells(sign.Text(), {});
+        pack::ClearOverrides();
+        Check(!pack::ReadBack(0x199B, 0x3D0), "texture pack: the cell gone, no read-back");
         // A tint (P1 2026-12-11: God of War II's Circle ring): kept by name, its class wanted, pinned as an override.
         pack::Name ring;
         ring.texture = 0x17988ull;
@@ -2023,6 +3535,66 @@ void PromptIcons() {
         Check(wanted && blue == 14 && faded == 14 && orange == 13 && edge == -2 && other == -1 &&
                   !prompts::SymbolsWanted() && prompts::SymbolInputOf(0x99, 0x99, 0xFF) == -1,
               "prompts: untextured symbols by colour, their fades and edges; none for the game's own");
+        // Under a depth test only a world colour (God of War I's Circle ring, P2 2026-12-20), never an edge; a
+        // colour's own size gate handed back.
+        {
+            prompts::SymbolColour ring{0xC9530B, 13};
+            ring.world = true;
+            prompts::SymbolColour glyph{0x009955, 12};
+            glyph.max_size = 64;
+            prompts::SetSymbolColours({{0x9999FF, 14}, ring, glyph});
+            forced("xbox");
+            float size_blue = -1, size_glyph = -1;
+            const int blue_2d = prompts::SymbolInputOf(0x99, 0x99, 0xFF, false, &size_blue);
+            const int glyph_2d = prompts::SymbolInputOf(0x00, 0x99, 0x55, false, &size_glyph);
+            const int blue_3d = prompts::SymbolInputOf(0x99, 0x99, 0xFF, true);
+            const int ring_3d = prompts::SymbolInputOf(0xC9, 0x53, 0x0B, true), edge_3d = prompts::SymbolInputOf(0, 0, 0, true);
+            forced("playstation");
+            Check(blue_2d == 14 && size_blue == 0 && glyph_2d == 12 && size_glyph == 64 && blue_3d == -1 &&
+                      ring_3d == 13 && edge_3d == -1,
+                  "prompts: a world colour under a depth test, others 2D only; a colour's own size gate");
+            Check(prompts::SymbolPlaceMax(12) == 64 && prompts::SymbolPlaceMax(14) == 48 &&
+                      prompts::SymbolPlaceMax(13) == 48,
+                  "prompts: a place's limit - 48, or its colour's larger max_size");
+            prompts::SetSymbolBases({{0x404040, true, 80}, {0x262626, true, 0, true, 0.9f}});
+            forced("xbox");
+            float disc = -1, plain = -1, disc_scale = -1, plain_scale = -1;
+            bool disc_keep = true, plain_keep = false;
+            const bool disc_base = prompts::SymbolBaseOf(true, 0x40, 0x40, 0x40, &disc, &disc_keep, &disc_scale);
+            const bool plain_base = prompts::SymbolBaseOf(true, 0x26, 0x26, 0x26, &plain, &plain_keep, &plain_scale);
+            forced("playstation");
+            Check(disc_base && disc == 80 && plain_base && plain == 0 && prompts::SymbolPlaceMax(14) == 80,
+                  "prompts: a base's own size gate, and the places it may grow");
+            Check(!disc_keep && plain_keep, "prompts: a base kept (drawn as the game drew it) or dropped");
+            Check(disc_scale == 0 && plain_scale == 0.9f, "prompts: a base's own icon scale");
+            {
+                prompts::SymbolBase exact{0x404040, true};
+                exact.tolerance = 1;
+                prompts::SetSymbolBases({exact});
+                forced("xbox");
+                const bool own = prompts::SymbolBaseOf(true, 0x40, 0x40, 0x40);
+                const bool near = prompts::SymbolBaseOf(true, 0x42, 0x42, 0x42);
+                forced("playstation");
+                Check(own && !near, "prompts: a base's own colour tolerance");
+                // A base with a place of its own, the port's to draw (God of War I's mash disc).
+                prompts::SymbolBase mash{0x404040, true};
+                mash.tolerance = 1, mash.input = 13, mash.port = true;
+                prompts::SetSymbolBases({mash});
+                forced("xbox");
+                prompts::SymbolBase found{};
+                const bool is_mash = prompts::SymbolBaseFind(true, 0x40, 0x40, 0x40, &found);
+                forced("playstation");
+                float x0, y0, x1, y1;
+                Check(is_mash && found.input == 13 && found.port && !prompts::PortPlace(13, &x0, &y0, &x1, &y1),
+                      "prompts: a base's own place for its input, handed to the port (none yet)");
+            }
+            prompts::SetSymbolBases({});
+            prompts::SetSymbolColours({{0x9999FF, 14}});
+            forced("xbox");
+            const int none_3d = prompts::SymbolInputOf(0x99, 0x99, 0xFF, true);
+            forced("playstation");
+            Check(none_3d == -1, "prompts: no world colour - nothing under a depth test");
+        }
         prompts::SetSymbolColours({});
         // Lettered plates (SetPlateRules): the plate's colour, its rim's texture, a letter by its cell; the label.
         {
@@ -2605,6 +4177,154 @@ void VuFastIsTheExactButFlags() {
     Check(ended >= 50 && flags_differ > ended / 2, what);
 }
 
+// An MPG upload's words as one run (vif1_worker.cpp: FlushMicro's record, Vif1ApplyMicro on stage 2) against the
+// words one by one, as they were applied before: instruction memory the same, and "memory was written" told in
+// the same cases - a run that changes nothing leaves the compiled programs' checks alone, one that changes its
+// last word alone does not; a run over the end of instruction memory wraps.
+void Vif1MicroRunsAreTheWordsOneByOne() {
+    ps2host::Vu whole(1), single(1);
+    u32 seed = 31337;
+    auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    for (std::size_t at = 0; at < whole.micro.size(); at += 4) {
+        const u32 word = next();
+        std::memcpy(whole.micro.data() + at, &word, 4);
+        std::memcpy(single.micro.data() + at, &word, 4);
+    }
+    const u32 size = u32(whole.micro.size());
+    bool same = true, told = true;
+    int cases = 0;
+    auto upload = [&](u32 at, const std::vector<u32>& words, bool changes) {
+        const u64 before_whole = whole.micro_generation(), before_single = single.micro_generation();
+        ps2host::Vif1ApplyMicro(whole, at, words.data(), u32(words.size()));
+        for (u32 i = 0; i < words.size(); ++i) ps2host::Vif1ApplyMicro(single, at + 4 * i, &words[i], 1);
+        same = same && std::memcmp(whole.micro.data(), single.micro.data(), size) == 0;
+        told = told && (whole.micro_generation() != before_whole) == changes &&
+               (single.micro_generation() != before_single) == changes;
+        ++cases;
+    };
+    std::vector<u32> words(96);
+    for (u32& word : words) word = next();
+    upload(0x1230, words, true);                            // new words
+    upload(0x1230, words, false);                           // the same again: nothing written
+    words.back() ^= 1;
+    upload(0x1230, words, true);                            // the last word alone
+    upload(size - 16, words, true);                         // over the end: wraps to 0
+    upload(size - 16, words, false);
+    upload(size + 0x40, words, true);                       // an address past the end is taken modulo the size
+    std::vector<u32> one = {next()};
+    upload(size - 4, one, true);                            // the last word of memory
+    Check(same && cases == 7, "an MPG upload as one run leaves instruction memory as its words one by one do");
+    Check(told, "an MPG run tells the Vu that memory was written exactly where a word changed");
+}
+
+// A block that goes straight on at a jump to a register's address (vu_core.h: PS2HOST_VU_JUMP, VuCoreT::JumpOn):
+// the corpus's jump groups (vurecomp.py's jump_group) - four programs in memory together, the first calling the
+// fourth by JALR, the second (where that returns to by JR) calling it again, the third ending the run - run as
+// the interpreter runs them: the same pairs, the same state, and Run's loop counting the programs entered and
+// their pairs as if it had entered each itself. Twice from the start (the second time every program is in the
+// Vu's table by address, so each jump goes straight on), then stopped by a limit at several places in the chain.
+// A build that does not go straight on (not clang on x86-64, PS2HOST_VU_NO_CHAIN) runs the same through the loop.
+void VuJumpsStraightOn() {
+    std::size_t count = 0;
+    const ps2host::VuCompiled* programs = VuGeneratedPrograms(&count);
+    auto add_code = [](ps2host::Vu& vu, const ps2host::VuCompiled& program) {
+        const u32* code = program.code;
+        const u32 runs_in = *code++;
+        for (u32 r = 0; r < runs_in; ++r) {
+            std::memcpy(vu.micro.data() + code[0], code + 2, 4 * code[1]);
+            code += 2 + code[1];
+        }
+    };
+    u32 seed = 4242;
+    u32 groups = 0, runs = 0, wrong = 0, counted_wrong = 0, fast_runs = 0, fast_wrong = 0, fast_given_up = 0;
+    u64 straight = 0;
+    for (std::size_t i = 0; i + 3 < count; ++i) {
+        if (programs[i].unit != 1 || programs[i].entry != 0x3000 || programs[i + 3].entry != 0x3400) continue;
+        ++groups;
+        bool all_fast = true;
+        for (std::size_t k = i; k < i + 4; ++k) all_fast = all_fast && programs[k].fast_blocks;
+        for (int trial = 0; trial < 6; ++trial) {
+            auto interpreted = std::make_unique<ps2host::Vu>(1);
+            auto ahead = std::make_unique<ps2host::Vu>(1);
+            auto fast = std::make_unique<ps2host::Vu>(1);
+            auto fast_loop = std::make_unique<ps2host::Vu>(1);     // (fast, every jump back through Run's loop)
+            const u32 start = seed;
+            for (ps2host::Vu* vu : {interpreted.get(), ahead.get(), fast.get(), fast_loop.get()}) {
+                seed = start;
+                PrepareVuRun(*vu, programs[i], seed);
+                for (std::size_t k = i + 1; k < i + 4; ++k) add_code(*vu, programs[k]);
+            }
+            interpreted->use_compiled = false;
+            fast->fast = true;
+            fast_loop->fast = true;
+            // (two whole runs, then runs a limit stops: in the first program, in the routine, after its return...)
+            const u64 limits[] = {3000, 3000, 3, 7, 12, 18, 25, 33, 3000};
+            for (const u64 limit : limits) {
+                const u64 entries_before = ahead->compiled_entries(), pairs_before = ahead->compiled_pairs();
+                const u64 a = interpreted->Run(0x3000, limit), b = ahead->Run(0x3000, limit);
+                ++runs;
+                if (a != b || !interpreted->SameState(*ahead)) {
+                    if (wrong++ < 8)
+                        std::fprintf(stderr, "  [jumps] group at program %zu trial %d limit %llu: pairs %llu / %llu\n", i,
+                                     trial, (unsigned long long)limit, (unsigned long long)a, (unsigned long long)b);
+                }
+                // A whole run: main, the routine, the second, the routine, the third - five programs entered,
+                // every pair of the run compiled, however they were entered. (A routine entered at every pair is
+                // entered again after each of its blocks: more than five, the pairs the same.)
+                const bool five = programs[i + 3].every_pair || ahead->compiled_entries() - entries_before == 5;
+                if (limit == 3000 && a < limit && (!five || ahead->compiled_pairs() - pairs_before != b)) {
+                    if (counted_wrong++ < 8)
+                        std::fprintf(stderr, "  [jumps] group at program %zu trial %d: %llu entries, %llu of %llu pairs\n",
+                                     i, trial, (unsigned long long)(ahead->compiled_entries() - entries_before),
+                                     (unsigned long long)(ahead->compiled_pairs() - pairs_before), (unsigned long long)b);
+                }
+                if (all_fast) {
+                    const u64 c = fast->Run(0x3000, limit);
+                    ps2host::g_vu_jumps_for_tests = 0;
+                    const u64 d = fast_loop->Run(0x3000, limit);
+                    ps2host::g_vu_jumps_for_tests = -1;
+                    ++fast_runs;
+                    // The straight-on jumps change nothing of a fast run: the same pairs, the same state, flags too.
+                    if (c != d || !fast_loop->SameState(*fast)) ++fast_wrong;
+                    // Against the exact run, but for MAC and STATUS: a callee reading the MAC flags a caller with no
+                    // MAC reader of its own left is what fast mode gives up (vurecomp.py fast_drops) - told, not
+                    // checked; through Run's loop it is the same (fast_loop).
+                    if (c != b || !ahead->SameState(*fast, false)) ++fast_given_up;
+                }
+            }
+            straight += ahead->jumps_on();
+        }
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "VU programs that call one another by register run as interpreted (%u of %u runs "
+                  "differ, %u groups)", wrong, runs, groups);
+#if PS2_VU_RELAXED
+    std::printf("RELAXED VU float: %s\n", what);
+    Check(runs > 0, what);
+#else
+    Check(wrong == 0 && groups >= 4 && runs > 0, what);
+#endif
+    std::snprintf(what, sizeof what, "VU programs entered by register counted as entered by Run's loop (%u runs differ)",
+                  counted_wrong);
+    Check(counted_wrong == 0, what);
+    std::snprintf(what, sizeof what, "VU fast blocks across jumps by register as through Run's loop (%u of %u runs "
+                  "differ)", fast_wrong, fast_runs);
+    Check(fast_wrong == 0 && fast_runs > 0, what);
+    std::printf("VU fast blocks across jumps by register against the exact ones but for MAC and STATUS: %u of %u runs "
+                "differ (MAC flags read across programs, which fast mode gives up)\n", fast_given_up, fast_runs);
+    // Taken, where the build goes straight on (and PS2HOST_VU_JUMPS=0 is not set); never elsewhere.
+    const char* off = std::getenv("PS2HOST_VU_JUMPS");
+#if defined(__clang__) && defined(__x86_64__) && !defined(PS2HOST_VU_NO_CHAIN)
+    const bool expected = !(off && *off == '0');
+#else
+    const bool expected = false;
+    (void)off;
+#endif
+    std::snprintf(what, sizeof what, "VU jumps by register straight on: %llu programs entered so (%s here)",
+                  (unsigned long long)straight, expected ? "expected" : "none expected");
+    Check(expected ? straight >= u64(groups) * 6 * 4 : straight == 0, what);
+}
+
 void VuTimingIsVisible() {
     ps2host::Vu vu(0);
     auto f = [](float x) { std::uint32_t u; std::memcpy(&u, &x, 4); return u; };
@@ -2626,6 +4346,39 @@ void VuTimingIsVisible() {
     Check(vu.regs.vc[1] == 0 && vu.regs.vc[3] == 8, "VU: FMAND sees the MAC flags four cycles late");
     Check(vu.regs.vf[3][3] == 0 && vu.regs.vf[4][3] == f(1), "VU: Q arrives after DIV's latency; WAITQ waits");
     Check(vu.regs.vf[5][3] == f(3) && vu.regs.vf[6][3] == f(5), "VU: an upper beside LOI reads the old I");
+}
+
+// The CLIP flag's latency is the game's (game.json vu_clip_latency): God of War I / II read it two and three
+// pairs after CLIP, and with four their clipper lost a vertex's near-plane bit - a triangle in the sky (P
+// 2026-12-19). FCGET one to four pairs after a CLIP, under 4 (every game but those) and 2.
+void VuClipLatencyIsTheGames() {
+    auto f = [](float x) { std::uint32_t u; std::memcpy(&u, &x, 4); return u; };
+    const std::uint32_t kNopU = 0x000002FF, kNopL = 0x8000033C, kEnd = 0x40000000;
+    const std::uint32_t program[] = {
+        kNopL, 0x01C209FF,              //                          clipw.xyz vf1, vf2
+        0x38010000, kNopU,              // fcget vi1: one cycle on
+        0x38030000, kNopU,              // fcget vi3: two
+        0x38040000, kNopU,              // fcget vi4: three
+        0x38050000, kEnd | kNopU,       // fcget vi5: four
+        kNopL, kNopU};
+    const int before = ps2host::g_vu_clip_latency;
+    for (int latency : {4, 2}) {
+        ps2host::g_vu_clip_latency = latency;
+        ps2host::Vu vu(1);
+        std::memcpy(vu.micro.data(), program, sizeof program);
+        const std::uint32_t vf1[4] = {f(2), f(0), f(0), f(0)}, vf2[4] = {f(0), f(0), f(0), f(1)};
+        std::memcpy(vu.regs.vf[1], vf1, sizeof vf1);
+        std::memcpy(vu.regs.vf[2], vf2, sizeof vf2);
+        vu.use_compiled = false;
+        vu.Run(0);
+        // x = 2 > +w = 1: the judgement's +x bit (1).
+        const u32 seen[4] = {vu.regs.vc[1], vu.regs.vc[3], vu.regs.vc[4], vu.regs.vc[5]};
+        bool ok = true;
+        for (int k = 0; k < 4; ++k) ok = ok && seen[k] == (k + 1 >= latency ? 1u : 0u);
+        Check(ok, latency == 4 ? "VU: FCGET sees a CLIP four cycles on (the default)"
+                               : "VU: FCGET sees a CLIP two cycles on (vu_clip_latency 2)");
+    }
+    ps2host::g_vu_clip_latency = before;
 }
 
 // An upper operation into VF0 writes nowhere, but its flags are its result's:
@@ -2846,6 +4599,55 @@ void BindingsReadWriteAndMove() {
          pressure[15] == 0;
     ok = ok && (Duplicates(Kind::kPad, m) & (1u << 8)) && (Duplicates(Kind::kPad, m) & (1u << 11));
     Check(ok, "input: bindings parse, format and move a controller's buttons");
+}
+
+// The input rules of the ports' own menu pages (A.13; audit R21, R34, R35, ZR8), as dbc.cpp reads them:
+// rebound buttons move the engine pages' confirm and back; a PlayStation controller keeps the game's own symbols;
+// keyboard and controller drive the menu together; the left stick (and W A S D) move like the d-pad.
+void MenuInputFollowsTheRules() {
+    using namespace ps2host::bind;
+    namespace options = ps2host::options;
+    Map kd, pd, swapped, keys;
+    KeyboardDefault(&kd);
+    PadDefault(&pd);
+    // R21: Cross and Circle swapped on the controller, Cross on Space (sc39) and Circle on Backspace (sc0E).
+    Parse(Kind::kPad, "cross:circle,circle:cross", pd, &swapped);
+    Parse(Kind::kKeyboard, "cross:sc39,circle:sc0e", kd, &keys);
+    options::SetButtons(0x4000u, 0x2000u);                          // confirm Cross, back Circle
+    const u16 circle_pressed = ControllerHeld(swapped, u16(1u << 13));
+    const u16 cross_pressed = ControllerHeld(swapped, u16(1u << 14));
+    const u16 space = KeyboardHeld(keys, [](u16 src) { return src == 0x39; });
+    const u16 backspace = KeyboardHeld(keys, [](u16 src) { return src == 0x0E; });
+    Check((circle_pressed & options::ConfirmButton()) && !(circle_pressed & options::BackButton()) &&
+              (cross_pressed & options::BackButton()) && (space & options::ConfirmButton()) &&
+              (backspace & options::BackButton()),
+          "input: rebound buttons are the engine pages' confirm and back (controller and keyboard)");
+    options::SetButtons(0x2000u, 0x4000u, 0x1000u);                 // (the defaults other tests expect)
+    // R35: keyboard and controller together - both held bits reach the menu, neither masks the other.
+    const u16 together = u16(KeyboardHeld(kd, [&](u16 src) { return src == kd.src[4][0]; }) |
+                             ControllerHeld(pd, u16(1u << 14)));
+    Check(kd.src[4][0] && (together & (1u << 4)) && (together & (1u << 14)),
+          "input: the keyboard's Up and the controller's Cross held together both reach the menu");
+    // ZR8: the left stick past ~60 % as the d-pad, not before; W A S D (the keyboard's stick keys) as well.
+    Check(StickDpad(0x80, 0x00) == 0x10u && StickDpad(0xFF, 0x80) == 0x20u && StickDpad(0x80, 0xFF) == 0x40u &&
+              StickDpad(0x00, 0x80) == 0x80u && StickDpad(0x00, 0x00) == 0x90u &&
+              StickDpad(0x80 + kStickMenuTilt, 0x80 - kStickMenuTilt) == 0 && StickDpad(0x80, 0x80) == 0,
+          "input: the left stick moves like the d-pad past its tilt, not within it");
+    const u16 wasd = KeyboardStickDpad(kd, [&](u16 src) { return src == kd.src[kStickUp][0] || src == kd.src[kStickLeft][0]; });
+    Check(kd.src[kStickUp][0] && wasd == 0x90u, "input: the keyboard's stick keys (W, A) move like the d-pad");
+    // R34: a PlayStation controller keeps the game's own symbols - no template icon for any of its buttons.
+#ifdef _WIN32
+    _putenv_s("PS2HOST_PROMPT_ICONS", "auto");
+#else
+    setenv("PS2HOST_PROMPT_ICONS", "auto", 1);
+#endif
+    ps2host::prompts::Update();
+    bool own = true;
+    for (int input = 0; input < 16; ++input)
+        own = own && !ps2host::prompts::IconOfPadSource(ps2host::ControllerFamily::kPlayStation, PadSource(input));
+    const bool icons = ps2host::prompts::IconOfSource(0x25) != nullptr;
+    Check(own && (!icons || ps2host::prompts::IconOfPadSource(ps2host::ControllerFamily::kXbox, PadSource(14))),
+          "input: a PlayStation controller keeps the game's own symbols (an Xbox one gets its icons)");
 }
 
 // EFU exact (PS2HOST_VU_EFU=exact) against the hardware's own results, and through the interpreter: an ESIN
@@ -3148,6 +4950,45 @@ void SpuInterpolatesAsTheHardware() {
           "SPU2: a voice's samples through the Gaussian table");
 }
 
+// A module's disc read takes PCSX2's drive time: God of War's SMPD (spindlctrl 0: CLV, a DVD's 1.6x at most) reads
+// 64 sectors after a fast seek in 30 + 64 * 0.926 ms; a contiguous read the read-ahead has is a transfer only, one
+// it has not costs half a turn and the sectors; CAV at the edge reads 2.5 times the centre's speed.
+void CdDriveTakesPcsx2sTime() {
+    using ps2host::iop::CdReadTimeUsForTest;
+    const u64 seek = CdReadTimeUsForTest(811935, 0, 0, 1000000, 813252, 64, 0, false);
+    Check(seek >= 89000 && seek <= 90000, "CD drive: a fast seek and 64 DVD sectors at 1080 a second");
+    const u64 full = CdReadTimeUsForTest(100, 0, 0, 1000000, 813252, 16, 0, false);
+    Check(full >= 114000 && full <= 116000, "CD drive: a full seek past 14764 sectors");
+    const u64 ahead = CdReadTimeUsForTest(813316, 1000000, 926, 1020000, 813316, 16, 0, false);
+    Check(ahead < 3000, "CD drive: a contiguous read from the read-ahead is a transfer only");
+    const u64 cold = CdReadTimeUsForTest(813316, 1000000, 926, 1000000, 813316, 16, 0, false);
+    Check(cold >= 14800 + 9000 && cold <= 14900 + 12000, "CD drive: no read-ahead yet: half a turn and the sectors");
+    const u64 centre = CdReadTimeUsForTest(0, 0, 0, 1000000, 0, 640, 1, false);
+    const u64 edge = CdReadTimeUsForTest(2298000, 0, 0, 1000000, 2298000, 640, 1, false);
+    Check(centre > edge * 2, "CD drive: CAV reads the edge 2.5 times as fast as the centre");
+}
+
+// A silent voice given a new start address reads it as its NAX until its key-on (989snd's PCM stream asks the
+// position before its tick keys the voice on); a sounding voice's NAX is where it plays, the new SSA waiting.
+void SpuUnplayedSsaReadsAsNax() {
+    using ps2host::iop::Spu2;
+    Spu2 spu;
+    Spu2::u8 loop[32] = {0x00, 0x06};
+    loop[17] = 0x03;                                // two blocks, the second looping to the first
+    spu.Write(0x5000, loop, 32);
+    spu.SetParam(0x0200, 0x1000);                   // pitch: 48 kHz
+    spu.SetAddr(0x2000, 0x5000);
+    Check(spu.GetAddr(0x2240) == 0x5000, "SPU2: a silent voice's new SSA reads as its NAX");
+    spu.SetParam(0x0300, 0x000F);
+    spu.SetParam(0x0400, 0x1FC0);
+    spu.SetSwitch(0x1500, 1);                       // key on
+    spu.Advance(1000, [](Spu2::u32) {});
+    spu.Advance(1500, [](Spu2::u32) {});            // 24 samples: in the first block still
+    spu.SetAddr(0x2000, 0x7000);
+    Check(spu.GetAddr(0x2240) == 0x5000 && spu.GetAddr(0x2000) == 0x7000,
+          "SPU2: a sounding voice's NAX stays where it plays, its new SSA waiting");
+}
+
 // The reverb runs at 24 kHz, its input and output resampled by the hardware's
 // half-band FIR: a 1.5 kHz tone through it, its 24 kHz image (22.5 kHz) below
 // -40 dB of the tone. A step's output held for two samples left it at -20 dB.
@@ -3202,6 +5043,7 @@ void SpuInputInterruptsAtEachHalf() {
     spu.Advance(1000, [](Spu2::u32) {}, half);
     spu.Advance(1000 + 30000, [](Spu2::u32) {}, half);  // 30 ms: 1,440 samples due
     Check(played == 512 && halves.size() == 1 && halves[0] == 1, "SPU2: the input stops at its second half");
+    Check(spu.InputBlock(1) == 2, "SPU2: the input's block playing (sceSdBlockTransStatus's address)");
     Check(spu.PlayedUs() < 1000 + 30000, "SPU2: an input's stop leaves the rest owed");
     spu.Advance(1000 + 30000, [](Spu2::u32) {}, half);
     spu.Advance(1000 + 30000, [](Spu2::u32) {}, half);
@@ -3421,6 +5263,154 @@ void SpuDecodesAdpcmAndPlaysAVoice() {
     Check(wet.SetEffectAttr(0, 10, 0, 0, 0, 0) == -1, "SPU2: no eleventh preset");
 }
 
+// The game's start (host.h SetMainRoutine / OnGameStart, A.6): the callbacks once, in order, before the main
+// routine's first run; then the original every time; never again on a second entry.
+std::vector<int> g_start_order;
+int g_main_ran = 0;
+void StartFirst() { g_start_order.push_back(1); }
+void StartSecond() { g_start_order.push_back(2); }
+void FakeMainRoutine(lifted::Context&) { g_start_order.push_back(g_main_ran == 0 ? 9 : 10); ++g_main_ran; }
+
+void GameStartRunsOnceBeforeTheMainRoutine() {
+    ps2host::OnGameStart(StartFirst);
+    ps2host::OnGameStart(StartSecond);
+    ps2host::SetMainRoutine(0x00680000u, FakeMainRoutine);
+    lifted::Context c{};
+    ps2host::Dispatch(c, 0x00680000u);
+    ps2host::Dispatch(c, 0x00680000u);
+    Check(g_start_order == std::vector<int>{1, 2, 9, 10} && g_main_ran == 2,
+          "game start: callbacks once, in order, before the main routine; the original on every entry");
+}
+
+// IOP poll sites (run.h AddIopPollSite, A.23): ZOE's form - the original first, then a slice while the status word
+// (v0 + 4) still has bit 31; God of War II's - a slice before the original while the gate allows; the originals
+// always run; a second registration of one address refused. (The tests run in virtual time: the slice is asked for
+// and counted, RunIopBetweenSteps gives none.)
+int g_status_calls = 0, g_loader_calls = 0;
+bool g_loader_gate = true;
+void StatusBlock(lifted::Context& c) {
+    ++g_status_calls;
+    c.r[2] = 0x00690000u;
+}
+void LoaderStep(lifted::Context&) { ++g_loader_calls; }
+bool LoaderGate() { return g_loader_gate; }
+
+void IopPollSitesSliceWhileTheAnswerIsOut() {
+    ps2host::Memory& m = ps2host::GuestMemory();
+    ps2host::IopPollSite status;
+    status.address = 0x00690100u;
+    status.original = StatusBlock;
+    status.status_offset = 4;
+    status.mask = 0x80000000u;
+    ps2host::IopPollSite loader;
+    loader.address = 0x00690200u;
+    loader.original = LoaderStep;
+    loader.gate = LoaderGate;
+    Check(ps2host::AddIopPollSite(status) && ps2host::AddIopPollSite(loader) && !ps2host::AddIopPollSite(status),
+          "IOP poll: two sites registered, the same address twice refused");
+    lifted::Context c{};
+    m.Write(0x00690004u, 0x80000001u, 4);                       // a command out: bit 31
+    ps2host::Dispatch(c, 0x00690100u);
+    ps2host::Dispatch(c, 0x00690100u);
+    m.Write(0x00690004u, 0x00000001u, 4);                       // answered
+    ps2host::Dispatch(c, 0x00690100u);
+    Check(g_status_calls == 3 && ps2host::IopPollSlices(0x00690100u) == 2,
+          "IOP poll: a slice after the status call while bit 31 is set, none once answered; the original each time");
+    ps2host::Dispatch(c, 0x00690200u);
+    g_loader_gate = false;
+    ps2host::Dispatch(c, 0x00690200u);
+    Check(g_loader_calls == 2 && ps2host::IopPollSlices(0x00690200u) == 1 && ps2host::IopPollSlices(0x00690300u) == 0,
+          "IOP poll: a slice before the loader's step while the gate allows; the original each time");
+}
+
+// Guest calls from lifted call sites (lifted.h, PS2RT_HOST_CALLS, P 2026-12-15): a call site's own line once
+// Dispatch filled it; the guest call stack as before - the callee sees its callers, deeper than any first
+// allocation, empty again afterwards; an override registered after the lines are filled runs at every call; an
+// exception leaves the report the stack where it was thrown and the stack at the depth of the Dispatch that
+// caught it; PS2HOST_CALL_FAST=0's way (SetCallFast(false)) runs the same and counts every call.
+int g_leaf_ran = 0, g_leaf2_ran = 0;
+std::vector<u32> g_leaf_saw;
+std::size_t g_deepest = 0;
+void CallLeaf(lifted::Context&) {
+    ++g_leaf_ran;
+    g_leaf_saw = ps2host::CurrentCalls();
+}
+void CallLeaf2(lifted::Context&) {
+    ++g_leaf2_ran;
+    g_leaf_saw = ps2host::CurrentCalls();
+}
+void CallOuter(lifted::Context& c) {
+    lifted::Call(c, 0x00700100u, 0x00700008u);
+    lifted::Call(c, 0x00700100u, 0x00700010u);
+}
+void CallDeep(lifted::Context& c) {
+    if (c.r[4] == 0) {
+        g_deepest = ps2host::CurrentCalls().size();
+        return;
+    }
+    --c.r[4];
+    lifted::Call(c, 0x00700200u, 0x00700208u);
+}
+void CallThrows(lifted::Context&) { throw lifted::Abort{0x00700300u, 1}; }
+void CallIntoThrow(lifted::Context& c) {
+    lifted::Call(c, 0x00700200u, 0x00700408u);       // (r4 = 2: two deep, then back)
+    lifted::Call(c, 0x00700300u, 0x00700410u);
+}
+
+void GuestCallsTakeTheCallSitesLines() {
+    static const ps2host::FunctionEntry table[] = {{0x00700000u, CallOuter, "outer", 16u},
+                                                   {0x00700100u, CallLeaf, "leaf", 16u},
+                                                   {0x00700200u, CallDeep, "deep", 16u},
+                                                   {0x00700300u, CallThrows, "throws", 16u},
+                                                   {0x00700400u, CallIntoThrow, "into throw", 16u}};
+    ps2host::RegisterFunctions(table, 5);
+    ps2host::SetCallFast(true);
+    lifted::Context c{};
+    const std::size_t outside = ps2host::CurrentCalls().size();
+    ps2host::Dispatch(c, 0x00700000u);
+    const lifted::CallLine& line = lifted::call_lines[lifted::CallLineOf(0x00700100u)];
+    Check(g_leaf_ran == 2 && line.key == lifted::CallKey(0x00700100u) && line.function == CallLeaf,
+          "calls: the second call from a call site takes the line its first filled");
+    Check(g_leaf_saw.size() == outside + 2 && g_leaf_saw[outside] == 0x00700000u &&
+              g_leaf_saw[outside + 1] == 0x00700100u && c.r[31] == 0x00700010u,
+          "calls: the callee sees its callers on the guest call stack; ra as the jal set it");
+    Check(ps2host::CurrentCalls().size() == outside, "calls: the stack as it was after the calls");
+
+    ps2host::Override(0x00700100u, CallLeaf2, "leaf, overridden late");
+    ps2host::Dispatch(c, 0x00700000u);
+    Check(g_leaf_ran == 2 && g_leaf2_ran == 2, "calls: an override registered after the line was filled runs");
+
+    c.r[4] = 5000;                                   // far beyond a stack's first room
+    ps2host::Dispatch(c, 0x00700200u);
+    Check(g_deepest == outside + 5001 && ps2host::CurrentCalls().size() == outside,
+          "calls: 5001 nested calls on the stack, every one; none left after");
+
+    ps2host::RunStats().stopped_in.clear();
+    c.r[4] = 2;
+    bool thrown = false;
+    try {
+        ps2host::Dispatch(c, 0x00700400u);
+    } catch (const lifted::Abort&) {
+        thrown = true;
+    }
+    const std::vector<u32>& stopped = ps2host::RunStats().stopped_in;
+    Check(thrown && stopped.size() == outside + 2 && stopped[outside] == 0x00700400u &&
+              stopped[outside + 1] == 0x00700300u && ps2host::CurrentCalls().size() == outside,
+          "calls: a run stopped in a callee - the report's stack where it was thrown, the stack put back");
+    ps2host::RunStats().stopped_in.clear();
+
+    ps2host::SetCallFast(false);
+    const u64 counted = ps2host::RunStats().calls[0x00700100u];
+    ps2host::Dispatch(c, 0x00700000u);
+    ps2host::Dispatch(c, 0x00700000u);
+    const bool unfilled = line.key == 0;
+    ps2host::SetCallFast(true);                      // (the counted lines' counts into RunStats)
+    Check(g_leaf2_ran == 6 && unfilled && ps2host::RunStats().calls[0x00700100u] == counted + 4 &&
+              g_leaf_saw.size() == outside + 2,
+          "calls: PS2HOST_CALL_FAST=0's way - the same calls and stack, every call counted, no line filled");
+    ps2host::RegisterFunctions(nullptr, 0);
+}
+
 // Two overlays loaded at the same address: a call runs the function of the one
 // whose code is in memory, and FlushCache makes a call look again.
 int g_overlay_ran = 0;
@@ -3486,6 +5476,10 @@ void RelocatablesRunWhereverLoaded() {
     load(0x00A61B40u, a_code);
     ps2host::Dispatch(c, 0x00A61B40u);
     Check(g_overlay_ran == 1, "relocatables: other code loaded and flushed at the same address: its own runs");
+    // The same from a lifted call site (its own line, lifted.h): b loaded and flushed over a's line - b runs.
+    load(0x00A61B40u, b_code);
+    lifted::Call(c, 0x00A61B40u, 0x00100008u);
+    Check(g_overlay_ran == 2, "relocatables: a call site's line follows a FlushCache (other code there runs)");
     m.Write(0x00A61B40u + 16, 0u, 1);
     ps2host::CodeChanged();
     bool refused = false;
@@ -3629,6 +5623,9 @@ void EeFpuInlineMatchesOutOfLine() {
 }
 
 int main() {
+    // Unbuffered: port.py and the build scripts send stdout to a file, and a test that aborts (0xC0000409) lost every
+    // FAIL line still in the buffer - only stderr was left (P1's sdk-bindings test, 2026-12-14).
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     // The tests check the host as it ships: diagnosis switches a run's environment may carry (port.py runs them in
     // it) are cleared first - PS2HOST_SPU_NO_MIX made twelve SPU2 tests fail (P1's A/B, 2026-12-02).
     for (const char* name : {"PS2HOST_SPU_NO_MIX", "PS2HOST_SPU_NO_REVERB", "PS2HOST_SPU_LOG", "PS2HOST_SPU_STATS",
@@ -3639,21 +5636,47 @@ int main() {
         unsetenv(name);
 #endif
     }
+    // The CLIP latency the corpus was built with (CMake PS2HOST_TEST_VU_CLIP_LATENCY; 4 unless a build sets it).
+    ps2host::SetVuClipLatency(PS2HOST_TEST_VU_CLIP_LATENCY);
     SettingsReadPastAByteOrderMark();
     EeFpuInlineMatchesOutOfLine();
     GsAntialiasesTriangleEdges();
     GuestBlankRateIsTheSettings();
+    LogicRateGivesBothGodOfWarPortsTheirValues();
+    FramePacingKeepsBothGodOfWarPortsWaitsAndClocks();
+    SdkBindingsGiveBothGodOfWarPortsTheirOverrides();
+    MenuDrawGivesBothPortsTheirPrimitives();
+    MenuExitRowKeepsBothPortsTitleMenus();
+    WidePictureGivesBothPortsTheirNumbers();
+    SceneStateAnswersBothPortsQuestions();
+    GameTimeGivesBothPortsTheirCheck();
+    SmContainerReadsBothGodOfWarTables();
+    GuestWordsAreSetForOneCallOnly();
+    LogQueueWritesEveryLineFromManyThreads();
+    CallGuestKeepsRegistersNotTheRunState();
+    GuestTypesReadWhatTheGameStores();
+    LegacyTextBecomesUtf8();
+    VulkanFloorRuleNamesWhatIsMissing();
+    DiagnosisSwitchesReadOnePlace();
+    FlpWalksGodOfWarsMovieForm();
     VuClampLanesKeepsTheSign();
     SurroundDecodesEachSourceToItsSpeaker();
     ClutLoadReadsOnlyItsBlocks();
     RecompOptionsPagesNavigate();
     ChdReadsAsTheImage();
+    GuestCallsTakeTheCallSitesLines();
     OverlaysRunWhatIsLoaded();
+    GameStartRunsOnceBeforeTheMainRoutine();
+    IopPollSitesSliceWhileTheAnswerIsOut();
     RelocatablesRunWhereverLoaded();
     MirrorsReachTheSameRam();
     LoadsExtendAsTheEeDoes();
     OutsideMemoryFaults();
     ScratchpadAndHooks();
+    LiftedAccessorsAsThePlainForms();
+#if PS2RT_HOST_FASTMEM
+    GuestWindowIsTheCheckedAccessors();
+#endif
     BiosIsReadOnly();
     Kseg1ReachesDeviceRegisters();
     DiscFindsFilesByPath();
@@ -3677,6 +5700,7 @@ int main() {
     ConsoleClockIsJapans();
     GsTakesRegisterPacketsInBlocks();
     TexturePackNamesAsPcsx2();
+    GsDrawVetoDropsAPortsDraws();
 #if PS2HOST_VULKAN
     GpuMemorySwizzlesAsTheGs();
     GpuScaledColourTransfersAsTheGs();
@@ -3691,6 +5715,9 @@ int main() {
     McservKeepsSaves();
     CdReadsDvdDualInfo();
     DiscFindsLayer1Files();
+    GsDirectTrianglesMatchTheBatch();
+    GsDirectBoxInIntegersIsTheFloatOne();
+    GpuAlphaFoldIsTheAlphaTest();
     GsReportsItsEvents();
     DbcmanAnswersTheDiscsVersion();
     VuLanesAreTheModel();
@@ -3700,13 +5727,18 @@ int main() {
     // On a thread of its own, as the EE's: the macro ops restore the mode their thread had at its first one
     // (ps2rt::OwnFpModes), and this thread's tests change it in between.
     std::thread(MacroChainIsItsOpsOneAtATime).join();
+    std::thread(MacroLanesUnderTheVuModeAreTheCleanOnes).join();
 #endif
     VuFastIsTheExactButFlags();
+    VuJumpsStraightOn();
+    Vif1MicroRunsAreTheWordsOneByOne();
     VuTimingIsVisible();
+    VuClipLatencyIsTheGames();
     VuFlagsOfAResultIntoVf0();
     VuMaxKeepsADenormal();
     VuEfuExactIsTheHardware();
     BindingsReadWriteAndMove();
+    MenuInputFollowsTheRules();
     VifV3WritesTheNextComponent();
     MmiLanesAreScalar();
     IpuDecodesAndRetriesCleanly();
@@ -3718,6 +5750,8 @@ int main() {
     SpuInputInterruptsAtEachHalf();
     SpuReverbHasNoImage();
     SpuInterpolatesAsTheHardware();
+    SpuUnplayedSsaReadsAsNax();
+    CdDriveTakesPcsx2sTime();
     SpuRoutesCore0ThroughCore1();
     SpuScalesSpeechVoices();
     std::printf(g_failures ? "host tests: %d failed\n" : "host tests: all passed\n", g_failures);

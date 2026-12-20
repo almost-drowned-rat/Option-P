@@ -105,10 +105,21 @@ def _remove(path: str) -> None:
             time.sleep(0.5)
 
 
+# A test build's functions of more lines than this compile without optimisation (#pragma optimize): MSVC's
+# optimizer spends up to an hour on one of them - God of War's 0x00109518 (1,016 lines) 373 s plain, 3,301 s
+# structured; 0x00162F30 925 / 3,527 s - when it inlines the memory accessors into it (/Ob0: 8.8 s for the whole
+# file against 341 s; per-function inline pragmas and [[msvc::noinline_calls]] reach none of it; optimize("", off):
+# 51 s - P 2026-12-14, tools/private/lift_speed). Every slow one measured had >= 434 lines. Only the test builds:
+# the text and so every verdict's key are the same, and the game's own build (write_chunks for src/lifted) keeps
+# them optimised. PS2_LIFT_COLD_LINES: another bound, 0 = off.
+COLD_LINES = int(os.environ.get("PS2_LIFT_COLD_LINES", "450") or "0")
+
+
 def write_chunks(lifted: dict, directory: str, prefix: str, unverified=None,
-                 names=None) -> list:
+                 names=None, cold_lines: int = 0) -> list:
     """Write functions in files of CHUNK. A function in `unverified` is preceded by
-    why it could not be checked; a named one by its name."""
+    why it could not be checked; a named one by its name. With `cold_lines`, a function
+    of more lines is compiled without optimisation (a test build's: COLD_LINES)."""
     unverified, names = unverified or {}, names or {}
     os.makedirs(directory, exist_ok=True)
     for stale in os.listdir(directory):
@@ -129,18 +140,30 @@ def write_chunks(lifted: dict, directory: str, prefix: str, unverified=None,
                     handle.write("/* %s (%s) */\n" % names[address])
                 if address in unverified:
                     handle.write("/* NOT VERIFIED: %s */\n" % unverified[address])
-                handle.write(_annotated(lifted[address], names))
+                text = _annotated(lifted[address], names)
+                cold = cold_lines > 0 and text.count("\n") > cold_lines
+                if cold:
+                    handle.write('#pragma optimize("", off)\n')
+                handle.write(text)
                 handle.write("\n")
+                if cold:
+                    handle.write('#pragma optimize("", on)\n')
         paths.append(path)
     return paths
+
+
+# The check DLL's compilers at once (/MP): 6 - the maintainer 2026-12-14 ("das sollte nur die 8 ersetzen die
+# laufen": it was a fixed 8, 400-750 MB each, P2 on GoW 1), independent of --jobs (still 4, the house rule).
+# PS2_LIFT_COMPILE_JOBS overrides it; liftcheck falls back to 2 on resource errors.
+COMPILE_JOBS = max(1, int(os.environ.get("PS2_LIFT_COMPILE_JOBS", "6") or "6"))
 
 
 def build(lifted: dict, work: str):
     """Compile, dropping any function the compiler rejects; returns (dll, lifted)."""
     for _attempt in range(8):
-        paths = write_chunks(lifted, work, "lift")
+        paths = write_chunks(lifted, work, "lift", cold_lines=COLD_LINES)
         try:
-            return liftcheck.build(paths, work), lifted
+            return liftcheck.build(paths, work, COMPILE_JOBS), lifted
         except cppcheck.CompileError as exc:
             broken = set()
             for line in str(exc).splitlines():
@@ -172,14 +195,23 @@ def _functions_at(path: str, line_number: int) -> set:
 NO_COMPILE = "does not compile"
 
 
+def analysis_record(function: dict) -> str:
+    """What verification takes from a function's analysis record (liftverify: where it is called, which ranges are
+    its own): part of its verdict's key (verdicts.py), so an analysis change re-verifies only the functions it moved."""
+    import json
+    return json.dumps([function["addr"], function["end"], [list(c) for c in function.get("chunks", ())]])
+
+
 def verify_texts(texts: dict, work: str, game, seeds, jobs, cache, abi=False,
                  machine=None, functions=None) -> dict:
     """{address: outcome} for every C++ text; remembered verdicts (verdicts.py)
     are reused, and only the rest are built and run. A text that does not
     compile has the outcome NO_COMPILE."""
     outcomes, missing = {}, {}
+    context = {address: analysis_record(functions[address]) if functions and address in functions else None
+               for address in texts}
     for address, text in texts.items():
-        outcome = cache.get(text, abi)
+        outcome = cache.get(text, abi, context[address])
         if outcome is None:
             missing[address] = text
         else:
@@ -205,7 +237,7 @@ def verify_texts(texts: dict, work: str, game, seeds, jobs, cache, abi=False,
             if address not in built:
                 fresh[address] = NO_COMPILE
         for address, outcome in fresh.items():
-            cache.put(missing[address], abi, outcome)
+            cache.put(missing[address], abi, outcome, context[address])
             outcomes[address] = outcome
         cache.save()
     print("  %d verdicts remembered, %d verified afresh"
@@ -262,6 +294,63 @@ def holds_immediate(func) -> bool:
     return any(low <= address < high for address in lift.immediates() for low, high in ranges)
 
 
+_STRUCTURE_WORKER = None
+
+
+def _structure_start(image, base, strings, sections, starts, immediates):
+    """A structuring worker: the lifter's state as the parent has it (lift.use_*), then structure_function as there."""
+    global _STRUCTURE_WORKER
+    lift.use_sections(sections)
+    lift.use_function_starts(starts)
+    lift.use_immediates(immediates)
+    _STRUCTURE_WORKER = (image, base, strings)
+
+
+def _structure_one(task):
+    from ps2decomp import structure
+
+    address, start, end, chunks, options = task
+    image, base, strings = _STRUCTURE_WORKER
+    try:
+        return address, structure.structure_function(image, base, start, end, strings=strings,
+                                                     chunks=chunks, **options)
+    except lift.Refused:
+        return address, None
+
+
+def structure_all(addresses, functions, image, base, strings, options, jobs) -> dict:
+    """{address: structured text} for every address that structures (lift.Refused: left out), in `addresses`' order.
+
+    structure_function is pure Python and one function at a time: GoW 1's full lift made its ~6,000 forms in one
+    process while the rest of the machine waited (2026-12-14, the maintainer: "warum ändern wir nicht das auf
+    single-core läuft"). Over `jobs` processes, each with the lifter's state as here: the same texts."""
+    from ps2decomp import structure
+
+    structured = {}
+    if jobs <= 1 or len(addresses) < 200:
+        for address in addresses:
+            func = functions[address]
+            try:
+                structured[address] = structure.structure_function(
+                    image, base, func["addr"], func["end"], strings=strings,
+                    chunks=func.get("chunks", ()), **options)
+            except lift.Refused:
+                pass
+        return structured
+    from concurrent.futures import ProcessPoolExecutor
+
+    immediates = [address for address, _k in sorted(lift._IMMEDIATES.items(), key=lambda item: item[1])]
+    tasks = [(address, functions[address]["addr"], functions[address]["end"],
+              tuple(functions[address].get("chunks", ())), options) for address in addresses]
+    with ProcessPoolExecutor(max_workers=jobs, initializer=_structure_start,
+                             initargs=(bytes(image), base, strings, list(lift._SECTIONS),
+                                       sorted(lift._FUNCTION_STARTS), immediates)) as pool:
+        for address, text in pool.map(_structure_one, tasks, chunksize=16):
+            if text is not None:
+                structured[address] = text
+    return structured
+
+
 def structure_verified(chosen, functions, image, base, game, seeds, jobs, strings=None,
                        cache=None, machine=None) -> dict:
     """Swap in the structured form of every function whose structured form verifies too.
@@ -283,22 +372,19 @@ def structure_verified(chosen, functions, image, base, game, seeds, jobs, string
              ("with saves elided", dict(elide=True), False),
              ("with saves kept", dict(elide=False), False))
     for label, options, abi in forms:
-        structured = {}
-        for address in remaining:
-            func = functions[address]
-            try:
-                structured[address] = structure.structure_function(
-                    image, base, func["addr"], func["end"], strings=strings,
-                    chunks=func.get("chunks", ()), **options)
-            except lift.Refused:
-                pass
+        form_started = time.time()
+        structured = structure_all(remaining, functions, image, base, strings, options, jobs)
         if not structured:
             break
         work = game.path(os.path.join(game.build, "structure_" + label.split()[-1]))
+        made = time.time()
         outcomes = verify_texts(structured, work, game, seeds, jobs, cache, abi,
                                 machine, functions)
+        verified_at = time.time()
         passed = [a for a, outcome in outcomes.items() if outcome == "verified"]
         passed = equivalent_to_plain(passed, structured, chosen, abi, cache, work + "_equivalence")
+        print("  structured %s: forms made %.0fs (%d processes), verified %.0fs, equivalence %.0fs"
+              % (label, made - form_started, max(1, jobs), verified_at - made, time.time() - verified_at))
         for address in passed:
             result[address] = structured[address]
         remaining = [a for a in structured if a not in passed]
@@ -309,7 +395,7 @@ def structure_verified(chosen, functions, image, base, game, seeds, jobs, string
     return result
 
 
-def structure_unverified(plain, functions, image, base, game, strings, cache) -> dict:
+def structure_unverified(plain, functions, image, base, game, strings, cache, jobs=1) -> dict:
     """Structured forms of the functions the interpreter could not check.
 
     Their plain lifted form is a statement per instruction, the translation
@@ -327,15 +413,7 @@ def structure_unverified(plain, functions, image, base, game, strings, cache) ->
              ("with saves elided", dict(elide=True), False),
              ("with saves kept", dict(elide=False), False))
     for label, options, abi in forms:
-        structured = {}
-        for address in remaining:
-            func = functions[address]
-            try:
-                structured[address] = structure.structure_function(
-                    image, base, func["addr"], func["end"], strings=strings,
-                    chunks=func.get("chunks", ()), **options)
-            except lift.Refused:
-                pass
+        structured = structure_all(remaining, functions, image, base, strings, options, jobs)
         if not structured:
             break
         work = game.path(os.path.join(game.build, "unverified_" + label.split()[-1]))
@@ -530,12 +608,12 @@ def main(argv=None) -> int:
         print("  %5d  %s" % (count, reason))
 
     # A verdict holds while the function's text and everything it is tested
-    # against stay the same: the image, its analysis and the test memory's seeds
-    # are part of that, with the code (verdicts.fingerprint).
-    with open(game.database_path, "rb") as handle:
-        analysis = handle.read()
+    # against stay the same: the image and the test memory's seeds are part of
+    # that, with the code (verdicts.fingerprint); the function's own analysis
+    # record is in its key (analysis_record) - the analysis as a whole is not
+    # (the maintainer's OK 2026-12-14, verdicts.py).
     environment = verdicts.fingerprint(os.path.dirname(os.path.dirname(HERE)),
-                                       (bytes(image), analysis, sorted(seeds)))
+                                       (bytes(image), sorted(seeds)))
     cache = verdicts.Verdicts(game.path(os.path.join(game.build, "verdicts.json")),
                               environment, use=not args.no_cache)
     subset = bool(args.only or args.limit)
@@ -560,6 +638,7 @@ def main(argv=None) -> int:
               "verifying everything afresh now. Review the change's text-only classification "
               "(verdicts.TEXT_ONLY / PARTLY_TEXT_ONLY)."
               % (len(cache.mismatches), cache.sample_count, cache.mismatches[0][1], cache.mismatches[0][2]))
+        safeguards.log_mismatches(cache.mismatches)
         trigger = "sample mismatch (%d of %d)" % (len(cache.mismatches), cache.sample_count)
         safeguards.force_full(trigger)
         kind = "full"
@@ -602,7 +681,7 @@ def main(argv=None) -> int:
         chosen[address] = lifted[address]
     if args.structure and unverified:
         chosen.update(structure_unverified({a: lifted[a] for a in unverified}, by_address, image,
-                                           section.addr, game, strings, cache))
+                                           section.addr, game, strings, cache, args.jobs))
     from ps2decomp import naming
     names = naming.load(game.path(os.path.join(os.path.dirname(game.status), "names.csv")))
     if args.emit:
@@ -615,6 +694,7 @@ def main(argv=None) -> int:
     if cache.mismatches and not args.no_safeguards and kind != "full":
         # A mismatch in a later stage (structuring): the next run of this version is full.
         safeguards.force_full("sample mismatch in a later stage (%d)" % len(cache.mismatches))
+        safeguards.log_mismatches(cache.mismatches)
         print("SAFEGUARD: %d sampled verdicts of a later stage differ - the next run is a full run"
               % len(cache.mismatches))
     sampled_mismatches = len(cache.mismatches)

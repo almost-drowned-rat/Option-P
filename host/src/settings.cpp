@@ -4,6 +4,7 @@
  * blank lines) is left out when the file is written again.
  */
 
+#include "ps2host/conformance.h"
 #include "ps2host/settings.h"
 
 #include <atomic>
@@ -77,6 +78,7 @@ std::string Setting(const std::string& key, const std::string& fallback) {
 }
 
 void SetSettingDefault(const std::string& key, const std::string& value) {
+    conformance::Declare("default " + key, value);
     std::lock_guard<std::mutex> hold(g_lock);
     g_defaults[key] = value;
     g_generation.fetch_add(1, std::memory_order_release);

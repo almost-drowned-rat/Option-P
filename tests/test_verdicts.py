@@ -33,6 +33,18 @@ class TestVerdicts(unittest.TestCase):
         self.assertIsNone(again.get("void F() {}", True))
         self.assertIsNone(verdicts.Verdicts(self.path, "other").get("void F() {}", False))
 
+    def test_another_analysis_record_is_not(self):
+        # The function's own record (start, end, chunks) is part of the key: an
+        # analysis change that moves it re-verifies it; others keep their verdicts.
+        cache = verdicts.Verdicts(self.path, "env")
+        cache.put("void F() {}", False, "verified", "[4096, 4104, []]")
+        cache.save()
+        again = verdicts.Verdicts(self.path, "env")
+        self.assertEqual(again.get("void F() {}", False, "[4096, 4104, []]"), "verified")
+        self.assertIsNone(again.get("void F() {}", False, "[4096, 4112, []]"))
+        self.assertIsNone(again.get("void F() {}", False, "[4096, 4104, [[8192, 8200]]]"))
+        self.assertIsNone(again.get("void F() {}", False))
+
     def test_no_cache_ignores_but_still_records(self):
         cache = verdicts.Verdicts(self.path, "env")
         cache.put("t", False, "verified")
@@ -65,7 +77,7 @@ class TestVerdicts(unittest.TestCase):
 
     def test_the_symbolic_deriver_is_not_part_of_the_environment(self):
         # Lift verification never runs it; a change to it must not cost a cold run.
-        package = os.path.join(REPOSITORY, "engine", "ps2decomp")
+        package = os.path.dirname(os.path.abspath(verdicts.__file__))      # the toolkit's own, or engine/'s
         names = verdicts.modules(package)
         self.assertIn("liftverify.py", names)
         self.assertIn("testplan.py", names)

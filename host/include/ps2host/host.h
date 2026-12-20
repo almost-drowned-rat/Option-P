@@ -85,6 +85,16 @@ void Override(u32 address, GuestFunction function, const char* name);
    different code there, and while another one is in, its own translation
    runs. The original stays callable as overlay_<name>::F_<ADDRESS>(c). */
 void OverrideInOverlay(const char* overlay, u32 address, GuestFunction function, const char* name);
+/* The game's start, for work that needs the settings read and the executable's start-up done (A.6): overrides
+   register before the settings are read, so a port's start-up choice made there sees only defaults (the lesson
+   "Settings not read yet when the overrides register"). Both God of War ports hooked their main routine - the first
+   call the entry makes after the SDK's start-up (God of War II 0x146388, God of War 0x138D48) - for the logic rate.
+   SetMainRoutine(address) installs that hook once: on the first entry it runs every OnGameStart callback in the
+   order registered, then the game's own main routine - `original`, or the translated function at `address` when
+   null. A port that overrides the main routine itself replaces this hook (use one or the other). Callbacks with no
+   main routine set are reported when the guest starts. */
+void SetMainRoutine(u32 address, GuestFunction original = nullptr);
+void OnGameStart(void (*callback)());
 /* A loop the game waits in until an interrupt ends it (a port's, from what
    it found the time going to): under --virtual-time, when its slice runs out
    the clock goes straight to the next event - vertical blank, timer, alarm -
@@ -126,6 +136,9 @@ void SetGuestFaultHook(GuestFaultHook hook);
 
 /* The name of the function at `address`, or null. */
 const char* FunctionName(u32 address);
+/* The executable's translated function at `address` (the table's, not an override): null when none. For a hook
+   that runs the game's own function without naming its F_<address>. */
+GuestFunction TranslatedFunction(u32 address);
 
 /* A host implementation of an IOP RPC server: given the procedure number and the
    data the EE sent, returns what the EE receives. Servers every game uses (file

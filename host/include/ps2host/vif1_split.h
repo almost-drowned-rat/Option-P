@@ -64,8 +64,13 @@ void UnpackPlain(Vu& vu, const Vif1PlainUnpack& p, const std::uint32_t* words, s
 void Vif1Forward(std::function<void()> command);
 /* Stage 1: VU1 started at `pc` (`resume`: where its last program ended - MSCNT) with TOP / ITOP as given. */
 void Vif1ForwardStart(std::uint32_t pc, bool resume, std::uint32_t top, std::uint32_t itop);
-/* Stage 1: an MPG word for VU1's micro memory at byte `at`. */
+/* Stage 1: an MPG word for VU1's micro memory at byte `at`. (Words that follow one another reach stage 2 as one
+   record, when something else is forwarded or the command ends.) */
 void Vif1ForwardMicro(std::uint32_t at, std::uint32_t word);
+/* Stage 2: `count` words of an MPG upload into `vu`'s instruction memory from byte `at` (wrapping at its end),
+   as word by word: memory the same after, and the Vu told that it was written (MicroWritten) exactly where a
+   word changed it - an upload of what is there already leaves the compiled programs' checks alone. */
+void Vif1ApplyMicro(Vu& vu, std::uint32_t at, const std::uint32_t* words, std::uint32_t count);
 /* Stage 1: DIRECT's data handed to `sink` (VIF1's on_direct_block) on stage 2, the words copied. */
 void Vif1ForwardDirect(const std::function<void(const std::uint32_t*, std::uint32_t, std::uint32_t)>* sink,
                        const std::uint32_t* words, std::uint32_t count, std::uint32_t from);

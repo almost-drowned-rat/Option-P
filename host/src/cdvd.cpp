@@ -163,6 +163,17 @@ u64 ReadTimeNs(std::size_t bytes) {
 
 
 
+// PS2HOST_CD_LOG (as iop_libs.cpp's module reads): each EE read too, with the guest blank and the drive time it
+// is given - "[ee cdread] blank N lsn L sectors S ms T" (P 2026-12-20: what else the drive does at a cutscene's start).
+void LogEeRead(const char* kind, u32 lsn, u32 sectors, std::size_t bytes) {
+    static const bool log = std::getenv("PS2HOST_CD_LOG") != nullptr;
+    static unsigned logged = 0;
+    if (!log || logged >= 60000) return;
+    ++logged;
+    std::fprintf(stderr, "[ee cdread] blank %llu %s lsn %u sectors %u ms %.1f\n", (unsigned long long)GuestFrame(),
+                 kind, unsigned(lsn), unsigned(sectors), double(ReadTimeNs(bytes)) / 1e6);
+}
+
 std::vector<u8> NCommand(u32 procedure, const std::vector<u8>& data) {
     Memory& m = GuestMemory();
     switch (procedure) {
@@ -179,6 +190,7 @@ std::vector<u8> NCommand(u32 procedure, const std::vector<u8>& data) {
             Note("cd read " + std::to_string(lsn) + " " + std::to_string(buffer), text);
             if (!ok) return Word(0);
             m.WriteBytes(buffer, bytes.data(), bytes.size());
+            LogEeRead("ee", lsn, sectors, bytes.size());
             if (ends)
                 for (u32 k = 0; k < 16; ++k) m.Write(ends + k, 0, 1);
             DelayRpcReply(ReadTimeNs(bytes.size()));
@@ -200,6 +212,7 @@ std::vector<u8> NCommand(u32 procedure, const std::vector<u8>& data) {
             Note("cd read iop " + std::to_string(lsn), text);
             if (!ok) return Word(0);
             m.WriteBytes(kIopRamBase + buffer, bytes.data(), size);
+            LogEeRead("iopmem", lsn, sectors, size);
             DelayRpcReply(ReadTimeNs(size));
             return Word(1);
         }

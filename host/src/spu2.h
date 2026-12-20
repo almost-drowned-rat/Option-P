@@ -95,8 +95,9 @@ public:
     void GetEffectAttr(u32 core, u32* mode, s32* depth_left, s32* depth_right, u32* delay, u32* feedback) const;
 
     /* A core's sound-data input: `size` bytes of PCM at `data` (it stays
-       there, the source's memory), from its start; null stops it. */
-    void SetInput(u32 core, const u8* data, u32 size);
+       there, the source's memory), from `start` bytes in (SD_TRANS_WRITE_FROM's start address; 0 = its start);
+       null stops it. */
+    void SetInput(u32 core, const u8* data, u32 size, u32 start = 0);
 
     /* Data into (or out of) SPU RAM at a byte address, as a transfer would. */
     void Write(u32 address, const u8* data, u32 size);
@@ -114,6 +115,8 @@ public:
     u64 PlayedUs() const { return start_us_ + clock_ * 1000000 / 48000; }
     /* The half of its buffer a core's sound-data input is playing (0 or 1). */
     u32 InputHalf(u32 core) const;
+    /* The 0x400-byte block (256 stereo samples) of its buffer a core's sound-data input is playing. */
+    u32 InputBlock(u32 core) const;
     bool InputActive(u32 core) const { return cores_[core & 1].input != nullptr; }
 
     /* Where the mixed output goes: interleaved 16-bit stereo at 48 kHz. */
@@ -148,6 +151,7 @@ private:
         u32 adsr1 = 0, adsr2 = 0, voll = 0, volr = 0;
         Level left, right;              // VOLL, VOLR as they are now
         bool playing = false;           // sounding (a stopped voice still runs on)
+        bool ssa_unplayed = false;      // SSA written since the last key-on (GetAddr: a silent one's NAX reads it)
         u32 counter = 0;                // 4.12 fixed point: samples into the block
         bool speech = false;            // its block is tagged speech (TagSpeech): SetSpeechGain's gain on it
         s32 limit_peak = 0;             // SPEECH's limiter: the gained signal's peak, held and let go (spu2.cpp)

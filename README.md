@@ -1,4 +1,4 @@
-# ps2recomp-option-p
+# Option-P
 
 A toolchain and runtime for turning PlayStation 2 games into **native PC
 ports**: the game's program translated into C++ whose behaviour is checked
@@ -9,8 +9,9 @@ higher resolutions, widescreen, frame pacing, settings, rumble.
 
 ## How it came about
 
-ps2recomp-option-p is my fork of [ps2-port-engine](https://github.com/danielgomesvieira2000/ps2-port-engine)
-(built on *Burnout 3: Takedown*). It began as "option P": before writing any
+Option-P started as my fork of [ps2-port-engine](https://github.com/danielgomesvieira2000/ps2-port-engine)
+(built on *Burnout 3: Takedown*) and was called ps2recomp-option-p until December 2026; it has moved far
+enough from that base to carry a name of its own. It began as "option P": before writing any
 code I read through the PS2 recompilation, decompilation and port projects
 I could find (`docs/option_p/01_survey.md`) to see where they spend their
 time. The finding was the same everywhere - the PS2's vector units, its GS
@@ -49,7 +50,7 @@ its own port code and its test runs, in a repository of its own.
 ## How the pieces fit
 
 ```
-ps2recomp-option-p/         this repository (GPL-3.0-or-later; its ps2-port-engine
+Option-P/                   this repository (GPL-3.0-or-later; its ps2-port-engine
                             parts MIT, CREDITS.md)
   ps2decomp/                the library: ELF/ISO readers, R5900 and VU
                             disassemblers, analysis, the interpreter, symbolic
@@ -95,7 +96,7 @@ Code finds the skills in `engine/.claude/skills`.
 ## Starting a port of a new game
 
 1. A repository for it, with this one as its engine:
-   `git submodule add <the ps2recomp-option-p repository> engine`
+   `git submodule add <the Option-P repository> engine`
 2. The game's directory, from `templates/`:
    `python engine/tools/port.py init <game> --iso "<your disc image>" --title "<Its Title>"`
    writes `games/<game>/` (game.json with the executable read from the
@@ -109,7 +110,8 @@ Code finds the skills in `engine/.claude/skills`.
    python engine/tools/analyze.py   --game games/<game>
    python engine/tools/signatures.py --game games/<game> name
    python engine/tools/derive.py    --game games/<game> --emit --csv
-   python engine/tools/lift.py      --game games/<game> --structure --emit --csv
+   python engine/tools/preflight.py --game games/<game>      # known analysis errors, before a lift
+   python engine/tools/lift.py      --game games/<game> --emit --csv   # plain: ~50 min; --structure at night
    python engine/tools/port.py      --game games/<game>      # build and run natively
    ```
 
@@ -162,6 +164,6 @@ binaries, nothing extracted from a disc. Reverse engineering for
 interoperability and preservation is protected in many jurisdictions; the
 ports made with it redistribute no game assets and need the player's own disc.
 
-ps2recomp-option-p is licensed under the GNU General Public License v3.0 or
+Option-P is licensed under the GNU General Public License v3.0 or
 later ([LICENSE](LICENSE)); the parts that come from ps2-port-engine keep its
 MIT licence (`CREDITS.md`, `LICENSES/`).

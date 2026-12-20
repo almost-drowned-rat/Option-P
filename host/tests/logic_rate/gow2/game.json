@@ -1,0 +1,198 @@
+{
+  "name": "God of War II (SCES_542.06): its port tables of 2026-12-14",
+  "executable": "SCES_542.06",
+  "immediates": [
+    "0x00186CC4",
+    "0x00189F6C",
+    "0x0012B9C4",
+    "0x0018A030",
+    "0x001A0D50",
+    "0x001B8C00",
+    "0x001BE850",
+    "0x001BEA20",
+    "0x001BF87C",
+    "0x001F68D0",
+    "0x001F7CB8",
+    "0x001F92D0",
+    "0x001FB214",
+    "0x0021B084",
+    "0x00227E28",
+    "0x00228720",
+    "0x002388C0",
+    "0x0023ED80",
+    "0x00242BC0",
+    "0x00243120",
+    "0x0024430C",
+    "0x0024DA20",
+    "0x00189FD8",
+    "0x00189FDC",
+    "0x00102860",
+    "0x00102864",
+    "0x001B8C14",
+    "0x001F68E0"
+  ],
+  "logic_rate": {
+    "sites": [
+      {
+        "at": "0x00186CC4",
+        "site": "rate_int",
+        "what": "addiu 50"
+      },
+      {
+        "at": "0x00189F6C",
+        "site": "rate_int",
+        "what": "addiu 50"
+      },
+      {
+        "at": "0x0012B9C4",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x0018A030",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001A0D50",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001B8C00",
+        "site": "rate_hi",
+        "fraction": 0.11,
+        "what": "lui 50.11"
+      },
+      {
+        "at": "0x001BE850",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001BEA20",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001BF87C",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001F68D0",
+        "site": "rate_hi",
+        "fraction": 0.15,
+        "what": "lui 50.15"
+      },
+      {
+        "at": "0x001F7CB8",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001F92D0",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001FB214",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x0021B084",
+        "site": "keep",
+        "what": "lui 50.0 (the red souls: not a rate)"
+      },
+      {
+        "at": "0x00227E28",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x00228720",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x002388C0",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x0023ED80",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x00242BC0",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x00243120",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x0024430C",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x0024DA20",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x00189FD8",
+        "site": "timer0_hi",
+        "what": "lui 115.2"
+      },
+      {
+        "at": "0x00189FDC",
+        "site": "timer0_lo",
+        "what": "ori 115.2"
+      },
+      {
+        "at": "0x00102860",
+        "site": "recip_sq_hi",
+        "what": "lui 1/2500"
+      },
+      {
+        "at": "0x00102864",
+        "site": "recip_sq_lo",
+        "what": "ori 1/2500"
+      },
+      {
+        "at": "0x001B8C14",
+        "site": "values",
+        "at60": "keep",
+        "at120": "0x3852",
+        "what": "ori 0x70A4"
+      },
+      {
+        "at": "0x001F68E0",
+        "site": "values",
+        "at60": "keep",
+        "at120": "0x4CCD",
+        "what": "ori 0x999A"
+      }
+    ],
+    "words": [
+      {
+        "at": "0x002D7A48",
+        "word": "rate"
+      },
+      {
+        "at": "0x002D7A68",
+        "word": "recip"
+      },
+      {
+        "at": "0x002D7A6C",
+        "word": "recip"
+      }
+    ]
+  }
+}

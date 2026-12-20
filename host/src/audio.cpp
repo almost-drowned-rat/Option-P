@@ -25,6 +25,7 @@
  * PS2HOST_AUDIO_WAVEOUT=1: the wave device even where WASAPI would open.
  */
 
+#include "ps2host/conformance.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -36,6 +37,7 @@
 #include <thread>
 #include <vector>
 
+#include "ps2host/log_queue.h"
 #include "ps2host/music.h"
 #include "ps2host/run.h"
 #include "ps2host/surround.h"
@@ -82,7 +84,14 @@ struct Stats {
 struct Device {
     Ring ring;
     Stats stats;
-    unsigned target_frames = kRate * 45 / 1000;    // (grown after running dry for a hitch: kTargetStepMs)
+    // (grown after running dry for a hitch: kTargetStepMs) 25 ms on the desktop (P 2026-12-20, the maintainer's word
+    // via P2: the sound sooner after the picture; God of War I real time at 25: 0 dry, 0 skips, ring 15-31 ms; at
+    // 45 it held 31-51 ms). Android keeps 45 until it is measured on a phone.
+#ifdef __ANDROID__
+    unsigned target_frames = kRate * 45 / 1000;
+#else
+    unsigned target_frames = kRate * 25 / 1000;
+#endif
     bool mute = false;
     bool log = false;
     std::atomic<bool> open{false}, stop{false};
@@ -157,6 +166,7 @@ inline float Cubic(float a, float b, float c, float d, float t) {
     return b + 0.5f * t * (c - a + t * (2.0f * a - 5.0f * b + 4.0f * c - d + t * (3.0f * (b - c) + d - a)));
 }
 
+// hot-path: audio mixer (time-critical; the sound device waits on it)
 void Device::Render(float* out, unsigned frames) {
     if (!base_target) base_target = target_frames;
     unsigned long long available = ring.Filled();
@@ -179,8 +189,9 @@ void Device::Render(float* out, unsigned frames) {
                 static int told = 0;
                 if (told < 20) {
                     ++told;
-                    std::fprintf(stderr, "[audio] %u ms behind: skipped to %u ms\n", unsigned(window_low * 1000 / kRate),
-                                 target_frames * 1000 / kRate);
+                    // queued: the mixer's thread is time-critical, its device waits on it (C.16 hot-path lint)
+                    LogQueued("[audio] %u ms behind: skipped to %u ms", unsigned(window_low * 1000 / kRate),
+                              unsigned(target_frames * 1000 / kRate));
                 }
             }
             window_low = ~0ull;
@@ -304,6 +315,7 @@ std::atomic<bool (*)()> g_surround{nullptr};
    (surround.h), its stereo on the front pair otherwise - crossfaded over kSwitchFrames as the game's mode changes.
    The decoder runs either way, so it is settled when the mode turns. */
 constexpr unsigned kSwitchFrames = 960;         // 20 ms
+// hot-path: audio mixer (5.1)
 void RenderSixInto(void* device, float* out, unsigned frames) {
     static std::vector<float> stereo, six;
     static surround::Decoder decoder;
@@ -328,7 +340,10 @@ void RenderSixInto(void* device, float* out, unsigned frames) {
 
 }  // namespace
 
-void SetSurroundSource(bool (*on)()) { g_surround.store(on, std::memory_order_release); }
+void SetSurroundSource(bool (*on)()) {
+    g_surround.store(on, std::memory_order_release);
+    conformance::Declare("surround source", on ? "yes" : "no");
+}
 
 void CloseAudio() { D().Close(); }
 

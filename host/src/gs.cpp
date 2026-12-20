@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -150,6 +151,7 @@ void Gs::Words(int path, const u32* words, u32 count, u32 from) {
         std::fwrite(&bytes, 4, 1, record_);
         std::fwrite(words, 4, count, record_);
     }
+    path_ = path;
     Path& p = paths_[path];
     for (u32 i = 0; i < count;) {
         if (p.pending_count == 0 && p.loops && p.format >= 2 && count - i >= 4) {     // IMAGE
@@ -217,6 +219,7 @@ void Gs::Words(int path, const u32* words, u32 count, u32 from) {
 }
 
 void Gs::Qword(int path, u64 low, u64 high) {
+    path_ = path;
     Path& p = paths_[path];
     if (!p.loops) {
         // A tag.
@@ -443,7 +446,7 @@ void Gs::PushVertex(u32 address, u64 value) {
 /* BulkVertices' conditions: draws batched (on_draw_batch, Draw's batch way, not shared vertices), no rasteriser,
    no trace, and PRIM a triangle list, strip or fan (the kicks BulkVertices does itself). */
 bool Gs::BulkReady() const {
-    if (!batch_draws || !on_draw_batch || rasterize || trace || Batching()) return false;
+    if (!batch_draws || !on_draw_batch || rasterize || trace || Batching() || draw_veto) return false;
     const u32 type = u32(Prim() & 7);
     return type >= 3 && type <= 5;
 }
@@ -463,8 +466,32 @@ u32 Gs::BulkVertices(Path& p, const u32* words, u32 count, u32 from) {
     const float oy = float(FieldMode() && !kHalfOffset ? Bits(c.xyoffset, 32, 16) & ~15u : Bits(c.xyoffset, 32, 16));
     const u64 tag_high = p.tag_high;
     const bool xyzf = ((tag_high >> (4 * (n - 1))) & 15) == 0x4;
+    // The tag's triangles straight to the second renderer where it takes them (DirectHooks; asked once a tag).
+    bool direct_on = DirectBegin(prim, &c);
+    bool direct_noted = false;
+    // (Step S4.) The queue's positions in sixteenths of a pixel beside it, for the triangle's box in integers
+    // (DirectHooks::triangle_box): what the vertices' floats are 16 times, exactly - also for those queued before.
+    bool use_box = direct_on && direct_int_box && direct.triangle_box;
+    const s32 oxi = s32(Bits(c.xyoffset, 0, 16));
+    const s32 oyi = s32(FieldMode() && !kHalfOffset ? Bits(c.xyoffset, 32, 16) & ~15u : Bits(c.xyoffset, 32, 16));
+    s32 ix[3] = {}, iy[3] = {};
+    for (u32 k = 0; use_box && k < queued_ && k < 3; ++k) {
+        const float x16 = queue_[k].x * 16.0f, y16 = queue_[k].y * 16.0f;
+        // (Any position the GS makes is a whole number of sixteenths within 16 bits; were one ever not, the floats.)
+        if (!(x16 >= -65536.0f && x16 <= 65536.0f && y16 >= -65536.0f && y16 <= 65536.0f)) {
+            use_box = false;
+            break;
+        }
+        ix[k] = s32(x16), iy[k] = s32(y16);
+        if (float(ix[k]) != x16 || float(iy[k]) != y16) use_box = false;
+    }
+    // The loops this call takes: a vertex's two successors are looked at only among them (skip_dead_vertices).
+    const u32 loops_here = std::min(p.loops, count / per);
+    const u32 adc_word = 4 * (n - 1) + 3;
+    const bool skip_dead = skip_dead_vertices;
+    u32 loop = 0;
     u32 used = 0;
-    while (p.loops && count - used >= per) {
+    for (; p.loops && count - used >= per; ++loop) {
         const u32* q = words + used;
         for (u32 r = 0; r + 1 < n; ++r) {
             const u32* w = q + 4 * r;
@@ -497,45 +524,146 @@ u32 Gs::BulkVertices(Path& p, const u32* words, u32 count, u32 from) {
         if (queued_ == 3) {                             // keep the newest two (PushVertex)
             queue_[0] = queue_[1];
             queue_[1] = queue_[2];
+            ix[0] = ix[1]; ix[1] = ix[2];
+            iy[0] = iy[1]; iy[1] = iy[2];
             queued_ = 2;
         }
-        Vertex& v = queue_[queued_];
-        v.x = (float(x[0] & 0xFFFF) - ox) / 16.0f;
-        v.y = (float(x[1] & 0xFFFF) - oy) / 16.0f;
-        if (xyzf) {
-            v.z = (x[2] >> 4) & 0xFFFFFF;
-            v.fog = u8(x[3] >> 4);
+        // A vertex no drawn triangle has as a corner (skip_dead_vertices): its kick and the next two vertices' all
+        // with ADC - a strip's triangles with it are those three, a list's and a fan's among them; a fan's first
+        // vertex stays a corner past them, so it is kept. Its place in the queue is taken, its values are not made.
+        const bool dead = skip_dead && adc && loop + 2 < loops_here && ((q[per + adc_word] >> 15) & 1) &&
+                          ((q[2 * per + adc_word] >> 15) & 1) && !(type == 5 && queued_ == 0);
+        if (dead) {
+            ++stats_dead_vertices;
         } else {
-            v.z = x[2];
-            v.fog = fog_;
+            Vertex& v = queue_[queued_];
+            v.x = (float(x[0] & 0xFFFF) - ox) / 16.0f;
+            v.y = (float(x[1] & 0xFFFF) - oy) / 16.0f;
+            ix[queued_] = s32(x[0] & 0xFFFF) - oxi;
+            iy[queued_] = s32(x[1] & 0xFFFF) - oyi;
+            if (xyzf) {
+                v.z = (x[2] >> 4) & 0xFFFFFF;
+                v.fog = u8(x[3] >> 4);
+            } else {
+                v.z = x[2];
+                v.fog = fog_;
+            }
+            v.r = u8(rgbaq_); v.g = u8(rgbaq_ >> 8); v.b = u8(rgbaq_ >> 16); v.a = u8(rgbaq_ >> 24);
+            v.q = AsFloat(u32(rgbaq_ >> 32));
+            v.s = AsFloat(u32(st_));
+            v.t = AsFloat(u32(st_ >> 32));
+            v.u = Bits(uv_, 0, 14);
+            v.v = Bits(uv_, 16, 14);
         }
-        v.r = u8(rgbaq_); v.g = u8(rgbaq_ >> 8); v.b = u8(rgbaq_ >> 16); v.a = u8(rgbaq_ >> 24);
-        v.q = AsFloat(u32(rgbaq_ >> 32));
-        v.s = AsFloat(u32(st_));
-        v.t = AsFloat(u32(st_ >> 32));
-        v.u = Bits(uv_, 0, 14);
-        v.v = Bits(uv_, 16, 14);
         ++queued_;
         // Kick (types 3-5 only: BulkReady), then Draw's batch way.
         if (queued_ == 3) {
             if (!adc) {
                 ++primitives_;
                 setup_stale_ = true;
-                BatchDraw(prim, &c);
+                if (direct_on) {
+                    // (As a batch's first draw: its context's FRAME may be the one shown - NoteDisplayDraw.)
+                    if (!direct_noted) NoteDisplayDraw(), direct_noted = true;
+                    bool took;
+                    if (use_box) {
+                        const s32 box[4] = {std::min(ix[0], std::min(ix[1], ix[2])), std::min(iy[0], std::min(iy[1], iy[2])),
+                                            std::max(ix[0], std::max(ix[1], ix[2])), std::max(iy[0], std::max(iy[1], iy[2]))};
+                        took = direct.triangle_box(queue_, box);
+                    } else {
+                        took = direct.triangle(queue_);
+                    }
+                    if (took) {
+                        ++stats_direct_triangles;
+                    } else {
+                        // Not this one: the hooks' owner done with the tag, this triangle and the tag's rest into
+                        // the batch (asked again at the next tag).
+                        direct.end();
+                        direct_on = false;
+                        ++stats_direct_refused;
+                        BatchDraw(prim, &c);
+                    }
+                } else {
+                    BatchDraw(prim, &c);
+                }
             }
             if (type == 3) {
                 queued_ = 0;
             } else if (type == 4) {
                 queue_[0] = queue_[1]; queue_[1] = queue_[2]; queued_ = 2;
+                ix[0] = ix[1]; ix[1] = ix[2];
+                iy[0] = iy[1]; iy[1] = iy[2];
             } else {
                 queue_[1] = queue_[2]; queued_ = 2;
+                ix[1] = ix[2];
+                iy[1] = iy[2];
             }
         }
         --p.loops;
         used += per;
     }
+    if (direct_on) direct.end();
     if (from != kNoSource) dma_source_ = from + 4 * (used - 1);
     return used;
+}
+
+bool Gs::EnvNotOff(const char* name) {
+    const char* e = std::getenv(name);
+    return !(e && *e == '0');
+}
+
+// (RawLean's expressions, gpu_bridge.cpp - the lean path's own; DirectBoxOfFixed is these in integers.)
+Gs::DirectBox Gs::DirectBoxOf(const Vertex* v, s32 width, s32 height, s32 left_i, s32 top_i, s32 right_i,
+                              s32 bottom_i) {
+    DirectBox out;
+    const float fw = float(width), fh = float(height);
+    const float left = float(left_i), top = float(top_i), right = float(right_i), bottom = float(bottom_i);
+    float lo_x = v[0].x, lo_y = v[0].y, hi_x = v[0].x, hi_y = v[0].y;
+    for (u32 k = 1; k < 3; ++k) {
+        lo_x = std::min(lo_x, v[k].x);
+        lo_y = std::min(lo_y, v[k].y);
+        hi_x = std::max(hi_x, v[k].x);
+        hi_y = std::max(hi_y, v[k].y);
+    }
+    if (std::floor(hi_x) < left || std::ceil(lo_x) > right || std::floor(hi_y) < top || std::ceil(lo_y) > bottom) {
+        out.outside = true;
+        return out;
+    }
+    out.x0 = u32(std::clamp(std::floor(std::min(fw, lo_x)), 0.0f, fw));
+    out.x1 = u32(std::clamp(std::ceil(std::max(0.0f, hi_x)), 0.0f, fw));
+    out.y0 = u32(std::clamp(std::floor(std::min(fh, lo_y)), 0.0f, fh));
+    out.y1 = u32(std::clamp(std::ceil(std::max(0.0f, hi_y)), 0.0f, fh));
+    return out;
+}
+
+/* DirectHooks' question for a tag (BulkVertices): asked with nothing left in the batch - its draws reach the hooks'
+   owner first, in order, as they would have at the next register change. A generation whose answer was kDirectNever,
+   or kDirectLater three tags in a row (a state the owner never takes: each question would hand the batch over a tag
+   at a time for nothing), is not asked again.
+   PS2HOST_GS_DIRECT=0: never asked (every triangle a DrawCall in the batch, as before 2026-12-15). */
+bool Gs::DirectBegin(u64 prim, const Context* context) {
+    static const bool direct_off = [] {
+        const char* e = std::getenv("PS2HOST_GS_DIRECT");
+        return e && *e == '0';
+    }();
+    if (direct_off || !direct.begin || !direct.triangle || !direct.end || generation_ == direct_never_generation_)
+        return false;
+    if (Batching()) return false;               // (PS2HOST_GS_SHARED_VERTICES=1: the batch's vertices are the queue's)
+    if (!batch_calls_.empty()) FlushDraws();
+    const int answer = direct.begin(prim, context, generation_);
+    if (answer == kDirectYes) {
+        direct_later_generation_ = 0;
+        direct_later_count_ = 0;
+        ++stats_direct_tags;
+        return true;
+    }
+    if (direct_later_generation_ != generation_) direct_later_generation_ = generation_, direct_later_count_ = 0;
+    if (answer == kDirectNever || ++direct_later_count_ >= 3) {
+        direct_never_generation_ = generation_;
+        ++stats_direct_never;
+    } else {
+        ++stats_direct_later;
+    }
+    return false;
 }
 
 /* WriteRegister's other registers (all but PRIM, RGBAQ, ST, UV and the vertices'). */

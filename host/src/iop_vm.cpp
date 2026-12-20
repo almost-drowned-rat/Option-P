@@ -108,7 +108,13 @@ std::uint64_t ModuleHash(const u8* data, std::size_t size) {
     return h;
 }
 
-void RegisterIopModule(const CompiledModule* module) { CompiledModules().push_back(module); }
+// A module compiled from game.json's "iop_modules" also runs when the game loads it (RunModule): listing it there
+// is the port's whole say (P2 2026-12-14, GoW 1: listed, compiled, never run - "modules loaded, 0 IOP instructions"
+// until the port called RunModule as well). A port's own RunModule for it changes nothing.
+void RegisterIopModule(const CompiledModule* module) {
+    CompiledModules().push_back(module);
+    if (module->name && *module->name) RunList().insert(Upper(module->name));
+}
 
 const CompiledModule* FindCompiled(const u8* data, std::size_t size) {
     std::uint64_t hash = 0;
@@ -228,6 +234,7 @@ bool Vm::Block(Context& c, Wait why, u32 object) {
     t->ready = false;
     t->wait = why;
     t->object = object;
+    t->woke_at_us = ~0ull;
     return true;
 }
 
@@ -461,6 +468,7 @@ void Run(u64 slice) {
             if (t.wait == Wait::Delay && now >= t.until_us) {
                 t.c.r[2] = 0;
                 vm.MakeReady(t);
+                t.woke_at_us = t.until_us;
             }
         for (auto it = vm.alarms.begin(); it != vm.alarms.end();) {
             if (now < it->second.due_us) { ++it; continue; }
@@ -488,7 +496,20 @@ void Run(u64 slice) {
             const u32 next = vm.Call(timer.handler, {timer.common});
             if (!next) { timer.running = false; continue; }
             timer.compare = next;
-            timer.due_us = std::max(timer.due_us + HardTimerPeriodUs(timer), now);
+            // Every due tick, each a period after the last one was due - not "a period from now": the IOP runs in
+            // bursts, and restarting from now dropped each overdue tick. God of War I's 989snd sound tick (timrman
+            // id 0x100, 240 Hz, with a 60-Hz one beside it) got ~120 a second, its sequences at half speed - the
+            // cliff scene's speech keyed on ~4.4 s after the scene's start instead of PCSX2's ~2.25 s (P2
+            // 2026-12-20, found and measured: 240 + 60 a second with this). Far behind (a stall: more than 4
+            // periods): back in step from now, no burst. PS2HOST_IOP_TIMER_DROP=1: the old way (an A/B).
+            static const bool drop = std::getenv("PS2HOST_IOP_TIMER_DROP") != nullptr;
+            const u64 period = HardTimerPeriodUs(timer);
+            if (drop) {
+                timer.due_us = std::max(timer.due_us + period, now);
+            } else {
+                timer.due_us += period;
+                if (timer.due_us + 4 * period < now) timer.due_us = now;
+            }
         }
         Thread* best = nullptr;
         for (auto& [id, t] : vm.threads)
@@ -749,6 +770,21 @@ void RpcCall(u32 server, u32 procedure, u32 size, u32 receive, u32 receive_size,
     std::snprintf(text, sizeof text, "IOP: RPC 0x%08X procedure %u (%u bytes in, %u out) served by a module",
                   unsigned(entry.sid), unsigned(procedure), unsigned(size), unsigned(receive_size));
     Note("iop rpc call " + std::to_string(entry.sid) + " " + std::to_string(procedure), text);
+    // PS2HOST_RPC_LOG=1: every EE call to a module's server, with the guest blank, the SPU2's output so far (the
+    // WAV's sample with --audio-wav) and the request's first words - when a game asked for a stream or a sound
+    // against when it is heard (P2 2026-12-20, God of War's cutscene sound ~150 ms ahead of PCSX2's).
+    static const bool rpc_log = std::getenv("PS2HOST_RPC_LOG") != nullptr;
+    if (rpc_log) {
+        std::string words;
+        for (u32 i = 0; i < size && i < 16; i += 4) {
+            char w[12];
+            std::snprintf(w, sizeof w, " %08X", unsigned(vm.Read(entry.buffer + i, 4)));
+            words += w;
+        }
+        std::fprintf(stderr, "[rpc] blank %llu wav %llu sid %08X proc %u in %u out %u:%s\n",
+                     (unsigned long long)GuestFrame(), (unsigned long long)WavSamplesSoFar(), unsigned(entry.sid),
+                     unsigned(procedure), unsigned(size), unsigned(receive_size), words.c_str());
+    }
     if (vm.trace) {
         // The request as it sits in the server's buffer: words, and any text.
         std::string words, chars;

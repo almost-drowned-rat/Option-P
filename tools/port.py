@@ -21,7 +21,12 @@ extension, an overlay - and run where it was copied to. The host records each
 such call it meets with the code's source in the executable (--discover); this
 translates those at their run addresses and builds again, until a run finds
 nothing new. They are translated, not verified: nothing tests them against the
-interpreter, which never sees them run.
+interpreter, which never sees them run. The list is games/<name>/port/
+discovered.txt, a tracked file of the game's repository (commit it with the
+port): a build on another machine needs it as much as the analysis. (Up to
+2026-12-14 it was build/port/discovered.txt, a build output: God of War II's
+Linux package went without it and stopped at 0x00286440. An old list there is
+still read, and adopted into port/ by the next run.)
 
 Nothing from the disc is built into the port: the executable is loaded at run
 time, from the game's extracted/ directory.
@@ -60,7 +65,7 @@ DISCOVERED_FILES = 32
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.dirname(HERE)]
 
-from ps2decomp import cppcheck, gaps, lift, naming, overlay  # noqa: E402
+from ps2decomp import copies, cppcheck, gaps, lift, naming, overlay  # noqa: E402
 from ps2decomp import game as game_config  # noqa: E402
 import vurecomp  # noqa: E402
 import ioprecomp  # noqa: E402
@@ -79,10 +84,23 @@ def translated_functions(directory: str) -> list:
     return sorted(found)
 
 
-def dispatch_source(addresses, names: dict, untranslated=(), sizes=None) -> str:
+def setting_defaults_source(defaults: dict) -> list:
+    """game.json's "setting_defaults" as kGameSettingDefaults (name, value, ..., nullptr): main.cpp gives them to
+    SetSettingDefault before the port's own code runs (consolidation A.18)."""
+    lines = ["/* game.json's setting_defaults (main.cpp: SetSettingDefault before anything runs) */",
+             "extern const char* const kGameSettingDefaults[] = {"]
+    lines += ['    "%s", "%s",' % (key, value) for key, value in sorted(defaults.items())]
+    lines += ["    nullptr};", ""]
+    return lines
+
+
+def dispatch_source(addresses, names: dict, untranslated=(), sizes=None, setting_defaults=None,
+                    clip_latency: int = 4) -> str:
     """The dispatch table: every translated function, by address, with its name
     where one is known; functions with no translation are listed with no code, so
-    a call to one is reported by name."""
+    a call to one is reported by name. Then the game's setting defaults and its
+    VU clip-flag latency (game.json "vu_clip_latency": main.cpp gives it to the
+    interpreter; the generated VU code is built with the same)."""
     entries = sorted(set(addresses) | set(untranslated))
     lines = ['#include "ps2host/host.h"', ""]
     lines += ["void F_%08X(lifted::Context& c);" % a for a in addresses]
@@ -95,6 +113,9 @@ def dispatch_source(addresses, names: dict, untranslated=(), sizes=None) -> str:
         lines.append("    {0x%08Xu, %s, %s, %du}," % (address, code, label,
                                                    (sizes or {}).get(address, 0)))
     lines += ["};", "extern const std::size_t kGuestFunctionCount = %d;" % len(entries), ""]
+    lines += setting_defaults_source(setting_defaults or {})
+    lines += ["/* game.json's vu_clip_latency (main.cpp: ps2host::SetVuClipLatency before anything runs) */",
+              "extern const int kGameVuClipLatency = %d;" % int(clip_latency), ""]
     return "\n".join(lines)
 
 
@@ -281,7 +302,14 @@ def generate(game) -> str:
                     if f["size"] and f["addr"] not in set(addresses)]
     out = game.path(os.path.join(game.build, "port", "generated"))
     os.makedirs(out, exist_ok=True)
-    pairs = discovered_pairs(game.path(os.path.join(game.build, "port", "discovered.txt")))
+    pairs = game_discovered_pairs(game)
+    # Code the start-up copies into the kernel's memory, found from the executable (ps2decomp.copies): translated
+    # in the first build, not met in the first boot. discovered.txt stays what runs found.
+    static = copies.pairs(game.load_elf()) - pairs
+    if static:
+        print("code copied at start-up (static scan): %s" % ", ".join(
+            "0x%08X from 0x%08X" % pair for pair in sorted(static)))
+    pairs |= static
     # Code found in an overlay's range is the overlay's to translate.
     ranges = [r for relative in game.overlays
               for r in game_config.load(game.path(relative)).code_ranges]
@@ -298,23 +326,27 @@ def generate(game) -> str:
               ""]
     files = [list(header) for _ in range(DISCOVERED_FILES)]
     for run, (source, text) in sorted(discovered.items()):
-        copies = files[(run >> 12) % DISCOVERED_FILES]
+        # (`lines`, never `copies`: that name is the ps2decomp.copies module this function calls above - a local of
+        # the name made every build stop there, UnboundLocalError, 2026-12-14)
+        lines = files[(run >> 12) % DISCOVERED_FILES]
         if source == run:
-            copies += ["/* 0x%08X: reached at run time; no function in the analysis starts "
-                       "here */" % run, text]
+            lines += ["/* 0x%08X: reached at run time; no function in the analysis starts "
+                      "here */" % run, text]
             names.setdefault(run, "found at run time")
         else:
-            copies += ["/* 0x%08X: a copy of the executable's code at 0x%08X */" % (run, source),
-                       text]
+            lines += ["/* 0x%08X: a copy of the executable's code at 0x%08X */" % (run, source),
+                      text]
             names.setdefault(run, "copy of 0x%08X" % source)
-    for index, copies in enumerate(files):
-        _write_if_changed(os.path.join(out, "discovered_%02d.cpp" % index), "\n".join(copies) + "\n")
+    for index, lines in enumerate(files):
+        _write_if_changed(os.path.join(out, "discovered_%02d.cpp" % index), "\n".join(lines) + "\n")
     single = os.path.join(out, "discovered.cpp")       # the one file of earlier builds
     if os.path.exists(single):
         os.remove(single)
     path = os.path.join(out, "dispatch.cpp")
     sizes = {f["addr"]: f["size"] for f in database["functions"]}
-    text = dispatch_source(sorted(set(addresses) | set(discovered)), names, untranslated, sizes)
+    clip_latency = getattr(game, "vu_clip_latency", 4)
+    text = dispatch_source(sorted(set(addresses) | set(discovered)), names, untranslated, sizes,
+                           getattr(game, "setting_defaults", {}), clip_latency)
     _write_if_changed(path, text)
     # Named so that the overlays' own sources (overlay_*.cpp) never take it for one.
     _write_if_changed(os.path.join(out, "dispatch_overlays.cpp"),
@@ -328,7 +360,9 @@ def generate(game) -> str:
             sorted(glob.glob(game.path(os.path.join(game.extracted, "overlays", "*.bin")))):
         if os.path.exists(path):
             static += ["--static", path]
-    vurecomp.main(["--manifest", vu_manifest_path(game), "--out-dir", out] + static)
+    # (--clip-latency only where the game sets one: at 4 the generator's command, and its output, stay as before.)
+    clip = ["--clip-latency", str(clip_latency)] if clip_latency != 4 else []
+    vurecomp.main(["--manifest", vu_manifest_path(game), "--out-dir", out] + static + clip)
     # The game's IOP modules the host runs, compiled ahead of time from the disc's files (each taken at run time
     # only where the loaded file is byte for byte this one).
     ioprecomp.main(["--out-dir", out] + iop_module_files(game))
@@ -427,7 +461,10 @@ def _relaxed_defines() -> list:
     on = lambda name: "ON" if os.environ.get(name, "").lower() == "on" else "OFF"
     return ["-DPS2_VU_RELAXED=" + on("PS2_VU_RELAXED"), "-DPS2_VU_RELAXED_MACRO=" + on("PS2_VU_RELAXED_MACRO"),
             "-DPS2_VU_ENTRY_STATS=" + on("PS2_VU_ENTRY_STATS"),     # (a measurement: host/CMakeLists.txt)
-            "-DPS2_VU_WHATIF_NOPIPE=" + on("PS2_VU_WHATIF_NOPIPE")]  # (a wrong-timing upper bound: the same)
+            "-DPS2_VU_WHATIF_NOPIPE=" + on("PS2_VU_WHATIF_NOPIPE"),  # (a wrong-timing upper bound: the same)
+            "-DPS2_PLAIN_ACCESSORS=" + on("PS2_PLAIN_ACCESSORS"),    # (the accessors' A/B: the same, 12-15)
+            # The guest window: OFF unless PS2_FASTMEM=on (not working on Windows yet; host/CMakeLists.txt).
+            "-DPS2_FASTMEM=" + ("ON" if os.environ.get("PS2_FASTMEM", "").lower() == "on" else "OFF")]
 
 
 def _build_jobs() -> int:
@@ -660,7 +697,44 @@ def pgo(game, generated: str) -> str:
 
 
 def discoveries_path(game) -> str:
+    """The run-time discovered list: a tracked input of the game (port/), never a build output."""
+    return game.path(os.path.join("port", "discovered.txt"))
+
+
+def legacy_discoveries_path(game) -> str:
+    """Where the list was kept up to 2026-12-14 (build/port/: not in the repository, not in a package)."""
     return game.path(os.path.join(game.build, "port", "discovered.txt"))
+
+
+def game_discovered_pairs(game) -> set:
+    """The tracked list's pairs, with an old build/port/ list's not yet in it (said so)."""
+    pairs = discovered_pairs(discoveries_path(game))
+    extra = discovered_pairs(legacy_discoveries_path(game)) - pairs
+    if extra:
+        print("note: %d discovered address(es) only in %s - move them into %s (port.py run adopts them) and "
+              "commit it" % (len(extra), legacy_discoveries_path(game), discoveries_path(game)))
+    return pairs | extra
+
+
+def adopt_legacy_discoveries(game) -> bool:
+    """An old build/port/ list's lines added to the tracked one (once: lines already there are kept, not doubled)."""
+    legacy, tracked = legacy_discoveries_path(game), discoveries_path(game)
+    if not os.path.exists(legacy):
+        return False
+    have = set()
+    if os.path.exists(tracked):
+        with open(tracked, encoding="utf-8") as handle:
+            have = {line.strip() for line in handle if line.strip()}
+    with open(legacy, encoding="utf-8") as handle:
+        new = [line.strip() for line in handle if line.strip() and line.strip() not in have]
+    new = list(dict.fromkeys(new))
+    if not new:
+        return False
+    os.makedirs(os.path.dirname(tracked), exist_ok=True)
+    with open(tracked, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write("".join(line + "\n" for line in new))
+    print("adopted %d discovered line(s) from %s into %s - commit it with the port" % (len(new), legacy, tracked))
+    return True
 
 
 def run(game, executable: str, extra) -> int:
@@ -728,7 +802,8 @@ def main(argv=None) -> int:
     if args.action == "pgo":
         pgo(game, generate(game))
         return 0
-    # Build and run until a run finds no more code copied at run time.
+    # Build and run until a run finds no more code copied at run time - into the tracked list.
+    adopt_legacy_discoveries(game)
     for _round in range(args.rounds):
         executable = build(game, generate(game))
         before = _count_lines(discoveries_path(game))

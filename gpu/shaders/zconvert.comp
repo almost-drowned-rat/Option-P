@@ -8,10 +8,20 @@
 // formats' order) and in it the image pixel at the same place in its square. The bits memory would carry: Z32's
 // four bytes; Z24's three, the top byte (which Z24 never writes) the target's own.
 
+// FRAGMENT (zconvert_draw_frag, P 2026-12-15, PS2HOST_GPU_TARGET_STORAGE=0): the same source built as a fragment
+// shader for a target that is no storage image - one draw over the rows (the render area: the dispatch's pixels),
+// each fragment its image pixel. Its bits into the channels the pipeline's colour write mask writes: Z24's three
+// bytes (RGB; the top byte, which the mask leaves out, stays the target's own - what the compute pass's load and
+// store keep), Z32's four (RGBA). Where the compute pass writes nothing (no depth pixel), discarded.
+#ifdef FRAGMENT
+layout(set = 0, binding = 0) uniform sampler2D depth;      // Z / 2^32
+layout(location = 0) out vec4 o_colour;
+#else
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0, rgba8) uniform image2D dst;
 layout(set = 1, binding = 0) uniform sampler2D depth;      // Z / 2^32
+#endif
 
 layout(push_constant) uniform Params {
     uint bp, bw, dst_psm;               // the target: base (blocks), FBW, its PSM; the depth buffer's the same base
@@ -26,18 +36,32 @@ layout(push_constant) uniform Params {
 #include "zviews.glsl"
 
 void main() {
+#ifdef FRAGMENT
+    const uvec2 i = uvec2(gl_FragCoord.xy);         // (the render area: rows y0 to y0 + rows, inside the image)
+#else
     const uvec2 i = uvec2(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y + p.y0);
     if (gl_GlobalInvocationID.y >= p.rows || any(greaterThanEqual(i, uvec2(imageSize(dst))))) return;
+#endif
     const uvec2 q = uvec2(max(p.scale_x, 1024u), max(p.scale_y, 1024u));
     const uvec2 pixel = ScaleBack(i, q);
     uvec2 sub, span;
     ScaleCore(i, pixel, q, sub, span);
     const uvec2 s = PixelOf(WordOf(p.bp, p.bw, p.dst_psm, pixel), p.bp, p.z_bw, p.z_psm);
     ivec2 at;
-    if (!SquareAt(s, sub, span, q, uvec2(p.z_w, p.z_h), textureSize(depth, 0), at)) return;
+    if (!SquareAt(s, sub, span, q, uvec2(p.z_w, p.z_h), textureSize(depth, 0), at)) {
+#ifdef FRAGMENT
+        discard;
+#else
+        return;
+#endif
+    }
     const float d = texelFetch(depth, at, 0).r;
     const uint z = d >= 1.0 ? 0xFFFFFFFFu : uint(d * 4294967296.0);
+#ifdef FRAGMENT
+    o_colour = unpackUnorm4x8(p.z_psm == PSMZ24 ? z & 0xFFFFFFu : z);
+#else
     uint value = z;
     if (p.z_psm == PSMZ24) value = (z & 0xFFFFFFu) | (packUnorm4x8(imageLoad(dst, ivec2(i))) & 0xFF000000u);
     imageStore(dst, ivec2(i), unpackUnorm4x8(value));
+#endif
 }

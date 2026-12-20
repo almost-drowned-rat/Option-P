@@ -56,6 +56,23 @@ extern u8* scratchpad_base;
 #else
 #define PS2RT_NOINLINE __attribute__((noinline))
 #endif
+/* Inlined whatever the caller's size: the lifted functions are large enough (thousands of statements) that clang's
+   inliner left the guest memory accessors out of line in them (God of War II's fight, 12-13: ReadS32, Write32 and
+   ReadU32 as functions of their own, ~2.6 % of the EE thread). Only for tiny bodies whose rare part is a call. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define PS2RT_ALWAYS_INLINE __forceinline
+#define PS2RT_LIKELY(x) (x)
+#else
+#define PS2RT_ALWAYS_INLINE inline __attribute__((always_inline))
+#define PS2RT_LIKELY(x) __builtin_expect(!!(x), 1)
+#endif
+/* A host global the lifted code reads at every call or access: in this module, not through the GOT, where the
+   port is a shared library (Android) or a position-independent executable. */
+#if defined(_WIN32)
+#define PS2RT_HIDDEN
+#else
+#define PS2RT_HIDDEN __attribute__((visibility("hidden")))
+#endif
 
 /* Every address but main RAM's own: the kernel segments' and uncached
    mirrors, the scratchpad, an access running off the end. */
@@ -102,6 +119,123 @@ inline bool RamStore(u32 address, T value) {
 u64 PortRead(u32 address, u32 size, bool is_signed);
 void PortWrite(u32 address, u64 value, u32 size);
 
+/* The native host's (memory.cpp): ram_base while no address is watched, else null - its stores below
+   (PS2RT_HOST_MEMORY) test this one pointer instead of ram_base and ram_watched. */
+extern PS2RT_HIDDEN u8* ram_store_base;
+
+#if PS2RT_HOST_MEMORY
+/* The native host's accessors (PS2RT_HOST_MEMORY, set by ps2host for the port's code; a verification harness,
+   whose ram_base is null so that every access reaches its own PortRead, never sees this). The same results as
+   the forms below, for every address, in less work at each access (P 2026-12-15):
+     - main RAM at 0 is one compare and the load or store, inlined at every access whatever the function's size
+       (PS2RT_ALWAYS_INLINE; clang had left ReadS32 / Write32 / ReadU32 out of line in the large lifted functions);
+       the scratchpad one more (God of War II's busiest function, F_00170E08, builds its vertices there in its
+       inner loops); everything else - the mirrors, devices, a fault - is one call to the forms below (RamLoad /
+       RamStore, then PortRead / PortWrite), out of line;
+     - no test of ram_base or scratchpad_base: the host gives both before main (memory.cpp, a static's
+       initialiser) and never takes them back, so neither is null when guest code runs;
+     - no test of ram_watched at a store: ram_store_base is ram_base while no address is watched and null while
+       one is (memory.cpp WatchWrites), so a watched run's stores - to RAM and to the scratchpad - all go the way
+       RamStore sent them (to PortWrite). */
+
+template <typename T>
+PS2RT_NOINLINE u64 ReadMiss(u32 a) {
+    T v;
+    if (RamLoad(a, &v)) return T(-1) < T(0) ? u64(s64(v)) : u64(v);
+    return PortRead(a, sizeof(T), T(-1) < T(0));
+}
+template <typename T>
+PS2RT_ALWAYS_INLINE u64 ReadFast(u32 a) {
+    T v;
+    if (PS2RT_LIKELY(a <= (32u << 20) - sizeof(T))) std::memcpy(&v, ram_base + a, sizeof(T));
+    else if (a - 0x70000000u <= 0x4000u - sizeof(T)) std::memcpy(&v, scratchpad_base + (a - 0x70000000u), sizeof(T));
+    else return ReadMiss<T>(a);
+    return T(-1) < T(0) ? u64(s64(v)) : u64(v);
+}
+/* `value` as the WriteN below were given it: the port's PortWrite sees all of it, as before (Write8's whole u32). */
+template <typename T>
+PS2RT_NOINLINE void WriteMiss(u32 a, u64 value) {
+    if (!RamStore(a, T(value))) PortWrite(a, value, sizeof(T));
+}
+#if PS2RT_HOST_FASTMEM
+/* The guest window (PS2RT_HOST_FASTMEM, ps2host's CMake option PS2_FASTMEM; host/src/guest_window.cpp; P
+   2026-12-15): the EE's 4 GB address space reserved once at start - RAM at 0x00000000 and its mirrors 0x20000000,
+   0x30000000, kseg0 0x80000000 and kseg1 0xA0000000 views of the same pages (one shared memory object), the
+   scratchpad at 0x70000000, every other page inaccessible. An access is one instruction at guest_window + address:
+   no compare, no branch. One that meets an inaccessible page - a device register, an access running off RAM's end,
+   any store while a write is watched (the views read-only then) - faults, and the host's handler decodes that
+   instruction and makes the access as ReadMiss / WriteMiss above make it (so RamLoad / RamStore, then PortRead /
+   PortWrite with the same address, size and value as the forms below), then resumes after it.
+   Inline assembly, volatile: the handler knows each of these instructions, and the compiler may not merge, drop or
+   reorder them (with plain loads it could - two reads of a device register made one), so every access is made, in
+   the lifted code's order. A store passes its whole value in its register: PortWrite sees Write8's whole u32, as
+   before. */
+extern PS2RT_HIDDEN u8* guest_window;
+
+#if defined(__x86_64__)
+#define PS2RT_WINDOW_LOAD(T, insn)                                                                           \
+    u64 v;                                                                                                   \
+    __asm__ volatile(insn : "=r"(v) : "m"(*reinterpret_cast<const T*>(guest_window + a)));                   \
+    return v;
+#define PS2RT_WINDOW_STORE(T, insn) \
+    __asm__ volatile(insn : "=m"(*reinterpret_cast<T*>(guest_window + a)) : "r"(u64(value)));
+PS2RT_ALWAYS_INLINE u64 ReadS8(u32 a) { PS2RT_WINDOW_LOAD(s8, "movsbq %1, %q0") }
+PS2RT_ALWAYS_INLINE u64 ReadU8(u32 a) { PS2RT_WINDOW_LOAD(u8, "movzbl %1, %k0") }
+PS2RT_ALWAYS_INLINE u64 ReadS16(u32 a) { PS2RT_WINDOW_LOAD(s16, "movswq %1, %q0") }
+PS2RT_ALWAYS_INLINE u64 ReadU16(u32 a) { PS2RT_WINDOW_LOAD(u16, "movzwl %1, %k0") }
+PS2RT_ALWAYS_INLINE u64 ReadS32(u32 a) { PS2RT_WINDOW_LOAD(s32, "movslq %1, %q0") }
+PS2RT_ALWAYS_INLINE u64 ReadU32(u32 a) { PS2RT_WINDOW_LOAD(u32, "movl %1, %k0") }
+PS2RT_ALWAYS_INLINE u64 ReadU64(u32 a) { PS2RT_WINDOW_LOAD(u64, "movq %1, %q0") }
+PS2RT_ALWAYS_INLINE void WindowStore8(u32 a, u64 value) { PS2RT_WINDOW_STORE(u8, "movb %b1, %0") }
+PS2RT_ALWAYS_INLINE void WindowStore16(u32 a, u64 value) { PS2RT_WINDOW_STORE(u16, "movw %w1, %0") }
+PS2RT_ALWAYS_INLINE void WindowStore32(u32 a, u64 value) { PS2RT_WINDOW_STORE(u32, "movl %k1, %0") }
+PS2RT_ALWAYS_INLINE void WindowStore64(u32 a, u64 value) { PS2RT_WINDOW_STORE(u64, "movq %q1, %0") }
+#elif defined(__aarch64__)
+/* (The address in a register of its own, [xN] with no offset: the forms the handler decodes.) */
+#define PS2RT_WINDOW_LOAD(T, insn)                                                                           \
+    const u8* p = guest_window + a;                                                                          \
+    u64 v;                                                                                                   \
+    __asm__ volatile(insn : "=r"(v) : "r"(p), "m"(*reinterpret_cast<const T*>(p)));                          \
+    return v;
+#define PS2RT_WINDOW_STORE(T, insn) \
+    u8* p = guest_window + a;       \
+    __asm__ volatile(insn : "=m"(*reinterpret_cast<T*>(p)) : "r"(u64(value)), "r"(p));
+PS2RT_ALWAYS_INLINE u64 ReadS8(u32 a) { PS2RT_WINDOW_LOAD(s8, "ldrsb %x0, [%1]") }
+PS2RT_ALWAYS_INLINE u64 ReadU8(u32 a) { PS2RT_WINDOW_LOAD(u8, "ldrb %w0, [%1]") }
+PS2RT_ALWAYS_INLINE u64 ReadS16(u32 a) { PS2RT_WINDOW_LOAD(s16, "ldrsh %x0, [%1]") }
+PS2RT_ALWAYS_INLINE u64 ReadU16(u32 a) { PS2RT_WINDOW_LOAD(u16, "ldrh %w0, [%1]") }
+PS2RT_ALWAYS_INLINE u64 ReadS32(u32 a) { PS2RT_WINDOW_LOAD(s32, "ldrsw %x0, [%1]") }
+PS2RT_ALWAYS_INLINE u64 ReadU32(u32 a) { PS2RT_WINDOW_LOAD(u32, "ldr %w0, [%1]") }
+PS2RT_ALWAYS_INLINE u64 ReadU64(u32 a) { PS2RT_WINDOW_LOAD(u64, "ldr %x0, [%1]") }
+PS2RT_ALWAYS_INLINE void WindowStore8(u32 a, u64 value) { PS2RT_WINDOW_STORE(u8, "strb %w1, [%2]") }
+PS2RT_ALWAYS_INLINE void WindowStore16(u32 a, u64 value) { PS2RT_WINDOW_STORE(u16, "strh %w1, [%2]") }
+PS2RT_ALWAYS_INLINE void WindowStore32(u32 a, u64 value) { PS2RT_WINDOW_STORE(u32, "str %w1, [%2]") }
+PS2RT_ALWAYS_INLINE void WindowStore64(u32 a, u64 value) { PS2RT_WINDOW_STORE(u64, "str %x1, [%2]") }
+#else
+#error "PS2RT_HOST_FASTMEM: x86-64 or AArch64 only (host/CMakeLists.txt PS2_FASTMEM)"
+#endif
+#undef PS2RT_WINDOW_LOAD
+#undef PS2RT_WINDOW_STORE
+#else
+template <typename T>
+PS2RT_ALWAYS_INLINE void WriteFast(u32 a, u64 value) {
+    const T v = T(value);
+    u8* const base = ram_store_base;
+    if (PS2RT_LIKELY(a <= (32u << 20) - sizeof(T) && base)) std::memcpy(base + a, &v, sizeof(T));
+    else if (a - 0x70000000u <= 0x4000u - sizeof(T) && base)
+        std::memcpy(scratchpad_base + (a - 0x70000000u), &v, sizeof(T));
+    else WriteMiss<T>(a, value);
+}
+
+PS2RT_ALWAYS_INLINE u64 ReadS8(u32 a) { return ReadFast<s8>(a); }
+PS2RT_ALWAYS_INLINE u64 ReadU8(u32 a) { return ReadFast<u8>(a); }
+PS2RT_ALWAYS_INLINE u64 ReadS16(u32 a) { return ReadFast<s16>(a); }
+PS2RT_ALWAYS_INLINE u64 ReadU16(u32 a) { return ReadFast<u16>(a); }
+PS2RT_ALWAYS_INLINE u64 ReadS32(u32 a) { return ReadFast<s32>(a); }
+PS2RT_ALWAYS_INLINE u64 ReadU32(u32 a) { return ReadFast<u32>(a); }
+PS2RT_ALWAYS_INLINE u64 ReadU64(u32 a) { return ReadFast<u64>(a); }
+#endif
+#else
 inline u64 ReadS8(u32 a) { s8 v; return RamLoad(a, &v) ? u64(s64(v)) : PortRead(a, 1, true); }
 inline u64 ReadU8(u32 a) { u8 v; return RamLoad(a, &v) ? u64(v) : PortRead(a, 1, false); }
 inline u64 ReadS16(u32 a) { s16 v; return RamLoad(a, &v) ? u64(s64(v)) : PortRead(a, 2, true); }
@@ -109,6 +243,7 @@ inline u64 ReadU16(u32 a) { u16 v; return RamLoad(a, &v) ? u64(v) : PortRead(a, 
 inline u64 ReadS32(u32 a) { s32 v; return RamLoad(a, &v) ? u64(s64(v)) : PortRead(a, 4, true); }
 inline u64 ReadU32(u32 a) { u32 v; return RamLoad(a, &v) ? u64(v) : PortRead(a, 4, false); }
 inline u64 ReadU64(u32 a) { u64 v; return RamLoad(a, &v) ? v : PortRead(a, 8, false); }
+#endif
 
 /*
  * Guest stack, for a derived function whose frame a callee can see - one that
@@ -141,10 +276,22 @@ u64 CallPointer(u32 address, u64 arg0 = 0, u64 arg1 = 0, u64 arg2 = 0, u64 arg3 
                 u64 farg4 = 0, u64 farg5 = 0, u64 farg6 = 0, u64 farg7 = 0);
 
 /* Writes, for the derived functions that have memory effects. */
+#if PS2RT_HOST_MEMORY && PS2RT_HOST_FASTMEM
+PS2RT_ALWAYS_INLINE void Write8(u32 a, u32 v) { WindowStore8(a, v); }
+PS2RT_ALWAYS_INLINE void Write16(u32 a, u32 v) { WindowStore16(a, v); }
+PS2RT_ALWAYS_INLINE void Write32(u32 a, u32 v) { WindowStore32(a, v); }
+PS2RT_ALWAYS_INLINE void Write64(u32 a, u64 v) { WindowStore64(a, v); }
+#elif PS2RT_HOST_MEMORY
+PS2RT_ALWAYS_INLINE void Write8(u32 a, u32 v) { WriteFast<u8>(a, v); }
+PS2RT_ALWAYS_INLINE void Write16(u32 a, u32 v) { WriteFast<u16>(a, v); }
+PS2RT_ALWAYS_INLINE void Write32(u32 a, u32 v) { WriteFast<u32>(a, v); }
+PS2RT_ALWAYS_INLINE void Write64(u32 a, u64 v) { WriteFast<u64>(a, v); }
+#else
 inline void Write8(u32 a, u32 v) { if (!RamStore(a, u8(v))) PortWrite(a, v, 1); }
 inline void Write16(u32 a, u32 v) { if (!RamStore(a, u16(v))) PortWrite(a, v, 2); }
 inline void Write32(u32 a, u32 v) { if (!RamStore(a, u32(v))) PortWrite(a, v, 4); }
 inline void Write64(u32 a, u64 v) { if (!RamStore(a, v)) PortWrite(a, v, 8); }
+#endif
 
 /*
  * Single-precision arithmetic over raw bit patterns.

@@ -83,6 +83,7 @@ def prepare_test_memory(machine, database, image, base, functions, verbose=False
         testmem.seed_global_pointers(machine.memory, seeds)
         machine.memory.page_source = testmem.page_contents
         machine.map_faults = True
+        machine.memory.test_start = machine.memory.page_mark()
         return seeds
     static = global_pointers(database, image, base)
     seeded = testmem.seed_global_pointers(machine.memory, static)
@@ -109,6 +110,8 @@ def prepare_test_memory(machine, database, image, base, functions, verbose=False
     # faults.
     machine.memory.page_source = testmem.page_contents
     machine.map_faults = True
+    # Where every function's verification starts (liftverify.verify): no page mapped on demand yet.
+    machine.memory.test_start = machine.memory.page_mark()
     return sorted(set(static) | set(found))
 
 

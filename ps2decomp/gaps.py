@@ -30,6 +30,11 @@ from .r5900 import DISASM
 
 # How far a recovered function may extend, at most.
 MAX_FUNCTION = 0x4000
+# An `adjacent` start gives way to a stronger one (call, built, pointer) this close after it: the words between are
+# dead code left between functions, not an entry. God of War's 0x00228068 (`addiu $sp, $sp, 0x80; nop` after
+# 0x00228010's return and padding) was taken for a function, and the vtable entry 0x00228070 eight bytes on - called
+# by jalr - lay inside it, no function's start: the port stopped at the call (P2, 2026-12-14).
+ADJACENT_YIELDS = 16
 
 
 def function_extent(code: bytes, base: int, start: int, limit: int = None) -> int:
@@ -118,6 +123,12 @@ def recover(image: bytes, base: int, functions, xref_targets=(), accept=None, da
     for _start, end in known:
         candidates.setdefault(after(end), "adjacent")
 
+    def stronger_ahead(start, end):
+        """Whether a call, built address or pointer names an address just after `start`, inside [start, end) -
+        a function's end is where the next may start."""
+        return any(candidates.get(start + offset, "adjacent") != "adjacent"
+                   for offset in range(4, min(ADJACENT_YIELDS + 4, end - start), 4))
+
     recovered = []
     pending = sorted(candidates.items())
     while pending:
@@ -134,7 +145,8 @@ def recover(image: bytes, base: int, functions, xref_targets=(), accept=None, da
                 continue
             if accept is not None and not accept(start, start + length):
                 continue
-            if evidence == "adjacent" and restores_unsaved_ra(image, base, start, start + length):
+            if evidence == "adjacent" and (stronger_ahead(start, start + length) or
+                                           restores_unsaved_ra(image, base, start, start + length)):
                 continue
             found.append((start, start + length, evidence))
             known.append((start, start + length))
@@ -148,6 +160,7 @@ def recover(image: bytes, base: int, functions, xref_targets=(), accept=None, da
         for s, e, _ev in found:
             for t in calls_from(s, e):
                 follow.setdefault(t, "call")
+                candidates.setdefault(t, "call")
             follow.setdefault(after(e), "adjacent")
         pending = sorted(follow.items())
     return sorted(recovered)
@@ -185,9 +198,13 @@ def entries_inside(image: bytes, base: int, functions, named, is_prologue, point
         while at > outer and words[(at - base) // 4] == 0:
             at -= 4                                 # back over padding (and a nop delay slot)
         # The jump is the last word before the padding (its delay slot a nop)
-        # or the one before that.
+        # or the one before that. Never the word right before the target: the
+        # target would be that jump's delay slot, not code after it - a data word
+        # equal to the slot's address split GoW 1's 0x00202020 at 0x00202064 and
+        # ZOE US's 0x002C6138 at 0x002C6160, each losing its `jr $ra`'s slot to a
+        # one-instruction "function" (preflight check 2, 2026-12-14).
         for jump_at in (at - 4, at):
-            if jump_at < outer:
+            if jump_at < outer or jump_at + 8 > target:
                 continue
             ins = DISASM.decode(words[(jump_at - base) // 4], jump_at)
             if ins.mnemonic in ("j", "jr", "b"):

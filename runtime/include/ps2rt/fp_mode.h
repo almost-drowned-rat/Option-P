@@ -72,13 +72,25 @@ inline FpMode VuFpMode(FpMode from) { return from | (FpMode(3) << 22) | (FpMode(
 struct ThreadFpModes {
     FpMode own, vu;
 };
-inline const ThreadFpModes& OwnFpModes() {
-    static thread_local const ThreadFpModes modes = [] {
+/* The modes and SampleOwnFpMode's count, in one thread_local initialised to zeros (a constant): no guard at each
+   access, as the dynamically initialised one before had, and one thread-local lookup for both - each macro-mode
+   FMAC asks for them (P 2026-12-15: OwnFpModes alone was ~1.3 % of God of War II's EE thread in the fight). The
+   modes are taken the first time any asks, as before. */
+struct ThreadFpState {
+    ThreadFpModes modes;
+    unsigned switches;
+    bool ready;
+};
+inline ThreadFpState& OwnFpState() {
+    static thread_local ThreadFpState state{};
+    if (!state.ready) {
         const FpMode own = GetFpMode();
-        return ThreadFpModes{own, VuFpMode(own)};
-    }();
-    return modes;
+        state.modes = ThreadFpModes{own, VuFpMode(own)};
+        state.ready = true;
+    }
+    return state;
 }
+inline const ThreadFpModes& OwnFpModes() { return OwnFpState().modes; }
 /* Now and then (every 65536th switch, a thread's own count), whether the thread is still in its own mode as taken -
    rounding and the denormal handling: if something set another since, the switches back restore a stale one. Said
    once on stderr (vu0.cpp). */
@@ -88,12 +100,12 @@ void CheckOwnFpMode(const ThreadFpModes& modes);
    SPU2, 2026-12-02), so a function's cost is taken by its own clock. */
 extern const bool kMacroStats;
 /* The count's step for the check above, and whether this switch's FMAC is one of those timed. */
-inline bool SampleOwnFpMode(const ThreadFpModes& modes) {
-    static thread_local unsigned switches = 0;
-    ++switches;
-    if ((switches & 0xFFFFu) == 0) CheckOwnFpMode(modes);
+inline bool SampleOwnFpMode(ThreadFpState& state) {
+    const unsigned switches = ++state.switches;
+    if ((switches & 0xFFFFu) == 0) CheckOwnFpMode(state.modes);
     return kMacroStats && (switches & 0xFFu) == 0;
 }
+inline bool SampleOwnFpMode(const ThreadFpModes&) { return SampleOwnFpMode(OwnFpState()); }
 /* A clock for short spans: the time-stamp counter where there is one (MacroTimed turns it into nanoseconds). */
 inline std::uint64_t Ticks() {
 #if defined(PS2RT_FP_MODE_X86)

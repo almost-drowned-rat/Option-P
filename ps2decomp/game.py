@@ -43,6 +43,9 @@ DEFAULTS = {
     "overlays": [],
     "iop_modules": [],
     "immediates": [],
+    "setting_defaults": {},
+    "logic_rate": None,
+    "vu_clip_latency": 4,
 }
 
 
@@ -71,6 +74,19 @@ class Game:
     # A game's: instructions whose immediate its port sets at run time (lifted::Immediate, k = the place in this
     # list) - God of War II's 50 Hz constants for 60 Hz. Addresses; their functions keep the plain lifted form.
     immediates: list = dataclasses.field(default_factory=list)
+    # A game's: its settings' defaults (consolidation A.18) - {"alpha_test": "fast", "feedback": "fast", "vif1_split":
+    # "0", "fast_loading": "1"} - built into the exe's dispatch table and given to SetSettingDefault before anything
+    # runs, so a replay or a leg starts with the renderer the game ships with, not the engine's.
+    setting_defaults: dict = dataclasses.field(default_factory=dict)
+    # A game's: its logic-rate sites and data words, once (ps2decomp/logic_rate.py, consolidation A.2); the sites are
+    # the first immediates. None where the game has no such block.
+    logic_rate: "dict | None" = None
+    # A game's: the cycles after a CLIP from which FCGET / FCAND / FCOR / FCEQ see its judgement (1-4; 4 = as every
+    # FMAC flag, the default). God of War I / II: 2 - their VU1 clipper (0x1728 / 0x0CD8 loops) reads the clip flag
+    # 2 and 3 pairs after CLIP, and with 4 a vertex behind the eye loses its near-plane bit: an unclipped triangle
+    # in the sky (P 2026-12-19, gow1_blackscreen\p_analysis\P_FINDINGS.md). Built into the generated VU code and
+    # the interpreter alike (vurecomp --clip-latency, kGameVuClipLatency).
+    vu_clip_latency: int = 4
 
     def path(self, relative: str) -> str:
         return os.path.normpath(os.path.join(self.directory, relative))
@@ -124,9 +140,43 @@ def load(directory: str) -> Game:
                 code_ranges=[tuple(_number(v) for v in pair)
                              for pair in (values["overlay"] or {}).get("code", [])],
                 base=base, overlays=list(values["overlays"]), iop_modules=list(values["iop_modules"]),
-                immediates=[_number(v) for v in values["immediates"]])
+                immediates=_immediates(values),
+                logic_rate=values["logic_rate"],
+                setting_defaults=_setting_defaults(values["setting_defaults"]),
+                vu_clip_latency=_clip_latency(values["vu_clip_latency"]))
     configure_layout(game)
     return game
+
+
+def _clip_latency(value) -> int:
+    """game.json's "vu_clip_latency": a whole number 1-4."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 4:
+        raise ValueError('game.json "vu_clip_latency": a whole number from 1 to 4')
+    return value
+
+
+def _setting_defaults(values) -> dict:
+    """game.json's "setting_defaults": names and values as strings (a number or true / false is taken as text)."""
+    if not isinstance(values, dict):
+        raise ValueError('game.json "setting_defaults": an object of setting -> value')
+    out = {}
+    for key, value in values.items():
+        if not isinstance(key, str) or not key or '"' in key or "\\" in key:
+            raise ValueError('game.json "setting_defaults": bad name %r' % (key,))
+        if isinstance(value, bool):
+            value = "1" if value else "0"
+        if not isinstance(value, (str, int)) or '"' in str(value) or "\\" in str(value):
+            raise ValueError('game.json "setting_defaults": bad value for %s' % key)
+        out[key] = str(value)
+    return out
+
+
+def _immediates(values: dict) -> list:
+    listed = [_number(v) for v in values["immediates"]]
+    if not values["logic_rate"]:
+        return listed
+    from . import logic_rate
+    return logic_rate.immediates(values["logic_rate"], listed)
 
 
 def _overlay_images(directory: str):

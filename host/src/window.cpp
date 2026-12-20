@@ -8,6 +8,7 @@
  * thread at each frame (FrameDone).
  */
 
+#include "ps2host/conformance.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -107,12 +108,39 @@ int Scancode(int k) {
 }
 #endif
 
+/* The fallback window's picture while the GPU bridge draws on the GS thread (SetFallbackFromGs): the GS thread
+   hands it over at each frame's end (HandFallbackPicture), the window's thread only copies it. Gs::Picture off the
+   GS thread raced the GS and render threads there (Finish + Touch -> on_draw_batch; P2's forced-failure switch
+   PS2HOST_TEST_NO_VULKAN, 2026-12-14: 0xC0000005 in VulkanGsRenderer::Flush after frame 300). */
+std::atomic<bool> g_fallback_from_gs{false};
+std::atomic<bool> g_fallback_shown{false};      // the window has been drawn into once: it is there
+std::mutex g_handed_lock;
+std::vector<u32> g_handed;
+u32 g_handed_w = 0, g_handed_h = 0;
+u64 g_handed_count = 0, g_drawn_count = 0;
+
 // The fallback window (platform.h: Windows' GDI window): its messages, then the GS's picture scaled to it.
 void PresentFallback() {
     ps2platform::PumpFallbackWindow(&g_closed);
-    if (!ps2platform::FallbackWindowOpen()) return;
+    if (!ps2platform::FallbackWindowOpen()) {
+        g_fallback_shown.store(false, std::memory_order_relaxed);
+        return;
+    }
+    g_fallback_shown.store(true, std::memory_order_relaxed);
     std::vector<u32> pixels;
     u32 w = 0, h = 0;
+    if (g_fallback_from_gs.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> hold(g_handed_lock);
+            if (g_handed_count == g_drawn_count || g_handed.empty()) return;    // nothing new since the last draw
+            g_drawn_count = g_handed_count;
+            pixels = g_handed;
+            w = g_handed_w;
+            h = g_handed_h;
+        }
+        ps2platform::DrawFallbackWindow(pixels.data(), w, h);
+        return;
+    }
     if (!gs::TheGs().Picture(&pixels, &w, &h)) return;
     ps2platform::DrawFallbackWindow(pixels.data(), w, h);
 }
@@ -198,7 +226,10 @@ bool OpenWindow(const wchar_t* title, int width, int height) {
     g_title = narrow;
     std::string error;
     ApplyGpuBlendingSetting();          // before the device is made
-    g_display = ps2gpu::CreateVulkanDisplay(narrow.c_str(), width, height, &error);
+    // PS2HOST_TEST_NO_VULKAN=1: as on a machine without a Vulkan display (the way to the GDI window below, and on
+    // Linux to "no window" - C.16, prove a fallback by forcing the failure).
+    if (std::getenv("PS2HOST_TEST_NO_VULKAN")) error = "test: PS2HOST_TEST_NO_VULKAN";
+    else g_display = ps2gpu::CreateVulkanDisplay(narrow.c_str(), width, height, &error);
     if (g_display) {
         Note("window", "window: Vulkan on " + g_display->Describe());
         g_display->SetBorderless(Setting("fullscreen_mode", "fullscreen") == "borderless");
@@ -446,6 +477,23 @@ ps2gpu::Gpu* WindowGpu() { return g_display ? g_display->SharedGpu() : nullptr; 
 
 void SetPictureSource(std::function<bool(std::vector<u32>*, u32*, u32*)> source) {
     g_picture_source = std::move(source);
+}
+
+void SetFallbackFromGs(bool on) { g_fallback_from_gs.store(on, std::memory_order_release); }
+
+void HandFallbackPicture() {
+    // Only while the fallback window is up (no Vulkan display): the read-back costs a copy of the picture.
+    if (!g_fallback_from_gs.load(std::memory_order_acquire) || !g_fallback_shown.load(std::memory_order_relaxed))
+        return;
+    if (!g_picture_source) return;
+    std::vector<u32> pixels;
+    u32 w = 0, h = 0;
+    if (!g_picture_source(&pixels, &w, &h)) return;     // a stale or missing target: the last picture stays
+    std::lock_guard<std::mutex> hold(g_handed_lock);
+    g_handed.swap(pixels);
+    g_handed_w = w;
+    g_handed_h = h;
+    ++g_handed_count;
 }
 
 namespace {
@@ -952,6 +1000,7 @@ std::vector<GameText> ShownGameTexts() {
 }
 
 float GamePictureAspect() { return g_shows_wide && g_shows_wide() ? SettingAspect() : 4.0f / 3.0f; }
+float WidestPictureAspect() { return SettingAspect(); }
 
 void SetGameTexts(const std::vector<GameText>& texts) {
     std::lock_guard<std::mutex> hold(g_layers_lock);
@@ -1109,6 +1158,7 @@ void ShowGameTexts(const std::vector<GameText>& texts) {
 }  // namespace
 
 void SetWidescreen(std::function<bool()> shows_wide) {
+    conformance::Declare("widescreen", shows_wide ? "yes" : "no");
     g_shows_wide = std::move(shows_wide);
 #ifdef PS2HOST_VULKAN
     if (g_display) g_display->SetAspect(SettingAspect());
@@ -1117,7 +1167,10 @@ void SetWidescreen(std::function<bool()> shows_wide) {
 
 bool WidescreenSupported() { return bool(g_shows_wide); }
 
-void SetEngineCutscene(std::function<bool()> in_scene) { g_engine_cutscene = std::move(in_scene); }
+void SetEngineCutscene(std::function<bool()> in_scene) {
+    conformance::Declare("engine cutscenes", in_scene ? "yes" : "no");
+    g_engine_cutscene = std::move(in_scene);
+}
 
 bool EngineCutsceneSupported() { return bool(g_engine_cutscene) && bool(g_shows_wide); }
 
@@ -1154,7 +1207,10 @@ namespace {
 bool g_fov_supported = true;        // SetFieldOfViewSupported
 }  // namespace
 
-void SetFieldOfViewSupported(bool on) { g_fov_supported = on; }
+void SetFieldOfViewSupported(bool on) {
+    g_fov_supported = on;
+    conformance::Declare("field of view", on ? "supported" : "not supported");
+}
 bool FieldOfViewSupported() { return g_fov_supported; }
 
 int FieldOfViewExtra() {

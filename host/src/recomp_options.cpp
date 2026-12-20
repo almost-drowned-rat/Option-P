@@ -3,9 +3,11 @@
  * engine's, for every port (God of War II's OPTIONS, M4 2026-11-26).
  */
 
+#include "ps2host/conformance.h"
 #include "ps2host/recomp_options.h"
 
 #include <chrono>
+#include <cstdio>
 #include <utility>
 
 #include "ps2host/run.h"
@@ -166,10 +168,15 @@ void SetButtons(unsigned confirm, unsigned back, unsigned reset) {
     // Reset on the face button the game's menus leave free: Square where back is Triangle (God of War II).
     if (reset == 0) reset = back == 0x1000u ? 0x8000u : 0x1000u;
     S().confirm = confirm, S().back = back, S().reset = reset;
+    char text[48];
+    std::snprintf(text, sizeof text, "confirm %04X back %04X reset %04X", confirm, back, reset);
+    conformance::Declare("options buttons", text);
 }
 void SetTopLines(bool language, bool button_mapping) {
     S().top_language = language;
     S().top_button_mapping = button_mapping;
+    conformance::Declare("top lines", std::string("language ") + (language ? "on" : "off") + ", button mapping " +
+                                          (button_mapping ? "on" : "off"));
 }
 unsigned ConfirmButton() { return S().confirm; }
 unsigned BackButton() { return S().back; }
@@ -217,7 +224,9 @@ std::vector<Line> Lines(int page) {
         if (st.top_language) {
             const std::size_t before = lines.size();
             language();
-            if (lines.size() - before != 1) {
+            // (none at all - a disc with one language, no SetLanguages - no LANGUAGE group either: it would open an
+            // empty page; GoW 1's conformance dump 2026-12-14)
+            if (lines.size() - before > 1) {
                 lines.resize(before);
                 lines.push_back({Kind::kGroup, PageName(kLanguage), kLanguage, "", {}});
             }

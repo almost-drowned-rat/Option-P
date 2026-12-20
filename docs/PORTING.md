@@ -34,7 +34,8 @@ faithfully.
 ## Building and running
 
 ```sh
-python engine/tools/lift.py --game games/<g> --structure --emit   # translate
+python engine/tools/lift.py --game games/<g> --emit               # translate (plain; --structure overnight
+                                                                  # or before a release: docs/option_p/bringup.md)
 python engine/tools/port.py --game games/<g>                      # build and run
 python engine/tools/port.py --game games/<g> run -- --trace       # log every call
 ```

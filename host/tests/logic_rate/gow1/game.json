@@ -1,0 +1,210 @@
+{
+  "name": "God of War (SCES_531.33): its port tables of 2026-12-14",
+  "executable": "SCES_531.33",
+  "immediates": [
+    "0x0017D8E8",
+    "0x001E8D60",
+    "0x0017D8F4",
+    "0x0017DA00",
+    "0x001922E4",
+    "0x00192344",
+    "0x00194FFC",
+    "0x00198210",
+    "0x001C9120",
+    "0x001CA530",
+    "0x001E0AE4",
+    "0x001E8CB8",
+    "0x001EAE7C",
+    "0x001EB6F0",
+    "0x001F30BC",
+    "0x001FB904",
+    "0x001FE888",
+    "0x001FEA60",
+    "0x002001D0",
+    "0x002002C4",
+    "0x002007C4",
+    "0x00200810",
+    "0x0020789C",
+    "0x00217C64",
+    "0x0021A684",
+    "0x0021A688",
+    "0x00102974",
+    "0x00102978",
+    "0x0017D9B0",
+    "0x0017D9B4"
+  ],
+  "logic_rate": {
+    "sites": [
+      {
+        "at": "0x0017D8E8",
+        "site": "rate_int",
+        "what": "addiu 50"
+      },
+      {
+        "at": "0x001E8D60",
+        "site": "rate_int",
+        "what": "addiu 50"
+      },
+      {
+        "at": "0x0017D8F4",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x0017DA00",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001922E4",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x00192344",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x00194FFC",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x00198210",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001C9120",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001CA530",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001E0AE4",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001E8CB8",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001EAE7C",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001EB6F0",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001F30BC",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001FB904",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001FE888",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x001FEA60",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x002001D0",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x002002C4",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x002007C4",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x00200810",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x0020789C",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x00217C64",
+        "site": "rate_hi",
+        "what": "lui 50.0"
+      },
+      {
+        "at": "0x0021A684",
+        "site": "recip_hi",
+        "what": "lui 1/50"
+      },
+      {
+        "at": "0x0021A688",
+        "site": "recip_lo",
+        "what": "ori 1/50"
+      },
+      {
+        "at": "0x00102974",
+        "site": "recip_sq_hi",
+        "what": "lui 1/2500"
+      },
+      {
+        "at": "0x00102978",
+        "site": "values",
+        "at60": "0xA2B5",
+        "at120": "0xA2B5",
+        "what": "ori 1/2500"
+      },
+      {
+        "at": "0x0017D9B0",
+        "site": "timer0_hi",
+        "what": "lui 115.2"
+      },
+      {
+        "at": "0x0017D9B4",
+        "site": "timer0_lo",
+        "what": "ori 115.2"
+      }
+    ],
+    "words": [
+      {
+        "at": "0x0029D280",
+        "word": "rate"
+      },
+      {
+        "at": "0x0029D28C",
+        "word": "recip"
+      },
+      {
+        "at": "0x0029D290",
+        "word": "recip"
+      },
+      {
+        "at": "0x0029D298",
+        "word": "recip"
+      }
+    ]
+  }
+}

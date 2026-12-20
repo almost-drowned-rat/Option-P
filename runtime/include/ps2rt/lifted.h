@@ -56,12 +56,62 @@ struct Abort {
     u32 reason;     /* 1 trap, 2 budget, 3 callee failed, 4 memory fault, 5 COP2 */
 };
 
+#if PS2RT_HOST_CALLS
+/* The native host's guest calls (PS2RT_HOST_CALLS, set by ps2host for the port's code; a verification harness,
+   which defines Call itself, never sees this). A call whose target the host has resolved goes from the call site
+   straight to the function: one constant line of `call_lines` compared, the address pushed on the running guest
+   call stack (the report's and the sampler's), the function called through the line - an indirect call at each
+   call site, which predicts as well as a direct one, not one shared by every call in the host's Dispatch - and the
+   address popped. Everything else (a line not filled, a stack full) goes to CallMiss, the host's Dispatch: the
+   lookup, overrides, code found at run time, watch, trace and counts are there, as they were for every call (P
+   2026-12-15: Dispatch with its hash, its counter and its Frame on a std::vector behind the scheduler was ~5 % of
+   God of War II's EE thread in the fight).
+   The host keeps the lines exact: it fills one only for what Dispatch would run there (the program's function,
+   an override, a relocated function matched by content), and empties them all whenever that could change -
+   an override registered (at any time), CodeChanged (FlushCache, overlays), the fast path switched off
+   (PS2HOST_CALL_FAST=0, --trace-calls, --watch). A line's key is the address plus one, as 64 bits (CallKey), an empty
+   line's 0 - so the table starts empty as the program loads, and no u32 target matches an empty line.
+   The stack is popped only on a normal return. An exception (the run stopping) leaves it as it stood where it was
+   thrown - which is what the report wants - and the host's Dispatch, which catches and rethrows at each of its own
+   frames, puts it back to its own depth there, as unwinding did before. */
+struct CallLine {
+    u64 key;
+    void (*function)(Context&);
+};
+constexpr u32 kCallLines = 1u << 14;
+/* The line of a call to `target`: with the target a constant, a constant itself. Two hot targets 64 KB apart do
+   not share one (the high bits folded in). */
+constexpr u32 CallLineOf(u32 target) { return ((target >> 2) ^ (target >> 16) ^ (target >> 25)) & (kCallLines - 1); }
+constexpr u64 CallKey(u32 target) { return u64(target) + 1; }
+extern PS2RT_HIDDEN CallLine call_lines[kCallLines];
+/* The running guest call stack: its next free entry and its end (the host's, threads.cpp; switched with the
+   guest thread, coroutine or interrupt handler that runs). */
+extern PS2RT_HIDDEN u32* call_top;
+extern PS2RT_HIDDEN u32* call_end;
+/* Dispatch: what a call site's line does not answer. */
+void CallMiss(Context& c, u32 target);
+
+PS2RT_ALWAYS_INLINE void Call(Context& c, u32 target) {
+    const CallLine& line = call_lines[CallLineOf(target)];
+    u32* const top = call_top;
+    if (PS2RT_LIKELY(line.key == CallKey(target) && top != call_end)) {
+        void (*const function)(Context&) = line.function;
+        *top = target;
+        call_top = top + 1;
+        function(c);
+        --call_top;         // (not `top`: the callee may have grown the stack into new storage)
+        return;
+    }
+    CallMiss(c, target);
+}
+#else
 /* Calls `target` with the whole context, as a jal or jalr does; returns when the
    callee returns. Defined by whatever hosts the lifted code. */
 void Call(Context& c, u32 target);
+#endif
 
 /* The same, with the link register set first: a jal written as one call. */
-inline void Call(Context& c, u32 target, u32 return_address) {
+PS2RT_ALWAYS_INLINE void Call(Context& c, u32 target, u32 return_address) {
     c.r[31] = return_address;
     Call(c, target);
 }
@@ -317,8 +367,18 @@ PS2RT_VU_INLINE void MacroFlags(Context& c, const u32 values[4], u32 dest) {
 /* An FMAC as Cop2Slow runs it (RunFmac's Lanes: LanesSse<Op>, every lane
    read before any is written; dest's lanes stored), in the same rounding. `Known`: LanesSse's - operands the
    caller knows clean (a chain's, chain::KnownAt). */
-template <int Op, int Known = 0>
-inline __m128i MacroLanes(__m128i a, __m128i b, __m128i acc) { return LanesSse<Op, Known, false, true>(a, b, acc); }
+/* `Daz`: the VU's mode is set - toward zero, denormals flushed in and out (MacroFmac and MacroChain set it unless
+   kMacroNearest). There an operand needs only the clamp of an exponent of 255 (ClampLanes) and a result no clean at
+   all: the processor reads a denormal operand as a zero of its sign, as Clean makes it; it gives a zero of its sign
+   for a result below the smallest normal, as Clean would; toward zero, the sum, difference or product of finite
+   operands that overflows is the largest finite of its sign, as Clean's clamp gives, never an infinity; and finite
+   operands give no NaN. AlignLanes reads an exponent of 0 for a denormal either way. The same bits as the clean
+   forms for every operand - LanesSse's own reasoning for the VU programs (the compiled VU1 code runs so), held
+   against the clean forms by the host tests (MacroLanesUnderTheVuModeAreTheCleanOnes). P 2026-12-15: CleanLanes
+   was ~4.5 % of God of War II's EE thread in the fight, two to five cleans an FMAC, a result's on the way to the
+   next op of a chain. Without the mode (kMacroNearest, the verification's), the clean forms. */
+template <int Op, int Known = 0, bool Daz = true>
+inline __m128i MacroLanes(__m128i a, __m128i b, __m128i acc) { return LanesSse<Op, Known, Daz, true>(a, b, acc); }
 
 /* Left to the compiler to place (P, 2026-12-02): always inlined, God of War II's ~8 M a second took ~7 % less time
    (26 against 28 ns, PS2RT_MACRO_STATS) for 6.3 MB more executable - not worth it. */
@@ -326,8 +386,11 @@ inline __m128i MacroLanes(__m128i a, __m128i b, __m128i acc) { return LanesSse<O
    next FMAC overwrites MAC and Z/S before anyone reads them (structure.py macro_flags_unread), so the sticky bits
    are all a reader could still see of these, and set they stay set (only ctc2 clears them, a barrier there). */
 extern const bool kMacroFlagsAlways;    // PS2RT_MACRO_FLAGS=always: Cop2NoFlags as Cop2 (A/B, vu0.cpp)
+/* The FMAC as it was until 2026-12-15, the operation and its operand chosen as it runs, operands and results
+   cleaned whatever the mode: the verification's (kMacroNearest: MacroFmacNearest, vu0.cpp) and the host tests'
+   reference for MacroFmac below. */
 template <bool kFlags = true>
-inline void MacroFmac(Context& c, u32 word, FmacForm f) {
+inline void MacroFmacPlain(Context& c, u32 word, FmacForm f) {
     const u32 fd = (word >> 6) & 0x1F, fs = (word >> 11) & 0x1F, ft = (word >> 16) & 0x1F;
     const u32 dest = (word >> 21) & 0xF;
     // (x86: MXCSR; AArch64: FPCR - fp_mode.h: the thread's own mode known, not read each time.)
@@ -342,13 +405,13 @@ inline void MacroFmac(Context& c, u32 word, FmacForm f) {
     const __m128i acc = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vacc));
     __m128i r;
     switch (f.op) {
-        case kAdd: r = MacroLanes<kAdd>(a, b, acc); break;
-        case kSub: r = MacroLanes<kSub>(a, b, acc); break;
-        case kMul: r = MacroLanes<kMul>(a, b, acc); break;
-        case kMadd: r = MacroLanes<kMadd>(a, b, acc); break;
-        case kMsub: r = MacroLanes<kMsub>(a, b, acc); break;
-        case kMax_: r = MacroLanes<kMax_>(a, b, acc); break;
-        default: r = MacroLanes<kMini>(a, b, acc); break;
+        case kAdd: r = MacroLanes<kAdd, 0, false>(a, b, acc); break;
+        case kSub: r = MacroLanes<kSub, 0, false>(a, b, acc); break;
+        case kMul: r = MacroLanes<kMul, 0, false>(a, b, acc); break;
+        case kMadd: r = MacroLanes<kMadd, 0, false>(a, b, acc); break;
+        case kMsub: r = MacroLanes<kMsub, 0, false>(a, b, acc); break;
+        case kMax_: r = MacroLanes<kMax_, 0, false>(a, b, acc); break;
+        default: r = MacroLanes<kMini, 0, false>(a, b, acc); break;
     }
     // dest's fields stored, the others kept: one blend (x is dest's bit 3, lane 0).
     const __m128i keep = _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(int(dest)), _mm_setr_epi32(8, 4, 2, 1)),
@@ -373,6 +436,90 @@ inline void MacroFmac(Context& c, u32 word, FmacForm f) {
     }
     if (!kMacroNearest) ps2rt::SetFpMode(modes.own);
     if (timed) ps2rt::MacroTimed(ps2rt::Ticks() - began, word, PS2RT_CALL_SITE());
+}
+
+/* MacroFmacPlain out of line (vu0.cpp), for kMacroNearest: MacroFmac's and MacroChain's way there. */
+void MacroFmacNearest(Context& c, u32 word, bool flags);
+void MacroChainNearest(Context& c, const u64* ops, std::size_t count);
+
+/* An FMAC compiled for its form (P 2026-12-15): the operation, its second operand's kind (0 a broadcast field -
+   which one, word & 3, read as it runs - 4 Q, 5 I, 6 the vector) and its destination kind are the template's, so
+   each call site calls the one function of its form - no switch over the operation shared by every FMAC, whose
+   indirect jump mispredicted as the forms changed - and the lanes are the VU mode's (MacroLanes' Daz: the mode is
+   set here). Registers, dest and the flags as MacroFmacPlain has them, bit for bit. */
+template <bool kFlags, int Op, int Kind, bool ToAcc>
+inline void MacroFmacOf(Context& c, u32 word) {
+    if (kMacroNearest) {
+        MacroFmacNearest(c, word, kFlags);
+        return;
+    }
+    const u32 fd = (word >> 6) & 0x1F, fs = (word >> 11) & 0x1F, ft = (word >> 16) & 0x1F;
+    const u32 dest = (word >> 21) & 0xF;
+    ps2rt::ThreadFpState& fp = ps2rt::OwnFpState();
+    const bool timed = ps2rt::SampleOwnFpMode(fp);         // (PS2RT_MACRO_STATS: one in 256 timed)
+    const std::uint64_t began = timed ? ps2rt::Ticks() : 0;
+    ps2rt::SetFpMode(fp.modes.vu);
+    const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vf[fs]));
+    __m128i b;
+    if constexpr (Kind == 6) b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vf[ft]));
+    else if constexpr (Kind == 0) b = _mm_set1_epi32(int(c.vf[ft][word & 3]));
+    else b = _mm_set1_epi32(int(c.vc[Kind == 4 ? kRegQ : kRegI]));
+    const __m128i acc = (Op == kMadd || Op == kMsub) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vacc))
+                                                      : _mm_setzero_si128();
+    const __m128i r = MacroLanes<Op>(a, b, acc);
+    const __m128i keep = _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(int(dest)), _mm_setr_epi32(8, 4, 2, 1)),
+                                         _mm_setzero_si128());
+    u32* const to = ToAcc ? c.vacc : fd ? c.vf[fd] : nullptr;
+    if (to) {
+        const __m128i old = _mm_loadu_si128(reinterpret_cast<const __m128i*>(to));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(to), _mm_or_si128(_mm_and_si128(keep, old), _mm_andnot_si128(keep, r)));
+    }
+    if constexpr (Op != kMax_ && Op != kMini) {
+        if (kFlags || (c.vc[16] & 0xC0u) != 0xC0u || kMacroFlagsAlways) {
+            static constexpr u8 kReverse[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+            const u32 zero = kReverse[_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                                 _mm_and_si128(r, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128())))];
+            const u32 sign = kReverse[_mm_movemask_ps(_mm_castsi128_ps(r))];
+            const u32 mac = ((zero | sign << 4) & (dest | dest << 4));
+            c.vc[17] = mac;
+            u32 status = (c.vc[16] & ~0x3u) | ((mac & 0xF) ? 1u : 0u) | ((mac & 0xF0) ? 2u : 0u);
+            status |= (status & 3u) << 6;
+            c.vc[16] = status;
+        }
+    }
+    ps2rt::SetFpMode(fp.modes.own);
+    if (timed) ps2rt::MacroTimed(ps2rt::Ticks() - began, word, PS2RT_CALL_SITE());
+}
+
+template <bool kFlags, int Op>
+PS2RT_VU_INLINE void MacroFmacOp(Context& c, u32 word, FmacForm f) {
+    const int kind = f.operand < 4 ? 0 : f.operand;
+    if (f.to_acc) {
+        if (kind == 0) MacroFmacOf<kFlags, Op, 0, true>(c, word);
+        else if (kind == 4) MacroFmacOf<kFlags, Op, 4, true>(c, word);
+        else if (kind == 5) MacroFmacOf<kFlags, Op, 5, true>(c, word);
+        else MacroFmacOf<kFlags, Op, 6, true>(c, word);
+    } else {
+        if (kind == 0) MacroFmacOf<kFlags, Op, 0, false>(c, word);
+        else if (kind == 4) MacroFmacOf<kFlags, Op, 4, false>(c, word);
+        else if (kind == 5) MacroFmacOf<kFlags, Op, 5, false>(c, word);
+        else MacroFmacOf<kFlags, Op, 6, false>(c, word);
+    }
+}
+
+/* Always inlined: at a lifted call site the word is a constant, and the form with it - the choice folds to one
+   call of the form's own function. */
+template <bool kFlags = true>
+PS2RT_VU_INLINE void MacroFmac(Context& c, u32 word, FmacForm f) {
+    switch (f.op) {
+        case kAdd: MacroFmacOp<kFlags, kAdd>(c, word, f); return;
+        case kSub: MacroFmacOp<kFlags, kSub>(c, word, f); return;
+        case kMul: MacroFmacOp<kFlags, kMul>(c, word, f); return;
+        case kMadd: MacroFmacOp<kFlags, kMadd>(c, word, f); return;
+        case kMsub: MacroFmacOp<kFlags, kMsub>(c, word, f); return;
+        case kMax_: MacroFmacOp<kFlags, kMax_>(c, word, f); return;
+        default: MacroFmacOp<kFlags, kMini>(c, word, f); return;
+    }
 }
 #endif
 
@@ -533,15 +680,21 @@ struct Steps {
 template <u64... Ops>
 PS2RT_VU_INLINE void MacroChain(Context& c) {
     constexpr u64 reads = chain::Reads<Ops...>(), writes = chain::Writes<Ops...>();
+    if (kMacroNearest) {
+        // (Without the VU's mode the lanes are the clean ones: the ops one at a time, out of line.)
+        static constexpr u64 kOps[] = {Ops...};
+        MacroChainNearest(c, kOps, sizeof...(Ops));
+        return;
+    }
     const ps2rt::ThreadFpModes& modes = ps2rt::OwnFpModes();
-    if (!kMacroNearest) ps2rt::SetFpMode(modes.vu);
+    ps2rt::SetFpMode(modes.vu);
     __m128i vf[32];
     __m128i acc = (reads & chain::kAcc) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(c.vacc)) : _mm_setzero_si128();
     chain::Load<reads & 0xFFFFFFFFu>(c, vf, std::make_index_sequence<32>());
     chain::Steps<Ops...>::Run(c, vf, acc, std::make_index_sequence<sizeof...(Ops)>());
     chain::Store<writes & 0xFFFFFFFEu>(c, vf, std::make_index_sequence<32>());     // (VF0 never written)
     if constexpr ((writes & chain::kAcc) != 0) _mm_storeu_si128(reinterpret_cast<__m128i*>(c.vacc), acc);
-    if (!kMacroNearest) ps2rt::SetFpMode(modes.own);
+    ps2rt::SetFpMode(modes.own);
 }
 #else
 template <u64... Ops>

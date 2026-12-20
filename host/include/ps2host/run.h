@@ -35,6 +35,10 @@ struct GuestExit {
 
 /* Run a guest function: an override if there is one, else the translated code. */
 void Dispatch(lifted::Context& c, u32 address);
+/* The call sites' own lines (lifted.h): on by default, PS2HOST_CALL_FAST=0 off; off for --trace-calls / --watch.
+   Switching empties every line. */
+void SetCallFast(bool on);
+bool CallFast();
 
 /* A fresh EE register context. VU0's vf0 reads (0, 0, 0, 1) in hardware: macro
    code multiplies by vf0w for a 1.0 (Burnout 3's menu fades do), so it starts
@@ -68,11 +72,33 @@ bool Noting(const std::string& key);
 // --notes: every event noted, repeats included (Noting's answer for any key).
 bool NotingAll();
 
+/* A game function called from a port's hook: on the running thread's own context `c` (never a copy - a copy is not
+   the scheduler's current thread: God of War II stopped on a spent loop budget, Linux test 2026-12-06), `setup` puts
+   the arguments in, `callee` runs, and every register is put back as a call that keeps them - but not the run state:
+   the loop budget and the blank timer's attention stay as the call left them. Returns the callee's v0.
+   God of War II's CallGame, ZOE's four hand-written saves (the collection's Z7, 2026-12-14); flp::CallGame is this. */
+u64 CallGuest(lifted::Context& c, const std::function<void(lifted::Context&)>& setup,
+              void (*callee)(lifted::Context&));
+
 /* Threads (threads.cpp): run the program's first thread from `entry` under the
    kernel's scheduler; returns only by throwing why the run ended. */
 void RunThreads(const lifted::Context& initial, u32 entry, s64 loop_budget);
-/* The running thread's guest call stack (or the interrupt handlers'). */
-std::vector<u32>& CurrentCalls();
+/* A guest call stack: a thread's, a coroutine's, the interrupt handlers'. Its entries are `storage`'s first `depth`;
+   while it is the running one (ActivateCalls, threads.cpp), lifted::call_top / call_end are its live top and end
+   instead - the lifted code's calls push and pop there (lifted.h). */
+struct CallStack {
+    std::vector<u32> storage;       /* its capacity: grown by GrowCalls, never shrunk */
+    std::size_t depth = 0;          /* while not running */
+};
+/* The running thread's guest call stack (or the interrupt handlers'), as a copy: innermost last. */
+std::vector<u32> CurrentCalls();
+/* The running stack, made running first if none is yet; and room for one more entry on it (lifted::call_top <
+   call_end afterwards). */
+CallStack& ActiveCalls();
+void GrowCalls();
+/* The running stack's depth now; and a stack put back to a depth it had (Dispatch, as an exception leaves). */
+std::size_t CallDepth();
+void RestoreCalls(CallStack* stack, std::size_t depth);
 /* The sampler's (profile.cpp): the guest call stack now, innermost first, up
    to max entries, read while the EE's host thread is suspended. */
 int GuestCallsNow(u32* out, int max);
@@ -181,6 +207,12 @@ void SetFrameDumps(const std::string& dir, int every, int limit, u64 from = 0);
 enum class GpuMode { Shadow, ShadowRtt, Primary };
 bool StartGpuRenderer(std::string* error, GpuMode mode, bool show);
 void GpuShadowFrame(u64 frame, const std::string& dump_dir);
+/* A frame that the CPU reads the GS in (--frames dumps, a GS memory dump, a trace, a capture), after SyncGs: the
+   GPU's frame end as every other frame has it on the GS thread - the frame to the GPU, the internal resolution, the
+   game's picture count, the GPU's picture to the window. False without --gpu (the caller shows the software
+   picture). Such frames showed the CPU's read-back at the PS2's size instead (the window flickered every
+   --frames-every frames: ZOE's check runs, the maintainer 2026-12-19). */
+bool GpuFrameEndNow(u64 frame, const std::string& dump_dir);
 /* The frame's button symbols and lettered plates read and published now (prompts.h), not at the next frame's first
    draw - for --gs-replay, whose last picture has no next frame (on the thread that draws). */
 void GpuSymbolsFrameEnd();
@@ -258,6 +290,17 @@ void SyncGs();
 void GsQword(int path, u64 low, u64 high);
 void GsWord(int path, u32 word);
 void GsWords(int path, const u32* words, u32 count, u32 from = ~0u);
+/* GsWords in two steps, for a producer that fills the words in place (XGKICK with a PATH1 filter): room for `count`
+   words in the GS thread's feed - nullptr without a GS thread or for more than one entry holds, the caller then uses
+   GsWords - and, the words written (and changed as the caller likes), their hand-over. Nothing else may be handed
+   to the GS between the two. */
+u32* GsWordsReserve(int path, u32 count);
+/* `hold`: written, in their place in the order, but not yet handed to the GS thread - that happens with whatever
+   is handed over next (any of these calls), at GsWordsFlush, before any wait for the GS thread, or once a few
+   thousand words wait. For VU1's XGKICKs: one hand-over a run, not one a kick (2026-12-15). The GS thread gets
+   the same words in the same order either way. */
+void GsWordsCommit(int path, u32* words, u32 count, bool hold = false);
+void GsWordsFlush();
 /* SIGNAL / FINISH / LABEL raised by `raise` (address 0x60-0x62, the A+D value) as their write is handed to the GS
    thread (GsWords...), in stream order, instead of when the GS thread reaches it; empty: off. Set before the GIF's
    first word. GsEarlyEvents: whether on (the GS's own on_event then leaves them). */
@@ -300,6 +343,28 @@ void SetFastForward(unsigned factor);
    blanks, and what the screen shows, at their own pace). False, at once,
    outside real time: there the step waits for its frame. */
 bool RunIopBetweenSteps();
+/* An EE spin on an IOP answer (consolidation A.23; lesson "The EE spins on an IOP answer the IOP never gets time
+   for"): the game loops calling the function at `address` until the IOP answered. On the console the IOP runs beside
+   the spinning EE; here it got only its interrupt slices, so the answer came a blank late (ZOE US: 66-ms holds;
+   God of War II: ~7 s of black boot). The site's function then gives the IOP a slice (RunIopBetweenSteps: real time
+   only) - two forms:
+   - status_offset >= 0 (ZOE's IOP_MAIN status, 24 loops on one function): the original first, then a slice while
+     the word at v0 + status_offset has a bit of `mask` set (the answer still out);
+   - status_offset < 0 (God of War II's loader wait, `while (A()) B();` hooked at B): a slice, then the original.
+   `gate` (optional): slice only while it returns true (God of War II: the boot alone, until its first menu movie).
+   `original` null: the translated function at `address`. tools/iop_poll_scan.py lists the candidates of an
+   executable. Run setting iop_poll_slice=0 turns every site off (an A/B). At most kMaxIopPollSites. */
+struct IopPollSite {
+    u32 address = 0;
+    GuestFunction original = nullptr;
+    int status_offset = -1;
+    u32 mask = 0xFFFFFFFFu;
+    bool (*gate)() = nullptr;
+};
+constexpr int kMaxIopPollSites = 32;
+bool AddIopPollSite(const IopPollSite& site);
+/* The slices a site asked for so far (the answer still out; counted in virtual time too, where none is given). */
+u64 IopPollSlices(u32 address);
 /* Real time: the next vertical blank is due (the EE has not taken it yet). */
 bool BlankDue();
 /* --fast-until N[:F]: in real time, the blanks F times as fast (8 unless
@@ -574,6 +639,13 @@ void SetGameSymbolTexts(const std::vector<GameText>& texts);
 /* The game's picture's shape as shown (width / height: 4:3, or the screen's with a wide patch) - a GameText's
    fractions square on screen with width = height / this. */
 float GamePictureAspect();
+/* The widest the game's picture is shown (the setting's aspect with a wide patch, else 4:3) - whichever screen is on now:
+   the FSR presets' size from it, not from the screen shown (GoW II's 4:3 title and 16:9 game re-made every image at
+   each switch). */
+float WidestPictureAspect();
+/* The GS lines of the game's picture as last presented (0 before one): DISPLAY's, or the frame buffer's where that is
+   shorter - God of War I PAL draws 448 lines under a 512-line DISPLAY, the window showing the 448 (P2 2026-12-20). */
+u32 GamePictureLines();
 /* Every GameText layer as shown now (F12's screen_shown.bmp: the picture with them). */
 std::vector<GameText> ShownGameTexts();
 bool WidescreenSupported();
@@ -700,6 +772,11 @@ ps2gpu::Display* WindowDisplay();
 /* What the window shows instead of the software GS's picture (BGRA, as
    Gs::Picture gives it); false falls back to the software picture. */
 void SetPictureSource(std::function<bool(std::vector<u32>*, u32*, u32*)> source);
+/* The fallback window (no Vulkan display) while the GPU bridge draws on the GS thread: on, the window never reads
+   the GS itself (Gs::Picture off the GS thread races it); the GS thread hands it each frame's picture through
+   HandFallbackPicture (the picture source's read-back), and the window draws the last one handed. */
+void SetFallbackFromGs(bool on);
+void HandFallbackPicture();     // the GS thread's, at a frame's end
 /* Whether the window has the keyboard (input is read only then). */
 bool WindowFocused();
 /* A developer's build (the F9 debug panel built in): a port's debugging keys only there, never in a player's
@@ -808,6 +885,12 @@ InputDevice LastInputDevice(u64* frame = nullptr);
    each time the pad is read (once a frame, on the EE's thread, at the
    vertical blank): what the mouse means, say. */
 void SetPadHook(u16 (*hook)());
+/* A game's own controls over everything held (keyboard, controllers, the pad hook): the DualShock 2 inputs held
+   (bit n: input n) after the bindings in, what the game sees out - bits taken away read as released (pressure 0),
+   bits added as fully pressed. Once a frame on the EE's thread like the pad hook, the ports everyone drives; not
+   while the PC settings panel is open (that one holds every input). God of War I's USE GOW II CONTROLS (R1 the
+   context action while the game shows its prompt). */
+void SetPadFilter(u16 (*filter)(u16 held));
 /* A game's own left stick (God of War II's "move the stick left and right" prompt, 2026-12-08): asked once a frame
    like the pad hook; when it returns true, its *lx / *ly (0x00 left/up, 0x80 centred, 0xFF right/down) replace the
    left stick for both ports - after the controllers' and W A S D, not while the PC panel is open, and HoldGameInput
@@ -958,6 +1041,11 @@ void CloseAudio();
 /* ...and/or recorded to a WAV file (--audio-wav). */
 bool OpenWavDump(const std::string& path);
 void AudioFrames(const short* frames, unsigned count);
+/* PS2HOST_AUDIO_WAV_MARKS=n: every n-th guest blank, the WAV sample (--audio-wav) it falls on - "[wav] blank N
+   sample S" (iop_libs.cpp; DeliverFrame calls it). */
+void WavMarkBlank(u64 frame);
+/* The SPU2's output so far, in samples (the WAV's, with --audio-wav): 0 while the sound is off. */
+u64 WavSamplesSoFar();
 /* Whether the SPU2's output goes anywhere (a device or --audio-wav). */
 bool AudioActive();
 

@@ -1,6 +1,9 @@
+#include "ps2host/conformance.h"
 #include "ps2host/host.h"
+#include "ps2host/log_queue.h"
 
 #include <algorithm>
+#include <vector>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -25,6 +28,7 @@
 #include "ps2host/vu.h"
 #include "ps2host/mc2.h"
 #include "ps2host/prompts.h"
+#include "ps2host/guest_window.h"
 #include "ps2host/memory.h"
 #include "ps2host/profile.h"
 #include "ps2host/run.h"
@@ -436,8 +440,44 @@ inline void FlushCallLine(CachedCall& line) {
     line = CachedCall{};
 }
 
+/* The fast path (lifted.h, PS2RT_HOST_CALLS: the call site's own line in lifted::call_lines, no count, no trace,
+   no watch test, no Frame object) - on unless PS2HOST_CALL_FAST=0 (the A/B: every call through Dispatch and the
+   counted cache above, as before 12-15), and off for a run with --trace-calls or --watch (Run), which see every
+   call here. With it on, RunStats' calls has every function called (each one's first call comes here) but counts
+   only the calls that came here: "most called" says so. */
+bool g_call_fast = [] {
+    const char* e = std::getenv("PS2HOST_CALL_FAST");
+    return !(e && *e == '0');
+}();
+
+void ClearFastLines() {
+    for (lifted::CallLine& line : lifted::call_lines) line.key = 0;     // (the function left as it was)
+}
+
 void ClearCallCache() {
     for (CachedCall& line : g_call_cache) FlushCallLine(line);
+    ClearFastLines();
+}
+
+// A guest call run: the address on the running guest call stack while it runs. An exception leaves the stack as
+// it stood where it was thrown (the call sites' pushes are not undone - lifted.h): recorded once for the report,
+// innermost first, then put back to this call's own depth - as the Frame's unwinding did.
+inline void RunCall(lifted::Context& c, u32 address, GuestFunction function) {
+    CallStack* const stack = &ActiveCalls();
+    if (lifted::call_top == lifted::call_end) GrowCalls();
+    const std::size_t depth = std::size_t(lifted::call_top - stack->storage.data());
+    *lifted::call_top++ = address;
+    try {
+        function(c);
+    } catch (...) {
+        if (RunStats().stopped_in.empty()) {
+            RunStats().stopped_in = CurrentCalls();
+            RunStats().interrupted_in = InterruptedCalls();
+        }
+        RestoreCalls(stack, depth);
+        throw;
+    }
+    --lifted::call_top;
 }
 
 const OverlayEntry* g_overlays = nullptr;
@@ -517,14 +557,6 @@ const FunctionEntry* FindRelocated(u32 address) {
     }
     return nullptr;
 }
-
-// The running thread's guest call stack, kept as the host unwinds through
-// translated code.
-struct Frame {
-    explicit Frame(u32 address) : calls(CurrentCalls()) { calls.push_back(address); }
-    ~Frame() { calls.pop_back(); }
-    std::vector<u32>& calls;
-};
 
 }  // namespace
 
@@ -620,6 +652,44 @@ void OverrideInOverlay(const char* overlay, u32 address, GuestFunction function,
     ClearCallCache();
 }
 
+namespace {
+u32 g_main_routine = 0;
+GuestFunction g_main_original = nullptr;
+std::vector<void (*)()> g_game_start;
+bool g_game_started = false;
+
+void MainRoutineHook(lifted::Context& c) {
+    if (!g_game_started) {
+        g_game_started = true;
+        std::fprintf(stderr, "[host] game start at %s: %zu callback(s)\n", Hex(g_main_routine).c_str(),
+                     g_game_start.size());
+        for (void (*callback)() : g_game_start) callback();
+    }
+    GuestFunction original = g_main_original;
+    if (!original) original = TranslatedFunction(g_main_routine);
+    if (!original) throw Unimplemented{"the main routine " + Hex(g_main_routine) + " has no translation"};
+    original(c);
+}
+}  // namespace
+
+void SetMainRoutine(u32 address, GuestFunction original) {
+    g_main_routine = address;
+    g_main_original = original;
+    g_game_started = false;
+    Override(address, MainRoutineHook, "main routine: the game's start (OnGameStart callbacks, then the original)");
+}
+
+void OnGameStart(void (*callback)()) {
+    if (callback) g_game_start.push_back(callback);
+}
+
+GuestFunction TranslatedFunction(u32 address) {
+    const FunctionEntry* end = g_table + g_count;
+    const FunctionEntry* at = std::lower_bound(
+        g_table, end, address, [](const FunctionEntry& e, u32 a) { return e.address < a; });
+    return at != end && at->address == address ? at->function : nullptr;
+}
+
 const char* FunctionName(u32 address) {
     const FunctionEntry* entry = Find(address);
     return entry ? entry->name : nullptr;
@@ -636,10 +706,33 @@ bool g_fast_disc = false, g_fast_loading_default = false;
 bool FastDisc() { return g_fast_disc; }
 void SetFastDisc(bool on) { g_fast_disc = on; }
 void SetFastLoadingDefault(bool on) { g_fast_loading_default = on; }
+
+namespace {
+/* The renderer's settings read by the engine itself (consolidation A.18): "alpha_test" and "feedback" ("fast" /
+   "accurate"), "vif1_split" ("0" / "1") - from the player's file, a --setting, or the game's default (game.json
+   setting_defaults, SetSettingDefault). Unset: the engine's own default, untouched. Before a run's first picture
+   and before a --gs-replay, so a replay or a leg draws as the shipped game does; a port's menu applying them again
+   later changes nothing. */
+void ApplyRendererSettings() {
+    const std::string alpha = Setting("alpha_test"), feedback = Setting("feedback"), split = Setting("vif1_split"),
+                      baked = Setting("palette_baked");
+    if (!alpha.empty()) GpuSetAlphaTestFast(alpha == "fast");
+    if (!feedback.empty()) GpuSetFeedbackFast(feedback == "fast");
+    if (split == "0" || split == "1") SetVif1SplitDefault(split == "1");
+    if (baked == "0" || baked == "1") SetPaletteBakedDefault(baked == "1");   // (PS2HOST_GPU_BAKED_CLUT still wins)
+    if (!alpha.empty() || !feedback.empty() || !split.empty() || !baked.empty())
+        std::fprintf(stderr, "[host] renderer settings: alpha_test=%s feedback=%s vif1_split=%s palette_baked=%s\n",
+                     alpha.empty() ? "-" : alpha.c_str(), feedback.empty() ? "-" : feedback.c_str(),
+                     split.empty() ? "-" : split.c_str(), baked.empty() ? "-" : baked.c_str());
+}
+}  // namespace
 bool g_vu_fast_default = false;
 void SetVuFastDefault(bool on) { g_vu_fast_default = on; }
 bool g_frame_pacing_default = true;
-void SetFramePacingDefault(bool on) { g_frame_pacing_default = on; }
+void SetFramePacingDefault(bool on) {
+    g_frame_pacing_default = on;
+    conformance::Declare("frame pacing default", on ? "on" : "off");
+}
 bool FramePacingDefault() { return g_frame_pacing_default; }
 
 std::string FramePacingSetting() {
@@ -675,6 +768,20 @@ bool Noting(const std::string& key) {
     return g_all_notes || !g_noted.count(key);
 }
 
+u64 CallGuest(lifted::Context& c, const std::function<void(lifted::Context&)>& setup,
+              void (*callee)(lifted::Context&)) {
+    const lifted::Context saved = c;
+    if (setup) setup(c);
+    callee(c);
+    const u64 v0 = c.r[2];
+    const auto budget = c.budget;
+    const auto attention = c.attention;
+    c = saved;
+    c.budget = budget;
+    c.attention = attention;
+    return v0;
+}
+
 void Note(const std::string& key, const std::string& text) {
     std::lock_guard<std::mutex> lock(g_notes_mutex);
     if (g_noted.insert(key).second) {
@@ -685,22 +792,26 @@ void Note(const std::string& key, const std::string& text) {
     }
 }
 
+void SetCallFast(bool on) {
+    ClearCallCache();       // (the counted lines' counts kept; every line empty, so each call finds its own again)
+    g_call_fast = on;
+}
+
+bool CallFast() { return g_call_fast; }
+
 void Dispatch(lifted::Context& c, u32 address) {
+    // The fast path's line (filled only while it is on): as a call site's.
+    const lifted::CallLine& fast = lifted::call_lines[lifted::CallLineOf(address)];
+    if (fast.key == lifted::CallKey(address)) {
+        RunCall(c, address, fast.function);
+        return;
+    }
     CachedCall& line = g_call_cache[CallLineOf(address)];
-    if (line.address == address && line.entry && g_watch.empty()) {
+    if (!g_call_fast && line.address == address && line.entry && g_watch.empty()) {
         if (g_call_cache_plain) ++*line.home;
         else ++line.counted;
         if (g_trace) std::fprintf(stderr, "[call] %s\n", Describe(address).c_str());
-        Frame frame(address);
-        try {
-            line.entry->function(c);
-        } catch (...) {
-            if (RunStats().stopped_in.empty()) {
-                RunStats().stopped_in = CurrentCalls();
-                RunStats().interrupted_in = InterruptedCalls();
-            }
-            throw;
-        }
+        RunCall(c, address, line.entry->function);
         return;
     }
     const FunctionEntry* entry = Find(address);
@@ -729,7 +840,12 @@ void Dispatch(lifted::Context& c, u32 address) {
     u64& count = RunStats().calls[address];
     if (++count == 1 || g_trace)
         std::fprintf(stderr, "[call] %s\n", Describe(address).c_str());
-    if (cacheable) {
+    if (cacheable && g_call_fast) {
+        // The call sites' line: the function first, then the key that lets them take it.
+        lifted::CallLine& to = lifted::call_lines[lifted::CallLineOf(address)];
+        to.function = entry->function;
+        to.key = lifted::CallKey(address);
+    } else if (cacheable) {
         FlushCallLine(line);
         line.address = address;
         line.entry = entry;
@@ -744,18 +860,7 @@ void Dispatch(lifted::Context& c, u32 address) {
                      unsigned(c.r[31]), unsigned(c.r[16]), unsigned(c.r[17]), unsigned(c.r[29]),
                      unsigned(c.r[28]), unsigned(c.r[8]));
     }
-    Frame frame(address);
-    try {
-        entry->function(c);
-    } catch (...) {
-        // The innermost frame keeps the stack as it was where the run stopped;
-        // unwinding empties it on the way out.
-        if (RunStats().stopped_in.empty()) {
-            RunStats().stopped_in = CurrentCalls();
-            RunStats().interrupted_in = InterruptedCalls();
-        }
-        throw;
-    }
+    RunCall(c, address, entry->function);
     if (std::find(g_watch.begin(), g_watch.end(), address) != g_watch.end())
         std::fprintf(stderr, "[watch] %s returned v0=%016llX f0=%08X s0=%08X s1=%08X sp=%08X\n",
                      Describe(address).c_str(), (unsigned long long)c.r[2], c.f[0],
@@ -811,6 +916,8 @@ u32 LoadBootElf() {
 void Report(const Options& options, const std::string& outcome) {
     ClearCallCache();       // (the lines' counts into RunStats' calls first)
     const Stats& stats = RunStats();
+    FlushLogQueue();                // every LogQueued line written before the report's own
+    conformance::LogIfAsked();      // conformance_dump=1: what the port declared, its RECOMP OPTIONS (stderr)
     std::printf("\n=== host report ===\n%s\n", outcome.c_str());
     std::printf("functions executed: %zu distinct\n", stats.calls.size());
     const std::vector<u32>& stack = stats.stopped_in;
@@ -880,12 +987,19 @@ void Report(const Options& options, const std::string& outcome) {
         std::vector<std::pair<u64, u32>> hot;
         for (const auto& [address, count] : stats.calls) hot.push_back({count, address});
         std::sort(hot.rbegin(), hot.rend());
-        std::printf("most called:\n");
+        std::printf(g_call_fast ? "most called (calls through Dispatch only - the call sites' own lines are not "
+                                  "counted; PS2HOST_CALL_FAST=0 counts every call):\n"
+                                : "most called:\n");
         for (std::size_t i = 0; i < hot.size() && i < std::size_t(options.report_limit); ++i)
             std::printf("  %-40s x%llu\n", Describe(hot[i].second).c_str(), (unsigned long long)hot[i].first);
     }
     registers("device registers read", GuestMemory().RegisterCounts(false));
     registers("device registers written", GuestMemory().RegisterCounts(true));
+#if PS2RT_HOST_FASTMEM
+    // (Each a fault and the handler's work, some microseconds: the device registers above, RAM's edges, the
+    // mirrors not mapped, every store while a write is watched.)
+    std::printf("guest window: %llu accesses through the fault path\n", (unsigned long long)WindowFaults());
+#endif
     for (const auto& [run, source] : stats.discovered)
         std::printf("discovered: code at %s is a copy of %s\n", Hex(run).c_str(), Hex(source).c_str());
     if (!options.discover_path.empty()) {
@@ -997,6 +1111,7 @@ int Run(const Options& options) {
         const auto equals = setting.find('=');
         if (equals != std::string::npos) RunSetting(setting.substr(0, equals), setting.substr(equals + 1));
     }
+    ApplyRendererSettings();
     // 720 lines in the picture's shape (4:3 960x720, 16:9 1280x720 - the ports' window rule); the display then
     // holds that shape while the window is dragged. Or the game's title (SetGameTitle).
     if (options.window) {
@@ -1083,6 +1198,13 @@ int Run(const Options& options) {
     if (!options.frames_dir.empty())
         SetFrameDumps(options.frames_dir, options.frames_every, 200, u64(options.frames_from));
     g_watch = options.watch;
+    // Calls traced or watched are seen at every call, in Dispatch: no call site's line for them.
+    if (g_trace || !g_watch.empty()) SetCallFast(false);
+    if (g_call_fast) std::fprintf(stderr, "[host] guest calls: the call sites' own lines (PS2HOST_CALL_FAST=0: "
+                                          "all through Dispatch, counted)\n");
+#if PS2RT_HOST_FASTMEM
+    std::fprintf(stderr, "[host] guest memory: the guest window - %s\n", WindowSummary().c_str());
+#endif
     InstallDevices();
     InstallIopServers();
     if (!options.gs_inline) StartGsThread();
@@ -1103,6 +1225,9 @@ int Run(const Options& options) {
         c.r[31] = 0;
         std::fprintf(stderr, "[host] entry %s\n", Describe(entry).c_str());
         g_ee_began = std::chrono::steady_clock::now();
+        if (!g_game_start.empty() && !g_main_routine)
+            std::fprintf(stderr, "[host] %zu OnGameStart callback(s) but no main routine set (SetMainRoutine): "
+                                 "they never run\n", g_game_start.size());
         RunThreads(c, entry, options.loop_budget);
     } catch (const GuestExit& exit) {
         outcome = "the guest exited with code " + std::to_string(exit.code);
@@ -1214,6 +1339,7 @@ int Main(int argc, char** argv) {
                 if (const auto eq = setting.find('='); eq != std::string::npos)
                     RunSetting(setting.substr(0, eq), setting.substr(eq + 1));
             SetMeasuring(true);         // a replay is a measurement: TEXTURE FILTERING ACCURATE
+            ApplyRendererSettings();    // the game's renderer defaults (game.json setting_defaults, A.18)
             return GsReplay(file, out);
         }
         else if (arg == "--sample-from" && i + 1 < argc) {
@@ -1341,7 +1467,16 @@ int Main(int argc, char** argv) {
 // The hooks lifted code calls through.
 namespace lifted {
 
-void Call(Context& c, u32 target) { ps2host::Dispatch(c, target); }
+#if !PS2RT_HOST_CALLS
+#error "the host serves lifted.h's call lines: build it with PS2RT_HOST_CALLS=1 (host/CMakeLists.txt)"
+#endif
+// lifted.h's call lines and the running guest call stack's top and end (threads.cpp switches them): all zero as
+// the program loads - every line empty, no stack running yet (the first call makes one, ActiveCalls).
+CallLine call_lines[kCallLines];
+u32* call_top = nullptr;
+u32* call_end = nullptr;
+
+void CallMiss(Context& c, u32 target) { ps2host::Dispatch(c, target); }
 
 void TailCall(Context& c, u32 target, u32 /*return_address*/, u32 /*entry_sp*/) {
     // The guest jumps and never comes back here; natively, the callee runs and

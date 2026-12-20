@@ -28,6 +28,7 @@
 #include <fstream>
 #include <cctype>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <sstream>
 #include <unordered_set>
@@ -1073,7 +1074,118 @@ bool SpeechBlock(const u8* data, u32 size) {
 }
 
 // ---------------------------------------------------------------- cdvdman
-// The disc, read from the user's image. Reads finish at once.
+// The disc, read from the user's image. The data is there at once; the drive's time (CdDrive) only in what
+// sceCdSync answers.
+
+/* THE DRIVE'S TIME (P 2026-12-20): a module's reads (sceCdRead - the EE's own go through the host's CDVD server, not
+   here) finish as a drive's would: a seek when a read does not follow the last one, then the sectors at the drive's
+   speed - PCSX2's figures (its CDVD.cpp): a full seek (100 ms) past 14764 sectors on a DVD (4371 on a CD), a fast
+   one (30 ms) from 16 (8) on; nearer, half a turn of the disc unless the drive's read-ahead (16 sectors, read on
+   while it idles) has them. The speed is the read mode's (sceCdRMode.spindlctrl, as cdvdman gives it the drive):
+   CLV, at most 1.6x on a DVD (1,080 sectors a second) and 10.3x on a CD; or CAV, 40 % at the centre to 100 % at
+   the edge. (First 4x DVD flat, 2.5 times too fast: P2's cutscene voice still ~180 ms early, 2026-12-20.)
+   sceCdSync(1) says busy until then and
+   sceCdSync(0) waits for it. Before, every read was done when it returned: God of War I's SMPD streamer (read,
+   then sceCdSync(0), a stream at a time) began a cutscene's voice with no seek at all, ~130 ms before PCSX2 does
+   against the scene's pictures - the voice ahead of the lips (P2 2026-12-20). The data itself is in memory at
+   once (a reader waits on the sync before it looks).
+   OFF BY DEFAULT (P 2026-12-20): with it, God of War I's cliff scene keyed its voice on ~3 blanks before the first
+   speech sector came (the scene's reads ahead of it paid their seeks) and the speech ran 2.4 s late (P2's
+   speech_onset; ~0.1 s early without). Until the order of a stream's first reads matches PCSX2's, every read is done
+   at once, as before. PS2HOST_IOP_CD_TIMING=<frame>: on from that guest frame (1: from boot); 0 or unset: off. */
+struct CdDrive {
+    u32 next_lsn = ~0u;                             // where the last read ended
+    u64 busy_until_us = 0;
+    u32 sector_us = 0;                              // ...its pace, a sector (the read-ahead's)
+};
+CdDrive& TheCdDrive() {
+    static CdDrive d;
+    return d;
+}
+bool CdTimingOn() {
+    static const char* const value = std::getenv("PS2HOST_IOP_CD_TIMING");
+    static const long long from = value ? std::atoll(value) : 0;
+    return from > 0 && GuestFrame() >= u64(from);
+}
+// A read's drive time (us) at lsn: PCSX2's model (CDVD.cpp cdvdStartSeek, cdvdBlockReadTime, cdvdRotationTime) with
+// the drive's spindle byte cdvdman makes of the mode's spindlctrl (ps2sdk cdvdman_speedctl): bit 7 CAV, the low
+// three a speed (1, 2, 4, 12, 24x). God of War's SMPD reads with 0 (SCECdSpinStm/Max): a DVD's byte 2, CLV x2.
+struct CdTime { u64 us; u32 sector_us; };
+CdTime CdReadTime(const CdDrive& d, u64 now_us, u32 lsn, u32 sectors, u32 spindlctrl, bool cd) {
+    u32 byte;
+    switch (spindlctrl) {
+        case 0: byte = cd ? 4 : 2; break;                       // SCECdSpinStm / Max
+        case 1: byte = cd ? 133 : 131; break;                   // SCECdSpinNom
+        case 2: case 0xE: byte = 1; break;                      // X1
+        case 3: byte = 2; break;                                // X2
+        case 4: byte = cd ? 131 : 2; break;                     // X4
+        case 5: byte = cd ? 4 : 3; break;                       // X12
+        case 20: byte = cd ? 5 : 3; break;                      // SCECdSpinMx
+        default: byte = cd ? 133 : 131; break;
+    }
+    static const double kSpeed[8] = {1, 1, 2, 4, 12, 24, 1, 1};
+    const double speed = kSpeed[byte & 7];
+    const double place = std::min(1.0, double(lsn) / (cd ? 360000.0 : 2298496.0));   // centre 0 - edge 1
+    const double per_second = cd ? 75.0 : 675.0;
+    double sector_s, turn_s;
+    if (byte & 0x80) {                                          // CAV: a constant turn, the edge reads fastest
+        sector_s = 1.0 / (per_second * speed * (0.4 + 0.6 * place));
+        turn_s = 60.0 / ((cd ? 214.0 : 570.0) * speed);
+    } else {                                                    // CLV: a constant read, the centre turns fastest
+        const double clv = std::min(speed, cd ? 10.3 : 1.6);
+        sector_s = 1.0 / (per_second * clv);
+        turn_s = 60.0 / ((cd ? 497.0 : 1515.0) * clv * (1.4 - 0.6 * place));
+    }
+    const double transfer_s = 6144.0 / 36864000.0;              // a sector into IOP memory ((2048 / 4) * 12 cycles)
+    double s = 0;
+    const u32 delta = lsn > d.next_lsn ? lsn - d.next_lsn : d.next_lsn - lsn;
+    if (d.next_lsn == ~0u || delta >= (cd ? 8u : 16u)) {
+        s = (delta >= (cd ? 4371u : 14764u) ? 0.100 : 0.030) + sectors * sector_s;
+    } else {
+        // The read-ahead: from where the last read ended, a sector each sector_us while the drive idled (16 at most).
+        const u64 idle = now_us > d.busy_until_us ? now_us - d.busy_until_us : 0;
+        const u32 ahead = d.sector_us ? u32(std::min<u64>(16, idle / d.sector_us)) : 0;
+        const u32 have = lsn >= d.next_lsn && delta < ahead ? ahead - delta : 0;
+        const u32 buffered = std::min(have, sectors);
+        s = buffered * transfer_s;
+        if (sectors > buffered) s += (buffered ? 0.0 : turn_s / 2) + (sectors - buffered) * sector_s;
+    }
+    return {u64(s * 1e6), u32(sector_s * 1e6)};
+}
+// The moment the running thread's work began, as a console's IOP would have run it: a thread woken from a delay
+// since it last blocked, its delay's end (Thread::woke_at_us; at most 100 ms back); otherwise now.
+// PS2HOST_IOP_CD_WAKE=0: always now (as before, an A/B).
+u64 CdIssueUs(Vm& vm) {
+    const u64 now = vm.NowUs();
+    static const bool on = [] {
+        const char* v = std::getenv("PS2HOST_IOP_CD_WAKE");
+        return !(v && v[0] == '0');
+    }();
+    const Thread* t = vm.in_interrupt ? nullptr : vm.Current();
+    if (!on || !t || t->woke_at_us == ~0ull || t->woke_at_us >= now || now - t->woke_at_us > 100'000) return now;
+    return t->woke_at_us;
+}
+void CdDriveRead(Vm& vm, u32 lsn, u32 sectors, u32 spindlctrl) {
+    CdDrive& d = TheCdDrive();
+    if (!CdTimingOn()) {
+        d.next_lsn = lsn + sectors;
+        return;
+    }
+    // The read began when its thread would have run: a thread woken from a delay (sceCdSync(0)'s wait for the last
+    // read) runs at the IOP's next burst - a blank later, at worst - where a console's woke on the drive's interrupt.
+    // Timed from then, a streamer's chain of reads (God of War I's SMPD: read 16 sectors, sceCdSync(0), the next)
+    // keeps the drive's pace, not one read a picture (P2 2026-12-20: the cliff scene's speech 2.4 s late, its stream's
+    // first fill 1.3-1.5 s behind; PCSX2 reads ~1,080 sectors a second through it).
+    const u64 now = CdIssueUs(vm);
+    CdTime t = CdReadTime(d, now, lsn, sectors, spindlctrl, GuestDisc().IsCd());
+    // PS2HOST_IOP_CD_EXTRA_US=n (an experiment, P 2026-12-20): n us more for every read - does a game's sound follow
+    // its streams' start (God of War I's cutscene: voice, music and effects all ~150 ms ahead of PCSX2's)?
+    static const u64 extra = std::getenv("PS2HOST_IOP_CD_EXTRA_US") ? std::strtoull(std::getenv("PS2HOST_IOP_CD_EXTRA_US"), nullptr, 10) : 0;
+    t.us += extra;
+    d.next_lsn = lsn + sectors;
+    d.sector_us = t.sector_us;
+    d.busy_until_us = std::max(d.busy_until_us, now) + t.us;     // (a read while one runs: after it)
+}
 
 // sceCdRead(lsn, sectors, buffer, mode): mode points at sceCdRMode
 // { u8 trycount, spindlctrl, datapattern, pad }; the pattern picks 2048, 2328
@@ -1096,6 +1208,7 @@ Outcome CdRead(Vm& vm, Context& c) {
     }
     if (!read) return Ret(c, 0);
     std::memcpy(vm.At(buffer, u32(data.size())), data.data(), data.size());
+    CdDriveRead(vm, lsn, sectors, mode ? *vm.At(mode + 1, 1) : 0);
     const bool speech = SpeechSectors(lsn, sectors);
     TagIopSpeech(buffer, u32(data.size()), speech);
     if (speech && pattern == 0)                         // (each speech sector's frames, not a neighbour's)
@@ -1104,7 +1217,23 @@ Outcome CdRead(Vm& vm, Context& c) {
     return Ret(c, 1);
 }
 
-Outcome CdSync(Vm&, Context& c) { return Ret(c, 0); }              // done
+// sceCdSync(mode): 0 waits for the drive (CdDrive), 1 (and libcdvd's 0x10, 0x11) asks: 1 busy, 0 done.
+Outcome CdSync(Vm& vm, Context& c) {
+    const u64 until = TheCdDrive().busy_until_us;
+    if (vm.NowUs() >= until) {                                      // done
+        // (a thread timed from its late wake (CdIssueUs) would have returned from here at `until`, not now)
+        Thread* t = vm.in_interrupt ? nullptr : vm.Current();
+        if (t && t->woke_at_us != ~0ull && !(A(vm, c, 0) & 1)) t->woke_at_us = std::max(t->woke_at_us, until);
+        return Ret(c, 0);
+    }
+    if ((A(vm, c, 0) & 1) || vm.in_interrupt) return Ret(c, 1);     // busy
+    Thread* t = vm.Current();
+    if (!t) return Ret(c, 0);
+    t->until_us = until;
+    Return(c, 0);
+    vm.Block(c, Wait::Delay, 0);
+    return Outcome::Block;
+}
 Outcome CdGetError(Vm&, Context& c) { return Ret(c, 0); }          // SCECdErNO
 Outcome CdGetDiskType(Vm&, Context& c) {                          // SCECdPS2CD, SCECdPS2DVD
     return Ret(c, GuestDisc().IsCd() ? 0x12 : 0x14);
@@ -1259,6 +1388,26 @@ Outcome GetSreg(Vm&, Context& c) { return Ret(c, 0); }
 
 // ---------------------------------------------------------------- libsd
 
+/* PS2HOST_AUDIO_WAV_MARKS=n (P2 2026-12-20, lip-sync against PCSX2): the SPU2's output counted (the WAV's samples
+   with --audio-wav, which records from the start) and tied to the clock at each Advance - every n-th guest blank
+   logs the WAV sample it falls on ("[wav] blank N sample S", WavMarkBlank), and PS2HOST_SD_LOG's SetSwitch lines
+   (KEY ON / OFF) the sample the switch is heard from and the guest blank. */
+struct WavMarks {
+    std::atomic<u64> frames{0};                     // samples out of the SPU2 so far
+    std::mutex m;
+    u64 ref_frames = 0, ref_clock_ns = 0;           // ...and the clock at the last one of them
+    bool valid = false;
+};
+WavMarks& TheWavMarks() {
+    static WavMarks w;
+    return w;
+}
+unsigned WavMarksEvery() {
+    static const unsigned every = std::getenv("PS2HOST_AUDIO_WAV_MARKS")
+                                      ? unsigned(std::max(1, std::atoi(std::getenv("PS2HOST_AUDIO_WAV_MARKS")))) : 0u;
+    return every;
+}
+
 struct Sound {
     Spu2 spu;
     struct Handler { u32 function = 0, arg = 0; };
@@ -1322,8 +1471,10 @@ Outcome SdGetParam(Vm&, Context& c) {
 }
 Outcome SdSetSwitch(Vm&, Context& c) {
     if (SdLogLine())
-        std::fprintf(stderr, "[sd] SetSwitch %04X = %08X ra %08X\n", unsigned(c.r[4] & 0xFFFF), unsigned(u32(c.r[5])),
-                     unsigned(u32(c.r[31])));
+        std::fprintf(stderr, "[sd] SetSwitch %04X = %08X ra %08X wav %llu blank %llu\n", unsigned(c.r[4] & 0xFFFF),
+                     unsigned(u32(c.r[5])), unsigned(u32(c.r[31])),
+                     (unsigned long long)TheWavMarks().frames.load(std::memory_order_relaxed),
+                     (unsigned long long)GuestFrame());
     S().spu.SetSwitch(c.r[4] & 0xFFFF, c.r[5]);
     return Ret(c, 0);
 }
@@ -1453,10 +1604,19 @@ Outcome SdBlockTrans(Vm& vm, Context& c) {
         return Ret(c, 0);
     }
     b.active = true;
-    // Written to the core (SD_TRANS_WRITE): its sound-data input plays the
-    // buffer, from IOP memory, as the half-buffer interrupts below pace it.
-    if ((mode & 3) == 0 && address < kRamSize && size <= kRamSize - address)
-        S().spu.SetInput(channel, vm.ram + address, size);
+    // Written to the core (SD_TRANS_WRITE, or SD_TRANS_WRITE_FROM = 3 with a
+    // start address in the buffer, the 5th argument): its sound-data input plays
+    // the buffer, from IOP memory, as the half-buffer interrupts below pace it.
+    // God of War's PCM movie audio (SEMO01A.PSS) uses WRITE_FROM | LOOP (0x13):
+    // dropped before 2026-12-19, its feed stalled and the voices looped noise.
+    if (((mode & 3) == 0 || (mode & 3) == 3) && address < kRamSize && size <= kRamSize - address) {
+        u32 start = 0;
+        if ((mode & 3) == 3) {
+            const u32 from = A(vm, c, 4);
+            if (from > address && from - address < size) start = from - address;
+        }
+        S().spu.SetInput(channel, vm.ram + address, size, start);
+    }
     b.address = address;
     b.size = size;
     b.half = 0;
@@ -1469,9 +1629,22 @@ Outcome SdBlockTrans(Vm& vm, Context& c) {
 Outcome SdBlockTransStatus(Vm&, Context& c) {
     const u32 channel = c.r[4] & 1;
     const Sound::Block& b = S().block[channel];
-    // A buffer the SPU2 plays: the half it is playing.
-    const u32 half = S().spu.InputActive(channel) ? S().spu.InputHalf(channel) : b.half;
-    return Ret(c, (half << 24) | ((b.address + half * (b.size / 2)) & 0xFFFFFF));
+    // A buffer the SPU2 plays: the half it is playing, and where - the hardware's DMA address (libsd's MADR),
+    // the next 0x400-byte block the DMA sends: the one after the block playing (the hardware's DMA runs ahead of
+    // the core into its input buffer; ours reads the buffer as it plays, so the block playing is the first a sender
+    // must not refill). A player that refills up to that address less 0x400 keeps its lead: God of War I's PCM
+    // movie audio (989snd, SEMO01A.PSS) does so once a 25 fps picture.
+    // - Only the half's start: as little as 37 ms ahead, short of the 40 ms between its refills - every lap or
+    //   two a lap-old or lap-new half (the movie's crackle, P2 2026-12-20).
+    // - The block playing: at the start (block 0, the ring just filled) the player took (0 - 0 - 0x400) mod the
+    //   ring = 15 of 16 blocks for played and wrote them over before they were heard - the movie's sound 80 ms
+    //   (0x3C00 bytes) ahead of its pictures all through (P2's measure against the disc's own PSS, 2026-12-20).
+    if (S().spu.InputActive(channel)) {
+        const u32 half = S().spu.InputHalf(channel), block = S().spu.InputBlock(channel);
+        const u32 blocks = std::max(1u, b.size / 0x400);
+        return Ret(c, (half << 24) | ((b.address + (block + 1) % blocks * 0x400) & 0xFFFFFF));
+    }
+    return Ret(c, (b.half << 24) | ((b.address + b.half * (b.size / 2)) & 0xFFFFFF));
 }
 
 Outcome SdStopTrans(Vm&, Context& c) {
@@ -1683,7 +1856,10 @@ void SetSpeechSectors(const std::vector<std::pair<u32, u32>>& ranges) {
 void SetSpeechVolume(u32 percent) { S().spu.SetSpeechGain(percent); }
 
 void EnableSound() {
-    S().spu.SetOutput([](const Spu2::s16* frames, u32 count) { AudioFrames(frames, count); });
+    S().spu.SetOutput([](const Spu2::s16* frames, u32 count) {
+        TheWavMarks().frames.fetch_add(count, std::memory_order_relaxed);
+        AudioFrames(frames, count);
+    });
 }
 
 // Due sound interrupts: a voice transfer's completion, a block transfer's
@@ -1754,6 +1930,13 @@ bool SoundInterrupts(Vm& vm, bool idle) {
         if (s.transfer[core].function) vm.Call(s.transfer[core].function, {core, s.transfer[core].arg});
         else if (s.transfer_callback[core]) vm.Call(s.transfer_callback[core], {0});
     });
+    if (WavMarksEvery()) {                  // (PS2HOST_AUDIO_WAV_MARKS: the samples so far, and the clock at the last)
+        WavMarks& w = TheWavMarks();
+        const std::lock_guard<std::mutex> lock(w.m);
+        w.ref_frames = w.frames.load(std::memory_order_relaxed);
+        w.ref_clock_ns = ClockNs() - (vm.NowUs() - std::min(vm.NowUs(), s.spu.PlayedUs())) * 1000;
+        w.valid = true;
+    }
     return s.spu.PlayedUs() + 21 < now;     // a sample (20.8 us) or more to play
 }
 
@@ -1798,5 +1981,30 @@ std::string Format(Vm& vm, u32 format, const std::function<u32()>& next) {
     return out;
 }
 
+// (host tests: a read's drive time after a read that ended at next_lsn, busy till busy_until_us at sector_us.)
+u64 CdReadTimeUsForTest(u32 next_lsn, u64 busy_until_us, u32 sector_us, u64 now_us, u32 lsn, u32 sectors,
+                        u32 spindlctrl, bool cd) {
+    CdDrive d;
+    d.next_lsn = next_lsn;
+    d.busy_until_us = busy_until_us;
+    d.sector_us = sector_us;
+    return CdReadTime(d, now_us, lsn, sectors, spindlctrl, cd).us;
+}
+
 }  // namespace iop
+
+u64 WavSamplesSoFar() { return iop::TheWavMarks().frames.load(std::memory_order_relaxed); }
+
+void WavMarkBlank(u64 frame) {
+    const unsigned every = iop::WavMarksEvery();
+    if (!every || frame % every) return;
+    iop::WavMarks& w = iop::TheWavMarks();
+    const std::lock_guard<std::mutex> lock(w.m);
+    if (!w.valid) return;
+    // The blank's sample: the last tie's, on at 48 kHz by the clock since (or back, where the SPU2 mixed ahead).
+    const long long sample = (long long)w.ref_frames + ((long long)ClockNs() - (long long)w.ref_clock_ns) * 48 / 1000000;
+    std::fprintf(stderr, "[wav] blank %llu sample %lld (mixed %llu)\n", (unsigned long long)frame, sample,
+                 (unsigned long long)w.frames.load(std::memory_order_relaxed));
+}
+
 }  // namespace ps2host

@@ -153,6 +153,9 @@ bool VulkanGpu::Init(std::string* error) {
     logic_op = supported.logicOp == VK_TRUE;
     features.features.textureCompressionBC = supported.textureCompressionBC;     // texture packs' DDS
     bc = supported.textureCompressionBC == VK_TRUE;
+    // A fragment shader's store into a buffer: ZOP PAIR's check (gs_renderer.cpp PointwiseDepth), where offered.
+    features.features.fragmentStoresAndAtomics = supported.fragmentStoresAndAtomics;
+    fragment_stores = supported.fragmentStoresAndAtomics == VK_TRUE;
     // The sampler's own anisotropic filter (TEXTURE FILTERING FAST): where the device has it.
     features.features.samplerAnisotropy = supported.samplerAnisotropy;
     NoteAnisotropy(gpu, supported);
@@ -164,6 +167,16 @@ bool VulkanGpu::Init(std::string* error) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     const bool pipeline_stats = OfferPipelineStats(gpu, &stats, &extensions);
     if (pipeline_stats) chain.Add(&stats, &stats.pNext);
+    // The shuffle draws reading their own target (PS2HOST_GPU_SHUFFLE_DRAWS): a feedback-loop layout, where offered.
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT loop{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
+    const bool feedback_loop = OfferFeedbackLoop(gpu, &loop, &extensions);
+    if (feedback_loop) chain.Add(&loop, &loop.pNext);
+    // ...or an input attachment's read of their own pixel (PS2HOST_GPU_TARGET_USAGE=input), where offered.
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local_read_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    const bool local_read = OfferLocalRead(gpu, &local_read_features, &extensions);
+    if (local_read) chain.Add(&local_read_features, &local_read_features.pNext);
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &features;
     dci.queueCreateInfoCount = 1;
@@ -174,6 +187,8 @@ bool VulkanGpu::Init(std::string* error) {
     VkFloorUse(path, device_api);
     g_dynamic_blend = dynamic_blend;
     g_pipeline_stats = pipeline_stats;
+    g_feedback_loop = feedback_loop;
+    g_local_read = local_read;
     // Device functions stay the loader's (volkLoadInstance): they dispatch by
     // handle, so the window's device and this one can live side by side. volk
     // keeps one global table; loading a device into it would point the other

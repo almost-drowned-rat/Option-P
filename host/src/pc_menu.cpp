@@ -12,6 +12,7 @@
  *   F9, Esc, Circle    close
  */
 
+#include "ps2host/conformance.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -271,11 +272,15 @@ const std::vector<Choice>& Choices() {
          "BUTTON ICONS", {"AUTO", "PLAYSTATION", "XBOX", "NINTENDO"},
          "The controller's button icons: its own (AUTO), or always one set. Keyboard and mouse show their keys."},
         // The ports' rule: a LANGUAGE line for a disc with more than one (shown only when the port says so:
-        // SetLanguages); the game takes it at its next start, as the console's language.
-        {"Language", {"en", "fr", "de", "it", "ja", "es"}, {"English", "French", "German", "Italian", "Japanese", "Spanish"},
+        // SetLanguages); the game takes it at its next start, as the console's language. pl pb pt ru zh ko: ZOE's
+        // own subtitle translations (the maintainer 2026-12-18: 12 languages for each dub).
+        {"Language", {"en", "fr", "de", "it", "ja", "es", "pl", "pb", "pt", "ru", "zh", "ko"},
+         {"English", "French", "German", "Italian", "Japanese", "Spanish", "Polish", "Portuguese (Brazil)",
+          "Portuguese (Portugal)", "Russian", "Chinese", "Korean"},
          [] { return Setting("language", "en"); },
          [](const std::string& v) { SetSetting("language", v); },
-         "LANGUAGE", {"ENGLISH", "FRENCH", "GERMAN", "ITALIAN", "JAPANESE", "SPANISH"},
+         "LANGUAGE", {"ENGLISH", "FRENCH", "GERMAN", "ITALIAN", "JAPANESE", "SPANISH", "POLISH", "PORTUGUESE (BR)",
+                      "PORTUGUESE (PT)", "RUSSIAN", "CHINESE", "KOREAN"},
          "The game's language (subtitles and texts), at the next start."},
         // DUB (M9, the maintainer 2026-11-20): the voices, under LANGUAGE - only when the port has a second one to
         // play (SetDubs: ZOE's Japanese from the player's Japanese disc); at the next start.
@@ -910,6 +915,25 @@ void UpdateControls(WentDown went_down) {
 
 }  // namespace
 
+// The conformance dump's engine lines (ps2host/conformance.h).
+namespace conformance {
+void LogChoices() {
+    static const char* const kPages[] = {"main", "post", "rate", "render"};
+    for (const Choice& c : Choices()) {
+        std::string values, game_values;
+        for (const std::string& v : c.values) values += (values.empty() ? "" : ",") + v;
+        for (const std::string& v : c.game_values) game_values += (game_values.empty() ? "" : ",") + v;
+        const std::string now = c.get ? c.get() : std::string();
+        // shown/hidden: whether the player meets the line at all (Shown: BUTTON ICONS only where the port replaces
+        // the game's symbols, LANGUAGE only with SetLanguages of two or more) - the values are the choice's whole list
+        std::fprintf(stderr, "[conformance] choice %s | %s | %s | %s | %s | default %s | %s\n", c.label,
+                     c.page >= 0 && c.page < 4 ? kPages[c.page] : "?", now.c_str(), values.c_str(),
+                     game_values.c_str(), DefaultValue(c.label).c_str(), Shown(c) ? "shown" : "hidden");
+    }
+}
+}  // namespace conformance
+
+
 std::vector<PcSetting> PcSettings() {
     std::vector<PcSetting> settings;
     for (int i : AllChoices()) {
@@ -955,9 +979,15 @@ void ResetPcSetting(int index) {
     }
 }
 
-void SetLanguages(const std::vector<std::string>& languages) { Languages() = languages; }
+void SetLanguages(const std::vector<std::string>& languages) {
+    Languages() = languages;
+    std::string all;
+    for (const std::string& l : languages) all += (all.empty() ? "" : "|") + l;
+    conformance::Declare("languages", all);
+}
 
 void SetDubs(const std::vector<std::string>& dubs, bool (*available)()) {
+    conformance::Declare("dubs", std::to_string(dubs.size()));
     Dubs() = dubs;
     g_dubs_available = available;
 }
@@ -976,7 +1006,10 @@ bool SelectMenuActive() { return g_select_menu && Setting("select", "ours") != "
 
 void (*g_select_look)(bool open, int row) = nullptr;   // SetSelectMenuLook: the port draws it in the game's look
 
-void SetSelectMenuLook(void (*draw)(bool open, int row)) { g_select_look = draw; }
+void SetSelectMenuLook(void (*draw)(bool open, int row)) {
+    g_select_look = draw;
+    conformance::Declare("select menu look", draw ? "port" : "none");
+}
 
 void CloseQuitLook() {
     if (g_select_look) g_select_look(false, 0);
@@ -1013,7 +1046,10 @@ void SetSelectAllowed(bool (*allowed)()) { g_select_allowed = allowed; }
 bool SelectMenuHere() { return !g_select_allowed || g_select_allowed(); }
 void SetExitToMenu(void (*go)()) { g_exit_to_menu = go; }
 
-void EnableSelectMenu(bool on) { g_select_menu = on; }
+void EnableSelectMenu(bool on) {
+    g_select_menu = on;
+    conformance::Declare("select menu", on ? "on" : "off");
+}
 bool SelectMenuOpen() { return g_quit_open; }
 bool SelectToGame() { return !SelectMenuActive(); }
 
@@ -1231,6 +1267,7 @@ void OpenPcMenuControls() {
 }
 
 void SetControlsLook(void (*draw)(bool open, const std::vector<ControlsLine>& lines, int row)) {
+    conformance::Declare("controls look", draw ? "port" : "none");
     g_controls_look = draw;
 }
 

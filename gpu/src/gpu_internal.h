@@ -25,6 +25,7 @@ inline VkResult LoadVulkan() {
     return volkInitialize();
 }
 
+#include "ps2gpu/vk_floor_rule.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -107,6 +108,113 @@ inline bool OfferPipelineStats(VkPhysicalDevice gpu, VkPhysicalDevicePipelineExe
     std::fprintf(stderr, "[gpu] PS2HOST_PIPELINE_STATS: the device has no VK_KHR_pipeline_executable_properties\n");
     return false;
 }
+/* PS2HOST_GPU_SHUFFLE_DRAWS (P 2026-12-15): the 16-bit shuffles' moves and whole swaps as one fragment draw into the
+   target, not a compute pass over it (gs_renderer.cpp's RecordShuffle16). 1 (the default): all it can; 2: only those
+   that do not read their own target (no feedback loop asked of the device, the targets made as before); 0: none - the
+   compute passes as before 12-15 (for the A/B and the pixel comparison). 3: as 1, the targets made for an input
+   attachment's read of their own pixel (PS2HOST_GPU_TARGET_USAGE=input's default). Read once. */
+inline int ShuffleDrawsEnv() {
+    static const int mode = [] {
+        const char* e = std::getenv("PS2HOST_GPU_SHUFFLE_DRAWS");
+        return !e || !*e ? 1 : *e == '0' ? 0 : *e == '2' ? 2 : 1;
+    }();
+    return mode;
+}
+/* PS2HOST_GPU_TARGET_USAGE (P 2026-12-15): which usage bits the upscaled colour targets get besides COLOR_ATTACHMENT,
+   SAMPLED and TRANSFER - to measure which a driver lets go free (its compression): plain (none), loop (the feedback
+   loop's, where the device has it), input (an input attachment's, where the device has dynamic rendering local read)
+   or storage (STORAGE). Unset (P 2026-12-15, the usage matrix at 5x: input 53.2 / 53.5, loop 52.9 / 53.1, plain 51.1 /
+   51.3, storage 50.7 / 49.8 pictures a second; plain and input exact 42 of 42): the best the device has - input where
+   it has VK_KHR_dynamic_rendering_local_read, else loop where it has VK_EXT_attachment_feedback_loop_layout, else plain
+   (Android's system drivers, older Mesa: snapshots) - with SHUFFLE_DRAWS 1 (0 and 2: neither bit); STORAGE only by
+   PS2HOST_GPU_TARGET_STORAGE=1. SHUFFLE_DRAWS=3 with it unset: input. The shuffle draws that read their own target read it the way its usage allows - through
+   the feedback loop, an input attachment, or else a snapshot of the rectangle (a copy, then sampled): the same pixels
+   every way. Native targets keep STORAGE throughout. Read once. */
+enum TargetUsageChoice { kUsageDefault = -1, kUsagePlain = 0, kUsageLoop = 1, kUsageInput = 2, kUsageStorage = 3 };
+inline int TargetUsageEnv() {
+    static const int usage = [] {
+        const char* e = std::getenv("PS2HOST_GPU_TARGET_USAGE");
+        if (!e || !*e) {
+            const char* d = std::getenv("PS2HOST_GPU_SHUFFLE_DRAWS");
+            return d && *d == '3' ? int(kUsageInput) : int(kUsageDefault);
+        }
+        if (std::strcmp(e, "plain") == 0) return int(kUsagePlain);
+        if (std::strcmp(e, "loop") == 0) return int(kUsageLoop);
+        if (std::strcmp(e, "input") == 0) return int(kUsageInput);
+        if (std::strcmp(e, "storage") == 0) return int(kUsageStorage);
+        std::fprintf(stderr, "[gpu] PS2HOST_GPU_TARGET_USAGE=%s: not plain, loop, input or storage - as unset\n", e);
+        return int(kUsageDefault);
+    }();
+    return usage;
+}
+/* VK_EXT_attachment_feedback_loop_layout enabled on the device (OfferFeedbackLoop; whoever makes the device sets it):
+   a target can be its own draw's colour attachment and sampled texture at once - the shuffle draws that read the
+   target they write (gs_renderer.cpp). */
+inline std::atomic<bool> g_feedback_loop{false};
+inline bool OfferFeedbackLoop(VkPhysicalDevice gpu, VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT* f,
+                              std::vector<const char*>* extensions) {
+    // (Only where the targets may get its usage: PS2HOST_GPU_TARGET_USAGE unset or loop.)
+    if (ShuffleDrawsEnv() != 1 || (TargetUsageEnv() != kUsageDefault && TargetUsageEnv() != kUsageLoop)) return false;
+    std::uint32_t count = 0;
+    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr);
+    std::vector<VkExtensionProperties> offered(count);
+    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, offered.data());
+    bool has = false;
+    for (const VkExtensionProperties& x : offered)
+        has = has || std::strcmp(x.extensionName, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) == 0;
+    if (!has) return false;
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT query{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.pNext = &query;
+    vkGetPhysicalDeviceFeatures2(gpu, &f2);
+    if (!query.attachmentFeedbackLoopLayout) return false;
+    *f = VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
+    f->attachmentFeedbackLoopLayout = VK_TRUE;
+    extensions->push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+    return true;
+}
+/* VK_KHR_dynamic_rendering_local_read enabled on the device (OfferLocalRead; whoever makes the device sets it): a
+   target that is its own shuffle draw's colour attachment read as an input attachment at the fragment's own pixel
+   (PS2HOST_GPU_TARGET_USAGE unset or input, or SHUFFLE_DRAWS=3) - no feedback-loop usage on the targets then. (Both
+   extensions may be enabled at once: the targets' usage takes one, TargetFor's usage_at.) */
+inline std::atomic<bool> g_local_read{false};
+inline bool OfferLocalRead(VkPhysicalDevice gpu, VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR* f,
+                           std::vector<const char*>* extensions) {
+    if (ShuffleDrawsEnv() != 1 || (TargetUsageEnv() != kUsageInput && TargetUsageEnv() != kUsageDefault)) return false;
+    // (Said only where input was asked for: unset, a device without it simply takes the next way.)
+    const bool asked = TargetUsageEnv() == kUsageInput;
+    std::uint32_t count = 0;
+    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr);
+    std::vector<VkExtensionProperties> offered(count);
+    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, offered.data());
+    bool has = false;
+    for (const VkExtensionProperties& x : offered)
+        has = has || std::strcmp(x.extensionName, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) == 0;
+    if (!has) {
+        if (asked)
+            std::fprintf(stderr, "[gpu] PS2HOST_GPU_TARGET_USAGE=input: the device has no %s - snapshots instead\n",
+                         VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+        return false;
+    }
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR query{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.pNext = &query;
+    vkGetPhysicalDeviceFeatures2(gpu, &f2);
+    if (!query.dynamicRenderingLocalRead) {
+        if (asked)
+            std::fprintf(stderr, "[gpu] PS2HOST_GPU_TARGET_USAGE=input: dynamicRenderingLocalRead not offered - "
+                                 "snapshots instead\n");
+        return false;
+    }
+    *f = VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    f->dynamicRenderingLocalRead = VK_TRUE;
+    extensions->push_back(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+    return true;
+}
 /* The device's offer: true with `f3` filled in (all three on) and the extension's name added to `extensions` - the
    caller chains `f3` into its features and enables them, then sets g_dynamic_blend. */
 inline bool OfferDynamicBlend(VkPhysicalDevice gpu, VkPhysicalDeviceExtendedDynamicState3FeaturesEXT* f3,
@@ -181,6 +289,8 @@ inline std::atomic<std::uint64_t> g_gpu_ns{0};
 /* PS2HOST_GPU_PROFILE: the display's own GPU time, apart from the renderer's (its
    presents' command buffers: clear, AA / FSR, blit, overlay; and the paced copies). */
 inline std::atomic<std::uint64_t> g_display_present_ns{0}, g_display_copy_ns{0}, g_display_presents{0};
+/* ...of those presents, the ones that showed the post chain's last result again (PRESENT REUSE, present_reuse.h). */
+inline std::atomic<std::uint64_t> g_display_reused{0};
 /* PS2HOST_GPU_PROFILE: a present's steps, each from the end of the one before (timestamps at the bottom of the pipe:
    the GPU done with all before it): anti-aliasing, bloom, the label, scaling + sharpening, the window's blit +
    overlay (P 2026-12-10: God of War II's post at 1080 ~1.9 ms a picture, by step unknown). */
@@ -194,6 +304,9 @@ enum ProfileKind { kProfOther, kProfDraw, kProfSwizzle, kProfLinear, kProfMemory
                    kProfUpload, kProfClear, kProfDate, kProfReadback, kProfFromMemory, kProfDepthOut, kProfDepthIn,
                    kProfConvert, kProfShuffle, kProfKinds };
 inline std::atomic<std::uint64_t> g_profile_ns[kProfKinds] = {};
+/* PS2HOST_GPU_COUNT: the marks of each kind recorded (VulkanGpu::CountMark) - the non-draw work by kind, profiled or
+   not (RendererCounters' "work by kind"). */
+inline std::atomic<std::uint64_t> g_mark_counts[kProfKinds] = {};
 /* PS2HOST_GPU_PROFILE: the draws' time by their tag too (MarkDraw: the
    renderer's - its target and what kind of draw), for the report's list of
    the dearest. Only where the slots are retired, under the lock. */
@@ -256,6 +369,16 @@ public:
        buffer's start) counted as `kind` - a timestamp as the work before it
        ends. */
     void Mark(VkCommandBuffer c, int kind) {
+        CountMark(kind);
+        Stamp(c, kind);
+    }
+    /* PS2HOST_GPU_COUNT's "work by kind": each mark of a kind other than a draw counted, profiled or not (one load
+       and store - the recording thread's alone; read elsewhere only for the counts' line). */
+    static void CountMark(int kind) {
+        if (kind == kProfDraw || kind < 0 || kind >= kProfKinds) return;
+        g_mark_counts[kind].store(g_mark_counts[kind].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
+    void Stamp(VkCommandBuffer c, int kind) {
         if (!profile_ || marks_[current_].size() >= kMarks) return;
         vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile_,
                             std::uint32_t(current_) * kMarks + std::uint32_t(marks_[current_].size()));
@@ -266,8 +389,9 @@ public:
     void MarkDraw(VkCommandBuffer c, std::uint32_t tag) { MarkTagged(c, kProfDraw, tag); }
     /* Any kind's mark with a tag (draws, conversions: their maps in Retire). */
     void MarkTagged(VkCommandBuffer c, int kind, std::uint32_t tag) {
+        CountMark(kind);
         if (!profile_ || marks_[current_].size() >= kMarks) return;
-        Mark(c, kind);
+        Stamp(c, kind);
         tags_[current_].back() = tag;
     }
     /* Counts command buffers begun: what was set in one is not in the next. */
@@ -312,6 +436,7 @@ public:
     bool dual_source = false;       /* dualSrcBlend: the GS's blending */
     bool logic_op = false;          /* logicOp: FBMSK's partly masked channels */
     bool bc = false;                /* textureCompressionBC: texture packs' DDS uploaded as they are */
+    bool fragment_stores = false;   /* fragmentStoresAndAtomics: ZOP PAIR's check (PointwiseDepth) */
     /* samplerAnisotropy and its limit: TEXTURE FILTERING FAST's anisotropic filter in the GPU's sampler */
     bool sampler_anisotropy = false;
     float max_anisotropy = 1.0f;
@@ -523,36 +648,35 @@ inline std::uint32_t VkFloorDeviceApi(VkPhysicalDevice gpu, std::uint32_t instan
 /* The path a device can draw on under an instance of instance_api: kVk13, kVk11, or 0 (*missing then names what it
    lacks, for the log and the apology). */
 inline int VkFloorPath(VkPhysicalDevice gpu, std::uint32_t instance_api, std::string* missing) {
+    // The rule is ps2gpu/vk_floor_rule.h's (shared with the release launcher's check): the device's offer read here.
     const std::uint32_t api = VkFloorDeviceApi(gpu, instance_api);
-    if (api >= VK_API_VERSION_1_3) return kVk13;
-    if (api < VK_API_VERSION_1_1) {
-        if (missing) *missing = "Vulkan 1.1";
-        return 0;
+    Ps2gpuVkOffer offer{};
+    offer.api_major = VK_API_VERSION_MAJOR(api);
+    offer.api_minor = VK_API_VERSION_MINOR(api);
+    if (api >= VK_API_VERSION_1_1 && api < VK_API_VERSION_1_3) {
+        offer.dynamic_rendering_ext = VkHasDeviceExtension(gpu, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+        offer.extended_dynamic_state_ext = VkHasDeviceExtension(gpu, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+        offer.depth_stencil_resolve_ext = VkHasDeviceExtension(gpu, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+        offer.create_renderpass2_ext = VkHasDeviceExtension(gpu, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+        const bool below_12 = api < VK_API_VERSION_1_2;
+        if (offer.dynamic_rendering_ext && offer.extended_dynamic_state_ext &&
+            (!below_12 || (offer.depth_stencil_resolve_ext && offer.create_renderpass2_ext))) {
+            VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
+            VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+            dr.pNext = &eds;
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &dr;
+            vkGetPhysicalDeviceFeatures2(gpu, &f2);
+            offer.dynamic_rendering_feature = dr.dynamicRendering == VK_TRUE;
+            offer.extended_dynamic_state_feature = eds.extendedDynamicState == VK_TRUE;
+        }
     }
-    std::string lack;
-    auto need = [&](const char* name) {
-        if (!VkHasDeviceExtension(gpu, name)) lack += lack.empty() ? name : std::string(", ") + name;
-    };
-    need(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
-    need(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
-    if (api < VK_API_VERSION_1_2) {
-        need(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
-        need(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
-    }
-    if (lack.empty()) {
-        VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
-        VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
-        dr.pNext = &eds;
-        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        f2.pNext = &dr;
-        vkGetPhysicalDeviceFeatures2(gpu, &f2);
-        if (!dr.dynamicRendering) lack = "dynamicRendering";
-        if (!eds.extendedDynamicState) lack += lack.empty() ? "extendedDynamicState" : ", extendedDynamicState";
-    }
-    if (lack.empty()) return kVk11;
-    if (missing) *missing = "Vulkan 1.3, or 1.1 with " + lack;
-    return 0;
+    char lack[320];
+    const int path = ps2gpu_vk_floor(&offer, lack, sizeof lack);
+    if (!path && missing) *missing = lack;
+    return path == PS2GPU_VK_FLOOR_13 ? kVk13 : path == PS2GPU_VK_FLOOR_11 ? kVk11 : 0;
 }
 /* The features a path turns on, chained for vkCreateDevice (features.pNext = head; Add hangs more structs on), and
    the extensions it enables. Kept where it is made: the chain points into itself. */

@@ -132,6 +132,12 @@ inline int UtcOffsetMinutes(std::time_t when) {
     return days * 1440 + (local.tm_hour - utc.tm_hour) * 60 + (local.tm_min - utc.tm_min);
 }
 
+// ---- Text in a disc's legacy encoding to UTF-8 (a Japanese disc's subtitles: ZOE's are EUC-JP). The system's own
+// converter (Windows code pages 20932 / 932, iconv elsewhere - Linux and Android), so no port needs a platform
+// header for it (consolidation A.10, Z18). "" where the system cannot convert.
+enum class TextEncoding { kEucJp, kShiftJis };
+std::string ToUtf8(const std::string& bytes, TextEncoding from);
+
 // ---- Dialogs (the player's PC, before the window opens).
 // A message box with OK; `error` for the error icon, a warning's otherwise.
 void ShowMessage(const char* title, const std::string& text, bool error);

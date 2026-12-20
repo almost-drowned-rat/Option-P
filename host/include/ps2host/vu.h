@@ -78,9 +78,20 @@ public:
     /* ...or, when set, a packet's quadwords a contiguous run of words at a
        time (as data memory holds them; a run ends where memory wraps). */
     std::function<void(const u32* words, u32 count)> on_kick_block;
+    /* whole_kicks, optional (2026-12-15): room for a whole XGKICK's `count` words where they are to go, or nullptr
+       (then it goes through on_kick_block as before) - and the words there, complete. One copy out of data memory
+       instead of three (the block's own buffer, the filter's copy, the GS feed's): PCSX2 copies a kick once too. */
+    /* Plain functions (2026-12-15), called once a kick each: no std::function between the kick and the ring. */
+    u32* (*on_kick_reserve)(u32 count) = nullptr;
+    void (*on_kick_commit)(u32* words, u32 count) = nullptr;
+    /* Optional: called as a run that kicked ends (Run) - a receiver that takes the kicks of a run without
+       handing each on (the GS feed's GsWordsCommit with hold) hands them on here. */
+    void (*on_kicks_end)() = nullptr;
     /* Instruction memory was written (MPG, or a store into it): compiled
        programs are compared with it again before they next run. */
     void MicroWritten() { ++micro_generation_; }
+    /* Counts those: the same as before means instruction memory was not written since (for tests and counts). */
+    u64 micro_generation() const { return micro_generation_; }
 
     /* Runs from instruction address `pc` (bytes) to the end of the program;
        returns the instruction pairs executed. Stops after `limit` regardless. */
@@ -92,6 +103,9 @@ public:
     /* Compiled programs entered, found with other code in memory than they
        were compiled from, and the bytes compared to tell. */
     u64 compiled_entries() const { return compiled_entries_; }
+    /* Of those entries, the ones a block went straight on into at a jump to a register's address, without
+       coming back to Run's loop (vu_core.h: PS2HOST_VU_JUMP) - none in a build that does not go straight on. */
+    u64 jumps_on() const { return jumps_on_; }
     u64 compiled_stale() const { return compiled_stale_; }
     u64 compiled_checked() const { return compiled_checked_; }
     u64 kicks() const { return kicks_; }
@@ -145,8 +159,8 @@ private:
     std::vector<std::uint8_t> own_micro_, own_data_;
     u32 data_mask_;                 /* in quadwords */
     u64 pairs_ = 0, kicks_ = 0, compiled_pairs_ = 0, compiled_entries_ = 0, compiled_stale_ = 0,
-        compiled_checked_ = 0;
-    std::vector<u64> start_counts_;         // runs started, by pair address (starts() as a map)
+        compiled_checked_ = 0, jumps_on_ = 0;
+    std::vector<u64> start_counts_;        // runs started, by pair address (starts() as a map)
     std::vector<u64> start_pairs_;          // pairs run, by the pair address the run started at
     std::vector<u64> interpreted_from_;     // interpreted pairs, by the pair address the interpreter took over at
     mutable std::map<u32, u64> starts_;
@@ -192,12 +206,15 @@ private:
        produced so far, and what is still on its way to the lower's view. */
     u32 mac_latest_ = 0, status_latest_ = 0, clip_latest_ = 0;
     struct FlagWrite { u64 ready; u32 mac, status, clip; bool sets_mac, sets_clip; };
-    /* In the order they were set, which is the order they land in (each
-       lands 4 cycles after it was set, and time only goes forward): a ring,
-       flag_head_ the oldest. */
+    /* In the order they land in: a ring, flag_head_ the oldest. An FMAC's
+       land 4 cycles after it was set, so in the order they were set; a CLIP's
+       g_vu_clip_latency cycles after (4 unless the game sets less: God of War
+       2) - one queued with a shorter wait goes in before those landing later
+       (SortLastFlag; MAC and CLIP are apart, so only the time decides). */
     FlagWrite flag_queue_[8] = {};
     int flag_head_ = 0, flag_count_ = 0;
     void PushFlags(const FlagWrite& write);   /* (vu_core.h) */
+    void SortLastFlag();                      /* (vu_core.h) the newest entry to its place by `ready` */
     void Land();                    /* results whose time has come (a look, inline) */
     void LandNow();                 /* ...landing them */
     void LandAll();
@@ -228,6 +245,13 @@ Vu& Vu0();
    start, before any run). */
 bool VuRelaxedProgramsLinked();
 void UseRelaxedVuPrograms();
+
+/* The cycles after a CLIP from which FCGET / FCAND / FCOR / FCEQ see its judgement: game.json "vu_clip_latency"
+   (1-4, default 4 as every FMAC flag; God of War I / II 2 - their clipper reads it 2 and 3 pairs after, P
+   2026-12-19). main.cpp sets it before any run (kGameVuClipLatency); the game's generated VU code is built with
+   the same (vurecomp --clip-latency). */
+extern int g_vu_clip_latency;
+void SetVuClipLatency(int cycles);
 
 }  // namespace ps2host
 

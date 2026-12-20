@@ -1,0 +1,63 @@
+{
+ "format": 1,
+ "hot_paths": [
+  {
+   "name": "frame end",
+   "forms": [
+    {
+     "signature": "62:4cab2a7a96fd3ae2",
+     "back": 0,
+     "window_hash": "12:bd51a8756be16e7c",
+     "source": "SCES_542.06 0x00186C00"
+    },
+    {
+     "signature": "56:eedad240b22cb979",
+     "back": 0,
+     "window_hash": "12:bd51a8756be16e7c",
+     "source": "SCES_531.33 0x0017A378"
+    }
+   ],
+   "helper": "ps2host::frame_pacing::WaitWhileOne + SleepOn",
+   "note": "its wait for the picture's end asleep; the port keeps the game's own calls around it (God of War II: flag 0x2D7A94)"
+  },
+  {
+   "name": "movie vertical blank (2 handlers)",
+   "forms": [
+    {
+     "signature": "73:f1fb2ffd954b3dc8",
+     "back": 0,
+     "window_hash": "12:4ae2fabdbd00c099",
+     "source": "SCES_542.06 0x002A8930"
+    },
+    {
+     "signature": "73:f1fb2ffd954b3dc8",
+     "back": 0,
+     "window_hash": "12:4ae2fabdbd00c099",
+     "source": "SCES_531.33 0x0026DB20"
+    }
+   ],
+   "helper": "ps2host::frame_pacing::MovieCadence::Blank",
+   "note": "both handlers share one MovieCadence: queue count + blank counter (God of War II: 0x33E240 / 0x33E264)",
+   "copies": 2
+  },
+  {
+   "name": "picture-end wait",
+   "forms": [
+    {
+     "signature": "22:a0f78633c1461e4c",
+     "back": 0,
+     "window_hash": "12:f7140079f4e8f560",
+     "source": "SCES_542.06 0x0018ABC8"
+    },
+    {
+     "signature": "22:a0f78633c1461e4c",
+     "back": 0,
+     "window_hash": "12:f7140079f4e8f560",
+     "source": "SCES_531.33 0x00183968"
+    }
+   ],
+   "helper": "ps2host::frame_pacing::PictureEndWait",
+   "note": "give it the flag its lui/lw read and its spin count (God of War II: 0x2D7A94)"
+  }
+ ]
+}

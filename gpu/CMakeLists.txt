@@ -124,6 +124,30 @@ add_custom_command(OUTPUT ${out}
     DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/zop.frag ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
     COMMENT "glslang zop.frag (from a table)")
 list(APPEND PS2GPU_SHADER_HEADERS ${out})
+# ...and each pixel from its own (an integer scale over whole pages: the table's mapping is the pixel's own).
+set(out ${PS2GPU_SHADER_DIR}/zop_frag_own.h)
+add_custom_command(OUTPUT ${out}
+    COMMAND ${ps2gpu_glslang} -V --target-env vulkan1.3 -DZOP_OWN --vn spirv_zop_frag_own
+            -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/zop.frag
+    DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/zop.frag ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
+    COMMENT "glslang zop.frag (each pixel its own)")
+list(APPEND PS2GPU_SHADER_HEADERS ${out})
+# ...with ZOP PAIR's check (a pixel on its own that would not come back the same sets the pair's flag),
+set(out ${PS2GPU_SHADER_DIR}/zop_frag_check.h)
+add_custom_command(OUTPUT ${out}
+    COMMAND ${ps2gpu_glslang} -V --target-env vulkan1.3 -DZOP_OWN -DZOP_CHECK --vn spirv_zop_frag_check
+            -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/zop.frag
+    DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/zop.frag ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
+    COMMENT "glslang zop.frag (each pixel its own, the pair's check)")
+list(APPEND PS2GPU_SHADER_HEADERS ${out})
+# ...and the pair's second over the strips alone (zop_pair.vert).
+set(out ${PS2GPU_SHADER_DIR}/zop_pair_vert.h)
+add_custom_command(OUTPUT ${out}
+    COMMAND ${ps2gpu_glslang} -V --target-env vulkan1.3 --vn spirv_zop_pair_vert
+            -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/zop_pair.vert
+    DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/zop_pair.vert ${ps2gpu_glslang_dep}
+    COMMENT "glslang zop_pair.vert")
+list(APPEND PS2GPU_SHADER_HEADERS ${out})
 # PS2HOST_GPU_WHATIF=minfrag's fragment shader (gs_min.frag), as gs.frag: two outputs, and one.
 foreach(variant dual single)
     set(out ${PS2GPU_SHADER_DIR}/gs_min_frag_${variant}.h)
@@ -155,6 +179,61 @@ add_custom_command(OUTPUT ${out}
     DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/shuffle16.comp ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
     COMMENT "glslang shuffle16.comp (32-bit words)")
 list(APPEND PS2GPU_SHADER_HEADERS ${out})
+# The 16-bit shuffle (RGBA8, and through the words) and the view conversion from a source that is no storage image,
+# sampled (P 2026-12-15, PS2HOST_GPU_TARGET_STORAGE=0).
+foreach(variant shuffle16_sampled shuffle16_sampled_words convert_sampled)
+    set(out ${PS2GPU_SHADER_DIR}/${variant}_comp.h)
+    if(variant STREQUAL "convert_sampled")
+        set(source convert.comp)
+        set(define -DSAMPLED_SOURCE)
+    elseif(variant STREQUAL "shuffle16_sampled_words")
+        set(source shuffle16.comp)
+        set(define -DSAMPLED_SOURCE -DWORDS)
+    else()
+        set(source shuffle16.comp)
+        set(define -DSAMPLED_SOURCE)
+    endif()
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${ps2gpu_glslang} -V --target-env vulkan1.3 ${define} --vn spirv_${variant}_comp
+                -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/${source}
+        DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/${source} ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
+        COMMENT "glslang ${source} (${variant}: the source sampled)")
+    list(APPEND PS2GPU_SHADER_HEADERS ${out})
+endforeach()
+# The 16-bit shuffles' moves and whole swaps as a fragment draw into the target (P 2026-12-15, PS2HOST_GPU_SHUFFLE_DRAWS):
+# the same source as a fragment shader - from a colour image, and from a depth buffer; and the target its own source
+# read as an input attachment (PS2HOST_GPU_TARGET_USAGE=input).
+# (chain_draw / depth_chain_draw, PS2HOST_GPU_SHUFFLE_CHAIN: consecutive shuffles on one target as one draw.)
+foreach(variant draw depth_draw input_draw chain_draw depth_chain_draw)
+    set(out ${PS2GPU_SHADER_DIR}/shuffle16_${variant}_frag.h)
+    if(variant STREQUAL "depth_draw")
+        set(define -DDEPTH_SOURCE)
+    elseif(variant STREQUAL "input_draw")
+        set(define -DINPUT_SELF)
+    elseif(variant STREQUAL "chain_draw")
+        set(define -DINPUT_SELF -DCHAIN)
+    elseif(variant STREQUAL "depth_chain_draw")
+        set(define -DDEPTH_SOURCE -DCHAIN)
+    else()
+        set(define)
+    endif()
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${ps2gpu_glslang} -V --target-env vulkan1.3 -S frag -DFRAGMENT ${define}
+                --vn spirv_shuffle16_${variant}_frag
+                -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/shuffle16.comp
+        DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/shuffle16.comp ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
+        COMMENT "glslang shuffle16.comp (${variant}, a fragment shader)")
+    list(APPEND PS2GPU_SHADER_HEADERS ${out})
+endforeach()
+# Depth into a colour target that is no storage image, drawn (P 2026-12-15, PS2HOST_GPU_TARGET_STORAGE=0): zconvert.comp
+# as a fragment shader.
+set(out ${PS2GPU_SHADER_DIR}/zconvert_draw_frag.h)
+add_custom_command(OUTPUT ${out}
+    COMMAND ${ps2gpu_glslang} -V --target-env vulkan1.3 -S frag -DFRAGMENT --vn spirv_zconvert_draw_frag
+            -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/zconvert.comp
+    DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/zconvert.comp ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
+    COMMENT "glslang zconvert.comp (a fragment shader)")
+list(APPEND PS2GPU_SHADER_HEADERS ${out})
 # The swizzle straight to and from a colour target (a storage image).
 set(out ${PS2GPU_SHADER_DIR}/swizzle_image_comp.h)
 add_custom_command(OUTPUT ${out}
@@ -162,6 +241,14 @@ add_custom_command(OUTPUT ${out}
             -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/swizzle.comp
     DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/swizzle.comp ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
     COMMENT "glslang swizzle.comp (a target's image)")
+list(APPEND PS2GPU_SHADER_HEADERS ${out})
+# ...to memory from a target that is no storage image, sampled (P 2026-12-15, PS2HOST_GPU_TARGET_STORAGE=0).
+set(out ${PS2GPU_SHADER_DIR}/swizzle_sampled_comp.h)
+add_custom_command(OUTPUT ${out}
+    COMMAND ${ps2gpu_glslang} -V --target-env vulkan1.3 -DIMAGE_SAMPLED --vn spirv_swizzle_sampled_comp
+            -o ${out} ${CMAKE_CURRENT_LIST_DIR}/shaders/swizzle.comp
+    DEPENDS ${CMAKE_CURRENT_LIST_DIR}/shaders/swizzle.comp ${PS2GPU_SHADER_INCLUDES} ${ps2gpu_glslang_dep}
+    COMMENT "glslang swizzle.comp (a target's image, sampled)")
 list(APPEND PS2GPU_SHADER_HEADERS ${out})
 # The texture decode straight into a texture's image (a storage image).
 set(out ${PS2GPU_SHADER_DIR}/decode_image_comp.h)

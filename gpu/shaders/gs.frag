@@ -37,7 +37,7 @@ layout(std430, set = 1, binding = 0) readonly buffer Clut { uint clut[256]; };
 layout(std430, set = 1, binding = 1) readonly buffer ClutRing { uint ring[]; };
 
 layout(push_constant) uniform Params {
-    layout(offset = 16) uint textured;
+    layout(offset = 16) uint textured;  // bit 0 (any bit) textured; bit 1: the 1:1 copy address (Copy11)
     uint tfx;           // 0 MODULATE, 1 DECAL, 2 HIGHLIGHT, 3 HIGHLIGHT2
     uint tcc;           // the texel's alpha counts
     uint atst;          // 0 NEVER, 1 ALWAYS, 2 LESS, 3 LEQUAL, 4 EQUAL, 5 GEQUAL, 6 GREATER, 7 NOTEQUAL
@@ -73,6 +73,11 @@ layout(push_constant) uniform Params {
 layout(constant_id = 0) const uint kFeatures = 0xFFFFFFFFu;
 const uint kTextured = 1u, kReplaced = 2u, kMip = 4u, kLinear = 8u, kExpand = 16u, kFine = 32u, kSnap = 64u,
            kFog = 128u, kAlphaTest = 256u, kPabe = 512u, kLogic = 1024u, kSixteen = 2048u;
+// The diagnosis what-ifs below (blend_ops bit 22, bits 26-27: PS2HOST_GPU_WHATIF=flat, PS2HOST_GPU_WHATIF_TEXSTEPS):
+// in the shader only when one is set (gs_renderer.cpp's MakePipeline: outside the pipeline key, one setting for the
+// whole run). Their branches cost ~36 of ~172 instructions a pixel, never taken (NVIDIA's counters through
+// RenderDoc, God of War II's fight at 5x; P 2026-12-16).
+const uint kWhatIf = 65536u;
 bool Has(uint feature) { return (kFeatures & feature) != 0u; }
 const float kEdge = 1.0 / 16384.0;       // Sample's nudge past a texel's edge
 
@@ -140,7 +145,9 @@ vec4 Unpack(uint w) { return Expand(vec4(float(w & 255u), float((w >> 8) & 255u)
 // The GS's bilinear step c0 + floor((c1 - c0) * f / 16) on all four bytes of two texel words at once: as
 // (c0 * (16 - f) + c1 * f) >> 4 (the same integer - 16 * c0 is whole), two bytes a 32-bit word in 16-bit lanes
 // (at most 255 * 16, twelve bits: the shift's spill from the upper lane lands in bits 12-15, masked off). For
-// texels Expand leaves as they are (no kExpand): no conversion to float before the last step (Sample).
+// texels Expand leaves as they are (no kExpand): no conversion to float before the last step (Sample). God of War
+// II's fight with TEXTURE FILTERING ACCURATE at 1080: +7 % a picture, 56 replays byte for byte (P 2026-12-12); the
+// expanded kinds too (TEXA, CLUT on the words first) were as exact but no faster - left on the float steps.
 uint LerpWords(uint a, uint b, uint f) {
     const uint g = 16u - f;
     const uint rb = (((a & 0x00FF00FFu) * g + (b & 0x00FF00FFu) * f) >> 4) & 0x00FF00FFu;
@@ -341,11 +348,24 @@ vec2 g_hw_dx = vec2(0.0), g_hw_dy = vec2(0.0);
 bool HardwareFiltered() { return ((p.blend_ops >> 17) & 1u) != 0u; }
 bool AnisoByHardware() { return ((p.bilinear >> 12) & 1u) != 0u; }
 vec4 HardwareSample(vec2 uv) {
+    // p.bilinear bit 13 (a target read through the sampler, gs_renderer.cpp): the coordinate kept within CLAMP's or
+    // the region's texels - p.minu .. p.maxv in sixteenths of a GS texel; bit 14: its alpha TA0 (a 24-bit read).
+    if (((p.bilinear >> 13) & 1u) != 0u) {
+        uv = clamp(uv, vec2(float(p.minu), float(p.minv)) / 16.0, vec2(float(p.maxu), float(p.maxv)) / 16.0);
+        // (Rounded down, a hair over: the GS's bilinear steps truncate - a game's blur chain through its scratch
+        // buffers came out ~5 of 255 brighter rounded to nearest; a texel read whole stays itself.)
+        vec4 t = floor(textureLod(texture_image, uv / vec2(ImageSize()), 0.0) * 255.0 + 1.0 / 64.0);
+        if (((p.bilinear >> 14) & 1u) != 0u) t.a = Ta0();
+        return t;
+    }
     // blend_ops bit 23 (no anisotropic filter): one level, one filter either way - the footprint decides nothing,
     // level 0 sampled as such (the same texels and weights; textureGrad cost more per pixel).
     if (((p.blend_ops >> 23) & 1u) != 0u)
         return floor(textureLod(texture_image, uv / vec2(ImageSize()), 0.0) * 255.0 + 0.5);
-    return floor(textureGrad(texture_image, uv / vec2(ImageSize()), g_hw_dx, g_hw_dy) * 255.0 + 0.5);
+    // The footprint from the coordinate's own derivatives (texture(), as PCSX2 samples): textureGrad's explicit ones
+    // cost ~0.5 ms a picture of God of War II at 5x on NVIDIA (RenderDoc, P 2026-12-16) for the same texels -
+    // they differ only where a clamp above bends the coordinate (a sprite's edge pixels: its footprint there).
+    return floor(texture(texture_image, uv / vec2(ImageSize())) * 255.0 + 0.5);
 }
 vec4 AnisoSample(vec2 uv, int n, bool linear) {
     if (!linear || g_taps <= 1) return Sample(uv, n, linear);
@@ -389,6 +409,21 @@ vec4 Sample(vec2 uv) {
     return floor(c0 + (c1 - c0) * f + 0.5);
 }
 
+// THE 1:1 COPY ADDRESS (P 2026-12-18; gs_renderer.cpp's Copy11Batch, p.textured bit 1; PS2HOST_GPU_COPY11=0: off): a
+// batch the renderer found to be sprites copied texel for texel from a target at the same whole scale (S = X + 0.5,
+// T = Y + 0.5, Q = 1, whole GS ends, nearest, CLAMP both ways, the range's bounds the sprite's own or - at the target's
+// outer edge - half a texel in): the texel main's GS-exact way takes is then the image pixel itself, clamped to the
+// range's bounds at the scale - without its derivatives, ScaleBack's divisions and the GS texel's clamp. Only in a
+// pipeline with kFine and kSnap (every other has none of it). God of War II's PSMT8H alpha pass at 5x, one draw a
+// picture: 0.62 -> 0.32 ms in RenderDoc, the same bytes (capture 6949).
+bool Copy11() { return Has(kFine) && Has(kSnap) && (p.textured & 2u) != 0u; }
+vec4 Copy11Texel() {
+    const vec2 k = vec2(Scale()) / 1024.0, size = vec2(TextureSize());
+    const vec2 lo = min(range.xy, range.zw), hi = max(range.xy, range.zw);
+    const ivec2 a = ivec2(floor(lo * size * k + kEdge)), b = ivec2(floor(hi * size * k + kEdge));
+    return Fetch(min(clamp(ivec2(gl_FragCoord.xy), a, b), ImageSize() - 1));
+}
+
 // TEST's alpha test (ATST, AREF) on the pixel's alpha.
 bool AlphaPasses(uint a) {
     switch (p.atst) {
@@ -414,7 +449,7 @@ void main() {
     vec4 v = round(shade * 255.0);
     // blend_ops bit 22: PS2HOST_GPU_WHATIF=flat (diagnosis only - WRONG pictures): the vertex colour and nothing
     // else - the draws' cost without the shader's own work (blending, depth and the passes as they are).
-    if (((p.blend_ops >> 22) & 1u) != 0u) {
+    if (Has(kWhatIf) && ((p.blend_ops >> 22) & 1u) != 0u) {
         colour = v / 255.0;
 #ifndef SINGLE_OUTPUT
         factor = vec4(v.a / 128.0);
@@ -423,89 +458,98 @@ void main() {
     }
     vec4 c = v;
     if (Has(kTextured) && p.textured != 0u) {
-        vec2 uv = coordinate.xy / coordinate.z * vec2(TextureSize());
-        // A texture drawn larger (Sample's nearest): the coordinate's step to this image pixel from where its GS
-        // pixel samples - how far into the GS pixel it lies (s - x, scale.glsl, at the TARGET's internal
-        // resolution: GS pixels an image pixel, from gs_at's steps) times the coordinate's steps a GS pixel.
-        // A target at 1x: none.
-        // A texture at the PS2's resolution copied texel for texel onto a target drawn larger (a sprite one texel a
-        // GS pixel, axis-aligned - kSnap's draws only): sampled where the GS pixel samples, as the GS does - at the
-        // image pixel's own place, half a texel's step put the texel's edge inside the GS pixel and half its image
-        // pixels read the neighbour (God of War II's comb through its 64-wide scratch buffer at 1x: each pass moved
-        // the shadow mask's lower and right image rows one GS pixel over - streaks at 4x; P 2026-12-01).
-        const bool snap_target = Has(kSnap) && ((p.blend_ops >> 8) & 255u) > 1u;
-        if (Fine() || snap_target) {
-            const vec2 per = abs(vec2(dFdx(gs_at.x), dFdy(gs_at.y)));  // GS pixels an image pixel
-            const uvec2 q = max(uvec2(round(1024.0 / max(per, vec2(1e-3)))), uvec2(1024u));
-            const vec2 k = vec2(q) / 1024.0;
-            const vec2 step_x = dFdx(uv) * k.x, step_y = dFdy(uv) * k.y;  // texels a GS pixel
-            const bool copy = all(lessThan(abs(step_x - vec2(1.0, 0.0)), vec2(1.0 / 64.0))) &&
-                              all(lessThan(abs(step_y - vec2(0.0, 1.0)), vec2(1.0 / 64.0)));
-            // Where the pixel lies in its GS pixel (ScaleBack's divisions) only where it is used: a target read
-            // finely (Fine), or a copy sprite (bit 20: PS2HOST_GPU_NO_COPY_SNAP). Every other textured draw on an
-            // upscaled target discarded it - and paid ~2.8 ms a frame for it (God of War II at 5x, P1's nosnap
-            // what-if on a9d0468). The same values where it is used.
-            const bool copy_snap = copy && ((p.blend_ops >> 20) & 1u) == 0u;
-            if (Fine() || copy_snap) {
-                const uvec2 pixel = uvec2(gl_FragCoord.xy);
-                vec2 into = (vec2(pixel) + 0.5) / k - 0.5 - vec2(ScaleBack(pixel, q));
-                into = mix(vec2(0.0), into, greaterThan(q, uvec2(1024u)));    // an axis at 1x: on the sample
-                g_to_sample = into.x * step_x + into.y * step_y;
-                if (!Fine()) {
-                    uv -= g_to_sample;
-                    g_to_sample = vec2(0.0);
+        vec4 t;
+        if (Copy11()) {
+            // (The renderer's per-batch choice: one branch for the whole draw - derivatives below stay uniform.)
+            t = Copy11Texel();
+        } else {
+            vec2 uv = coordinate.xy / coordinate.z * vec2(TextureSize());
+            // A texture drawn larger (Sample's nearest): the coordinate's step to this image pixel from where its GS
+            // pixel samples - how far into the GS pixel it lies (s - x, scale.glsl, at the TARGET's internal
+            // resolution: GS pixels an image pixel, from gs_at's steps) times the coordinate's steps a GS pixel.
+            // A target at 1x: none.
+            // A texture at the PS2's resolution copied texel for texel onto a target drawn larger (a sprite one texel
+            // a GS pixel, axis-aligned - kSnap's draws only): sampled where the GS pixel samples, as the GS does - at
+            // the image pixel's own place, half a texel's step put the texel's edge inside the GS pixel and half its
+            // image pixels read the neighbour (God of War II's comb through its 64-wide scratch buffer at 1x: each
+            // pass moved the shadow mask's lower and right image rows one GS pixel over - streaks at 4x; P 2026-12-01).
+            // (blend_ops bit 20: no copy in the batch - gs_renderer.cpp's SPRITE COPY TEST, or
+            // PS2HOST_GPU_NO_COPY_SNAP: the copy test below left out, its derivatives and steps a pixel's cost for
+            // nothing.)
+            const bool copies = ((p.blend_ops >> 20) & 1u) == 0u;
+            const bool snap_target = Has(kSnap) && ((p.blend_ops >> 8) & 255u) > 1u && copies;
+            if (Fine() || snap_target) {
+                const vec2 per = abs(vec2(dFdx(gs_at.x), dFdy(gs_at.y)));  // GS pixels an image pixel
+                const uvec2 q = max(uvec2(round(1024.0 / max(per, vec2(1e-3)))), uvec2(1024u));
+                const vec2 k = vec2(q) / 1024.0;
+                const vec2 step_x = dFdx(uv) * k.x, step_y = dFdy(uv) * k.y;  // texels a GS pixel
+                const bool copy = all(lessThan(abs(step_x - vec2(1.0, 0.0)), vec2(1.0 / 64.0))) &&
+                                  all(lessThan(abs(step_y - vec2(0.0, 1.0)), vec2(1.0 / 64.0)));
+                // Where the pixel lies in its GS pixel (ScaleBack's divisions) only where it is used: a target read
+                // finely (Fine), or a copy sprite (bit 20: PS2HOST_GPU_NO_COPY_SNAP). Every other textured draw on an
+                // upscaled target discarded it - and paid ~2.8 ms a frame for it (God of War II at 5x, P1's nosnap
+                // what-if on a9d0468). The same values where it is used.
+                const bool copy_snap = copy && copies;
+                if (Fine() || copy_snap) {
+                    const uvec2 pixel = uvec2(gl_FragCoord.xy);
+                    vec2 into = (vec2(pixel) + 0.5) / k - 0.5 - vec2(ScaleBack(pixel, q));
+                    into = mix(vec2(0.0), into, greaterThan(q, uvec2(1024u)));    // an axis at 1x: on the sample
+                    g_to_sample = into.x * step_x + into.y * step_y;
+                    if (!Fine()) {
+                        uv -= g_to_sample;
+                        g_to_sample = vec2(0.0);
+                    }
                 }
             }
-        }
-        // TEXTURE FILTERING FAST's footprint (HardwareSample), from the coordinates before any clamp below.
-        if (Has(kLinear) && (HardwareFiltered() || AnisoByHardware())) {
-            g_hw_dx = dFdx(uv) / vec2(ImageSize());
-            g_hw_dy = dFdy(uv) / vec2(ImageSize());
-        }
-        // ANISOTROPIC FILTER's footprint (AnisoSample), from the coordinates before any clamp below.
-        if (Has(kLinear) && (p.bilinear >> 28) != 0u) {
-            const vec2 dx = dFdx(uv), dy = dFdy(uv);
-            const float lx = length(dx), ly = length(dy);
-            // The short way at least a texel: on a target drawn larger it is often less (a floor at 2.4x: ~0.2
-            // across, ~3 along), and major / minor then took 15 taps a fifth of a texel apart over the 3 texels
-            // 3 cover (P 2026-12-10: God of War II's ANISOTROPIC FILTER 16x, +2.2 ms a 1080 fight picture).
-            const float major = max(lx, ly), minor = max(min(lx, ly), 1.0);
-            if (major > 1.0) {
-                g_major = lx >= ly ? dx : dy;
-                g_major_length = major;
-                g_taps = int(min(ceil(major / minor), float(1u << (p.bilinear >> 28))));
+            // TEXTURE FILTERING FAST's footprint (HardwareSample), from the coordinates before any clamp below.
+            if (Has(kLinear) && (HardwareFiltered() || AnisoByHardware())) {
+                g_hw_dx = dFdx(uv) / vec2(ImageSize());
+                g_hw_dy = dFdy(uv) / vec2(ImageSize());
             }
-        }
-        // A sprite on a target drawn larger: sampled as finely as the target
-        // is drawn, within the coordinates the GS reads at its first and last
-        // pixels (gs_renderer.cpp's DrawTriangles: further, where it meets
-        // another), and - REPEAT, the sprite within one copy of the texture -
-        // not wrapping round to its far side (a tile's edge: seams).
-        const uint snap = (p.blend_ops >> 8) & 255u;
-        if (Has(kSnap) && snap > 1u) {
-            const vec2 size = vec2(TextureSize());
-            const vec2 lo = min(range.xy, range.zw), hi = max(range.xy, range.zw);
-            uv = clamp(uv, lo * size, hi * size);
-            const float inset = p.bilinear != 0u ? 0.5 : 0.001;
-            if (p.wms == 0u && lo.x >= 0.0 && hi.x <= 1.0) uv.x = clamp(uv.x, inset, size.x - inset);
-            if (p.wmt == 0u && lo.y >= 0.0 && hi.y <= 1.0) uv.y = clamp(uv.y, inset, size.y - inset);
-        }
-        // The footprint in a replacement's texels, from the coordinates before
-        // the sprite's clamp above (whose edges would read as a large one).
-        vec4 t;
-        if (Replaced()) {
-            const vec2 k = vec2(ReplacedSize(0)) / vec2(TextureSize());
-            const vec2 r = coordinate.xy / coordinate.z * vec2(TextureSize()) * k;
-            const vec2 dx = dFdx(r), dy = dFdy(r);
-            t = ReplacedSample(uv * k, sqrt(max(dot(dx, dx), dot(dy, dy))));
-        } else {
-            t = Sample(uv);
+            // ANISOTROPIC FILTER's footprint (AnisoSample), from the coordinates before any clamp below.
+            if (Has(kLinear) && (p.bilinear >> 28) != 0u) {
+                const vec2 dx = dFdx(uv), dy = dFdy(uv);
+                const float lx = length(dx), ly = length(dy);
+                // The short way at least a texel: on a target drawn larger it is often less (a floor at 2.4x: ~0.2
+                // across, ~3 along), and major / minor then took 15 taps a fifth of a texel apart over the 3 texels
+                // 3 cover (P 2026-12-10: God of War II's ANISOTROPIC FILTER 16x, +2.2 ms a 1080 fight picture).
+                const float major = max(lx, ly), minor = max(min(lx, ly), 1.0);
+                if (major > 1.0) {
+                    g_major = lx >= ly ? dx : dy;
+                    g_major_length = major;
+                    g_taps = int(min(ceil(major / minor), float(1u << (p.bilinear >> 28))));
+                }
+            }
+            // A sprite on a target drawn larger: sampled as finely as the target
+            // is drawn, within the coordinates the GS reads at its first and last
+            // pixels (gs_renderer.cpp's DrawTriangles: further, where it meets
+            // another), and - REPEAT, the sprite within one copy of the texture -
+            // not wrapping round to its far side (a tile's edge: seams).
+            const uint snap = (p.blend_ops >> 8) & 255u;
+            if (Has(kSnap) && snap > 1u) {
+                const vec2 size = vec2(TextureSize());
+                const vec2 lo = min(range.xy, range.zw), hi = max(range.xy, range.zw);
+                uv = clamp(uv, lo * size, hi * size);
+                const float inset = p.bilinear != 0u ? 0.5 : 0.001;
+                if (p.wms == 0u && lo.x >= 0.0 && hi.x <= 1.0) uv.x = clamp(uv.x, inset, size.x - inset);
+                if (p.wmt == 0u && lo.y >= 0.0 && hi.y <= 1.0) uv.y = clamp(uv.y, inset, size.y - inset);
+            }
+            // The footprint in a replacement's texels, from the coordinates before
+            // the sprite's clamp above (whose edges would read as a large one).
+            if (Replaced()) {
+                const vec2 k = vec2(ReplacedSize(0)) / vec2(TextureSize());
+                const vec2 r = coordinate.xy / coordinate.z * vec2(TextureSize()) * k;
+                const vec2 dx = dFdx(r), dy = dFdy(r);
+                t = ReplacedSample(uv * k, sqrt(max(dot(dx, dx), dot(dy, dy))));
+            } else {
+                t = Sample(uv);
+            }
         }
         // blend_ops bits 26-27: PS2HOST_GPU_WHATIF_TEXSTEPS=1 / 2 / 3 (diagnosis only - WRONG pictures): a textured
         // draw's shading stopped after the sample (1), the texture function (2) or fog (3) - where the ~2.45 ms of
         // textured shading at 5x goes (P1's blanktex split, 12-04).
         // (Not with SOFT DATE: bit 18, its radius in bits 24-31.)
-        const uint steps = ((p.blend_ops >> 18) & 1u) == 0u ? (p.blend_ops >> 26) & 3u : 0u;
+        const uint steps = Has(kWhatIf) && ((p.blend_ops >> 18) & 1u) == 0u ? (p.blend_ops >> 26) & 3u : 0u;
         if (steps == 1u) {
             colour = t / 255.0;
 #ifndef SINGLE_OUTPUT
@@ -530,7 +574,7 @@ void main() {
         c = min(c, vec4(255.0));
     }
     // (WHATIF_TEXSTEPS 2: after the texture function. Not with SOFT DATE: bit 18, its radius in bits 24-31.)
-    const uint whatif_steps = ((p.blend_ops >> 18) & 1u) == 0u ? (p.blend_ops >> 26) & 3u : 0u;
+    const uint whatif_steps = Has(kWhatIf) && ((p.blend_ops >> 18) & 1u) == 0u ? (p.blend_ops >> 26) & 3u : 0u;
     if (whatif_steps == 2u) {
         colour = c / 255.0;
 #ifndef SINGLE_OUTPUT

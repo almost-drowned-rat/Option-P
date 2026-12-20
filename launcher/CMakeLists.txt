@@ -71,7 +71,24 @@ add_executable(ps2_launcher WIN32
     ${CMAKE_CURRENT_LIST_DIR}/launcher.c
     ${setup_ui}
     ${CMAKE_CURRENT_LIST_DIR}/sha256.c
+    ${CMAKE_CURRENT_LIST_DIR}/system_check.c
     ${CMAKE_CURRENT_LIST_DIR}/zip_read.c)
+# The system check (system_check.c, A.14): the game's Vulkan floor rule (engine/gpu/include/ps2gpu/vk_floor_rule.h)
+# and the Vulkan headers SDL3 carries (src/video/khronos) - the loader itself is opened at run time, nothing linked.
+if(PS2_LAUNCHER_SDL3)
+    set(launcher_khronos ${PS2_LAUNCHER_SDL3}/src/video/khronos)
+else()
+    set(launcher_khronos ${sdl3_SOURCE_DIR}/src/video/khronos)
+endif()
+target_include_directories(ps2_launcher PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../gpu/include ${launcher_khronos})
+set(PS2_LAUNCHER_NEED_RAM_MB "" CACHE STRING "the system check's RAM need, MB (empty: launcher.c's)")
+set(PS2_LAUNCHER_NEED_DISK_MB "" CACHE STRING "the system check's free disk need, MB (empty: launcher.c's)")
+if(PS2_LAUNCHER_NEED_RAM_MB)
+    target_compile_definitions(ps2_launcher PRIVATE PS2_LAUNCHER_NEED_RAM_MB=${PS2_LAUNCHER_NEED_RAM_MB})
+endif()
+if(PS2_LAUNCHER_NEED_DISK_MB)
+    target_compile_definitions(ps2_launcher PRIVATE PS2_LAUNCHER_NEED_DISK_MB=${PS2_LAUNCHER_NEED_DISK_MB})
+endif()
 # CHD disc images (the build reads them as an .iso, launcher.c chd_to_iso): libchdr (BSD-3-Clause, the engine's copy,
 # host/third_party/libchdr) - its miniz (the same 11.3.2 as third_party/miniz's header) gives zip_read its inflate.
 set(CHDR_WANT_TESTS OFF CACHE BOOL "" FORCE)

@@ -14,6 +14,7 @@
 #include "ps2host/disc.h"
 #include "ps2host/host.h"
 #include "ps2host/run.h"
+#include "ps2host/vu.h"
 #include "ps2host/settings.h"
 #include "ps2host/vif.h"
 #include "ps2platform/platform.h"
@@ -32,6 +33,18 @@ extern const ps2host::OverlayEntry kGuestOverlays[];
 extern const std::size_t kGuestOverlayCount;
 extern const ps2host::RelocatableEntry kGuestRelocatables[];
 extern const std::size_t kGuestRelocatableCount;
+extern const char* const kGameSettingDefaults[];      // game.json's setting_defaults (port.py dispatch_source)
+extern const int kGameVuClipLatency;                  // game.json's vu_clip_latency (port.py dispatch_source)
+
+namespace {
+/* game.json's setting defaults, before the port's code (RegisterGameOverrides may set its own over them) and before
+   ps2host::Main - so a --gs-replay or a leg starts with the renderer the game ships with (consolidation A.18). And
+   its VU clip-flag latency, which its generated VU code was built with too (vurecomp --clip-latency). */
+void ApplyGameSettingDefaults() {
+    for (const char* const* d = kGameSettingDefaults; d[0] && d[1]; d += 2) ps2host::SetSettingDefault(d[0], d[1]);
+    ps2host::SetVuClipLatency(kGameVuClipLatency);
+}
+}  // namespace
 #ifdef PS2HOST_PGO_GENERATE
 extern "C" int __llvm_profile_write_file(void);   // PS2HOST_PGO=generate (LLVM's profile runtime)
 #endif
@@ -216,6 +229,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[unpack] cannot open the game's disc %s\n", argv[i + 1]);
                 return 2;
             }
+        ApplyGameSettingDefaults();
         RegisterGameOverrides();
         const ps2host::ExtraDiscUnpacker unpack = ps2host::GetExtraDiscUnpacker();
         const bool ok = unpack && unpack(image, folder);
@@ -248,6 +262,7 @@ int main(int argc, char** argv) {
     ps2host::RegisterFunctions(kGuestFunctions, kGuestFunctionCount);
     ps2host::RegisterOverlays(kGuestOverlays, kGuestOverlayCount);
     ps2host::RegisterRelocatables(kGuestRelocatables, kGuestRelocatableCount);
+    ApplyGameSettingDefaults();
     RegisterGameOverrides();
     const int code = ps2host::Main(argc, argv);
     // RECOMP OPTIONS' RESTART NOW: the same executable again, as it was started (its command line, the

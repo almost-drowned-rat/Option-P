@@ -15,12 +15,30 @@
 // Where source and destination are one image, the bridge lets through only texels in the pixel's own word: read here
 // before this invocation writes it, and no other invocation writes it.
 
+// FRAGMENT (shuffle16_draw_frag / shuffle16_depth_draw_frag, P 2026-12-15, PS2HOST_GPU_SHUFFLE_DRAWS): the same
+// source built as a fragment shader for the moves (flags 2048) and whole swaps (flags 32768) the renderer records as
+// one full-rectangle draw into the target - each fragment its image pixel, the result into the written channels
+// through the pipeline's colour write mask (the bridge takes this way only where FRAME's mask writes whole bytes, so
+// the bits of a written channel are all the shuffle's and the channels it does not write are left as they are). The
+// texel's arithmetic is the compute pass's own (MoveTexel, Written): the same values. The source a sampled image
+// (texelFetch at the same image pixel, no filtering); the target itself in a feedback-loop layout where it is its own
+// source. No target image, no table, no shared memory.
+#ifdef FRAGMENT
+#define SOURCE_SET 0
+#define MEMORY_SET 1
+layout(location = 0) out vec4 o_colour;
+#else
+#define SOURCE_SET 1
+#define MEMORY_SET 3
 layout(local_size_x = 8, local_size_y = 8) in;
+#endif
 
 // WORDS (shuffle16_words_comp, P1 2026-12-11): the target and the source through their R32_UINT views (MakeImage's
 // `words`, the same memory) - each pixel's word loaded and stored as it is, no float conversion either way (the moves:
 // God of War II's three whole-picture moves a frame, ~1.35 ms a picture at 4.5x against ~0.7 ms of their traffic).
-#ifdef WORDS
+#ifdef FRAGMENT
+// (The target is the draw's colour attachment.)
+#elif defined(WORDS)
 layout(set = 0, binding = 0, r32ui) uniform uimage2D target;
 uint LoadTarget(ivec2 at) { return imageLoad(target, at).r; }
 void StoreTarget(ivec2 at, uint word) { imageStore(target, at, uvec4(word)); }
@@ -33,9 +51,18 @@ void StoreTarget(ivec2 at, uint word) { imageStore(target, at, unpackUnorm4x8(wo
 // as the CT24 / CT32 view at its base would hold it once converted from the depth (zconvert.comp: the same image pixel
 // of the depth for each of the view's), without making that view (God of War II's comb: the view converted at each
 // comb, ~0.6 ms a picture at 5x, P1 12-04). A Z24 word's top byte, which the depth does not hold: memory's (set 3).
+// INPUT_SELF (shuffle16_input_draw_frag, with FRAGMENT; P 2026-12-15, PS2HOST_GPU_TARGET_USAGE=input): the draw's own
+// target read as an input attachment (dynamic rendering local read, its colour attachment 0) - only where the target
+// is its own source, which the draw reads at the fragment's own pixel alone (MoveTexel's and the swap's `at`).
 #ifdef DEPTH_SOURCE
-layout(set = 1, binding = 0) uniform sampler2D depth_source;         // Z / 2^32
-layout(std430, set = 3, binding = 0) readonly buffer Memory { uint mem[]; };
+layout(set = SOURCE_SET, binding = 0) uniform sampler2D depth_source;        // Z / 2^32
+layout(std430, set = MEMORY_SET, binding = 0) readonly buffer Memory { uint mem[]; };
+#elif defined(INPUT_SELF)
+layout(input_attachment_index = 0, set = SOURCE_SET, binding = 0) uniform subpassInput self_target;
+#elif defined(FRAGMENT) || defined(SAMPLED_SOURCE)
+// (SAMPLED_SOURCE, shuffle16_sampled_comp / shuffle16_sampled_words_comp, P 2026-12-15: the compute pass with a source
+// that is no storage image - PS2HOST_GPU_TARGET_STORAGE=0 - sampled as FRAGMENT's: the same words.)
+layout(set = SOURCE_SET, binding = 0) uniform sampler2D source;              // RGBA8, read by texelFetch
 #elif defined(WORDS)
 layout(set = 1, binding = 0, r32ui) uniform readonly uimage2D source;
 #else
@@ -158,6 +185,10 @@ uvec2 Pixel16(uint half_word, uint bp, uint bw, uint psm) {
 ivec2 SourceSize() {
 #ifdef DEPTH_SOURCE
     return textureSize(depth_source, 0);
+#elif defined(INPUT_SELF)
+    return ivec2(0x40000000);   // (no size to ask: only the fragment's own pixel is read, inside the image)
+#elif defined(FRAGMENT) || defined(SAMPLED_SOURCE)
+    return textureSize(source, 0);
 #else
     return imageSize(source);
 #endif
@@ -176,6 +207,12 @@ uint SourceWord(ivec2 at, uvec2 s) {
     const float d = texelFetch(depth_source, zat, 0).r;
     const uint z = d >= 1.0 ? 0xFFFFFFFFu : uint(d * 4294967296.0);
     return p.img_psm == PSMZ24 ? (z & 0xFFFFFFu) | (memory & 0xFF000000u) : z;
+#elif defined(INPUT_SELF)
+    // (`at` is the fragment's own pixel here: the attachment's value there, k / 255 back to k exactly.)
+    return packUnorm4x8(subpassLoad(self_target));
+#elif defined(FRAGMENT) || defined(SAMPLED_SOURCE)
+    // (The texel as the storage image's load gives it: k / 255 back to k exactly.)
+    return packUnorm4x8(texelFetch(source, at, 0));
 #elif defined(WORDS)
     return imageLoad(source, at).r;
 #else
@@ -241,6 +278,132 @@ uint TexelAt(uvec2 s, uint half_of, uvec2 sub, uvec2 sq) {
     return (p.flags & 8u) != 0u ? To16(word) : (word >> (16u * half_of)) & 0xFFFFu;
 }
 
+// A move's (flags 2048, below) texel for image pixel `at`: the 16-bit value its half takes, before TEXA and FRAME's
+// mask (Written). The compute pass's and the draw's (FRAGMENT) alike - one body, the same values.
+uint MoveTexel(ivec2 at, uvec2 sq) {
+    const uint sh = uint(p.dv);
+#ifdef DEPTH_SOURCE
+    // (A depth source: the texel's CT32-view pixel the GS pixel XOR (qx0, qy0) - the Z formats' block XOR, God of
+    // War II's Z16-over-Z24 comb shuffles, 3 of its 10 moves - read as TexelAt reads it, converted from the depth.)
+    const uvec2 pixel = ScaleBackFast(uvec2(at), sq), sub = uvec2(at) - ScaleEdge(pixel, sq);
+    const uvec2 s = pixel ^ uvec2(uint(p.qx0), uint(p.qy0));
+    // flags 4096 (P1 2026-12-11; the bridge: the low half of a Z24 / Z32 buffer's word through its CT32 view XOR
+    // (32, 16) - the Z formats' block XOR, so the depth's own pixel of that word is `pixel` itself): the depth at
+    // this very image pixel, where TexelAt and SourceWord would land on it too - neither GS pixel in row or
+    // column 0 (whose squares hold the image's first pixels), both squares the same size each way, inside the
+    // depth image. The low 16 bits are the depth's alone (no memory). Elsewhere, as below.
+    bool same = (p.flags & 4096u) != 0u && all(greaterThan(pixel, uvec2(0u))) && all(greaterThan(s, uvec2(0u))) &&
+                all(lessThan(pixel, uvec2(p.img_w, p.img_h)));
+    if (same) {
+        const uvec2 span_p = max(ScaleEdge(pixel + 1u, sq), ScaleMid(pixel, sq) + 1u) - ScaleMid(pixel, sq);
+        const uvec2 span_s = max(ScaleEdge(s + 1u, sq), ScaleMid(s, sq) + 1u) - ScaleMid(s, sq);
+        const ivec2 size = textureSize(depth_source, 0);
+        same = all(equal(span_p, span_s)) && all(lessThan(at, size)) &&
+               all(lessThan(ivec2(ScaleMid(s, sq) + sub), size));
+    }
+    // (flags 16384, PS2HOST_GPU_WHATIF=movezsame: the same pixel's depth everywhere it lies inside - diagnosis.)
+    if ((p.flags & 16384u) != 0u) same = all(lessThan(at, textureSize(depth_source, 0)));
+    if ((p.flags & 8192u) != 0u) return 0u;    // (PS2HOST_GPU_WHATIF=movezfree: the source not read - WRONG pictures)
+    if (same) {
+        const float d = texelFetch(depth_source, at, 0).r;
+        return (d >= 1.0 ? 0xFFFFFFFFu : uint(d * 4294967296.0)) & 0xFFFFu;
+    }
+    return TexelAt(s, sh, sub, sq);
+#else
+    return (SourceWord(min(at, SourceSize() - 1), uvec2(0u)) >> (16u * sh)) & 0xFFFFu;
+#endif
+}
+
+#if defined(FRAGMENT) && defined(CHAIN)
+// THE SHUFFLE CHAINS (shuffle16_chain_draw_frag with INPUT_SELF, shuffle16_depth_chain_draw_frag with DEPTH_SOURCE;
+// P 2026-12-15, PS2HOST_GPU_SHUFFLE_CHAIN): consecutive moves within the target and whole swaps over one rectangle -
+// and with DEPTH_SOURCE one move from the depth buffer among them - as one draw: the target's own pixel read once (an
+// input attachment), each step's arithmetic on the word in turn (the separate draws' own: MoveTexel's self read, the
+// swap, Written - each step reading the word as the steps before left it, as each separate draw read the attachment
+// the one before had stored), the word written once through the union of the steps' write masks. A self step in one
+// uint (bit 31 there; 0 swap; 1 the source half; 2 the half written; 3 AEM; 4 FBA; 8-15 TA0; 16-23 TA1; 24-27 the
+// bytes written, R .. A), in fields of the push constants the fragment build does not read otherwise: dst_bp, dst_bw
+// before the depth step, dst_view, view_bp after it. The depth step: the push constants as the depth draw's.
+#ifdef DEPTH_SOURCE
+layout(input_attachment_index = 0, set = 2, binding = 0) uniform subpassInput chain_target;
+#define CHAIN_TARGET chain_target
+#else
+#define CHAIN_TARGET self_target
+#endif
+
+// A step's bytes written: bit i of `m` the word's byte i.
+uint ChainBytes(uint m) {
+    return ((m & 1u) != 0u ? 0xFFu : 0u) | ((m & 2u) != 0u ? 0xFF00u : 0u) | ((m & 4u) != 0u ? 0xFF0000u : 0u) |
+           ((m & 8u) != 0u ? 0xFF000000u : 0u);
+}
+
+// Written's, with a step's TEXA and FBA and its 16-bit half's written bits `w16` (the bytes the step writes of it).
+uint ChainWritten(uint old16, uint v16, uint st, uint w16) {
+    const uint ta0 = (st >> 8u) & 0xFFu, ta1 = (st >> 16u) & 0xFFu;
+    const uint alpha = (v16 & 0x8000u) != 0u ? ta1 : ((st & 8u) != 0u && (v16 & 0x7FFFu) == 0u) ? 0u : ta0;
+    const uint out16 = (v16 & 0x7FFFu) | ((alpha >= 0x80u || (st & 16u) != 0u) ? 0x8000u : 0u);
+    return (old16 & ~w16) | (out16 & w16);
+}
+
+uint ChainStep(uint w, uint st) {
+    if ((st & 0x80000000u) == 0u) return w;
+    const uint mask = (st >> 24u) & 15u;
+    uint n;
+    if ((st & 1u) != 0u) {
+        // The whole swap's (main below): each half the other's, through Written (its FRAME bits the same each half).
+        const uint w16 = ChainBytes(mask & 3u);
+        const uint lo = w & 0xFFFFu, hi = w >> 16u;
+        n = ChainWritten(lo, hi, st, w16) | (ChainWritten(hi, lo, st, w16) << 16u);
+    } else {
+        // A move within the target (MoveTexel's self read: the source half of the pixel's own word).
+        const uint du = (st >> 2u) & 1u, sh = (st >> 1u) & 1u;
+        const uint w16 = ChainBytes((mask >> (2u * du)) & 3u);
+        n = ChainWritten(0u, (w >> (16u * sh)) & 0xFFFFu, st, w16) << (16u * du);
+    }
+    const uint b = ChainBytes(mask);
+    return (w & ~b) | (n & b);
+}
+
+void main() {
+    uint w = packUnorm4x8(subpassLoad(CHAIN_TARGET));      // (k / 255 back to k exactly)
+    w = ChainStep(w, p.dst_bp);
+    w = ChainStep(w, p.dst_bw);
+#ifdef DEPTH_SOURCE
+    {
+        // The depth move's draw (main below): its half, its FRAME bytes.
+        const uvec2 sq = uvec2(max(p.scale_x, 1024u), max(p.scale_y, 1024u));
+        const uint du = uint(p.du);
+        const uint n = Written(0u, MoveTexel(ivec2(gl_FragCoord.xy), sq)) << (16u * du);
+        const uint m = (((p.write16 & 0xFFu) != 0u ? 1u : 0u) | ((p.write16 & 0xFF00u) != 0u ? 2u : 0u)) << (2u * du);
+        const uint b = ChainBytes(m);
+        w = (w & ~b) | (n & b);
+    }
+#endif
+    w = ChainStep(w, p.dst_view);
+    w = ChainStep(w, p.view_bp);
+    o_colour = unpackUnorm4x8(w);
+}
+#elif defined(FRAGMENT)
+// The draw (PS2HOST_GPU_SHUFFLE_DRAWS): one fragment an image pixel of the rectangle (the scissor - the compute pass's
+// dispatch bounds, ScaleEdge of the rectangle's GS pixels, inside the image); the word the compute pass would store,
+// of which the write mask keeps the channels the shuffle writes. A move's other half and the bits of a written half's
+// unwritten byte are the mask's to keep (the bridge sends only byte-aligned FRAME masks), so `old` is 0 here.
+void main() {
+    const uvec2 sq = uvec2(max(p.scale_x, 1024u), max(p.scale_y, 1024u));
+    const ivec2 at = ivec2(gl_FragCoord.xy);
+#ifndef DEPTH_SOURCE
+    if ((p.flags & 32768u) != 0u) {
+        // A whole swap: the target is its own source (a feedback loop - this fragment reads its own pixel, which no
+        // other fragment of the draw writes, before writing it).
+        const uint word = SourceWord(at, uvec2(0u));
+        const uint lo = word & 0xFFFFu, hi = word >> 16u;
+        o_colour = unpackUnorm4x8(Written(lo, hi) | (Written(hi, lo) << 16u));
+        return;
+    }
+#endif
+    o_colour = unpackUnorm4x8(Written(0u, MoveTexel(at, sq)) << (16u * uint(p.du)));
+}
+#else
 // The GS pixels a workgroup's 8x8 image pixels lie in (at most 9 each way, at any internal resolution of 1x and up):
 // each one's addresses worked out once, by one invocation, into shared memory - then each image pixel its own
 // invocation as before, its loads and stores side by side with its neighbours'. (7c04e3f's invocation a GS pixel,
@@ -376,41 +539,9 @@ void main() {
     // pixel, at the same scale: the dispatch is that rectangle, and each image pixel moves its half - God of War II's
     // comb (G into A and back, the whole picture, ~7 a frame) without the arithmetic. The same pixels as below.
     if ((p.flags & 2048u) != 0u) {
-        const uint h = uint(p.du), sh = uint(p.dv);
+        const uint h = uint(p.du);
         uint value = LoadTarget(at);
-#ifdef DEPTH_SOURCE
-        // (A depth source: the texel's CT32-view pixel the GS pixel XOR (qx0, qy0) - the Z formats' block XOR, God of
-        // War II's Z16-over-Z24 comb shuffles, 3 of its 10 moves - read as TexelAt reads it, converted from the depth.)
-        const uvec2 pixel = ScaleBackFast(uvec2(at), sq), sub = uvec2(at) - ScaleEdge(pixel, sq);
-        const uvec2 s = pixel ^ uvec2(uint(p.qx0), uint(p.qy0));
-        // flags 4096 (P1 2026-12-11; the bridge: the low half of a Z24 / Z32 buffer's word through its CT32 view XOR
-        // (32, 16) - the Z formats' block XOR, so the depth's own pixel of that word is `pixel` itself): the depth at
-        // this very image pixel, where TexelAt and SourceWord would land on it too - neither GS pixel in row or
-        // column 0 (whose squares hold the image's first pixels), both squares the same size each way, inside the
-        // depth image. The low 16 bits are the depth's alone (no memory). Elsewhere, as below.
-        bool same = (p.flags & 4096u) != 0u && all(greaterThan(pixel, uvec2(0u))) && all(greaterThan(s, uvec2(0u))) &&
-                    all(lessThan(pixel, uvec2(p.img_w, p.img_h)));
-        if (same) {
-            const uvec2 span_p = max(ScaleEdge(pixel + 1u, sq), ScaleMid(pixel, sq) + 1u) - ScaleMid(pixel, sq);
-            const uvec2 span_s = max(ScaleEdge(s + 1u, sq), ScaleMid(s, sq) + 1u) - ScaleMid(s, sq);
-            const ivec2 size = textureSize(depth_source, 0);
-            same = all(equal(span_p, span_s)) && all(lessThan(at, size)) &&
-                   all(lessThan(ivec2(ScaleMid(s, sq) + sub), size));
-        }
-        // (flags 16384, PS2HOST_GPU_WHATIF=movezsame: the same pixel's depth everywhere it lies inside - diagnosis.)
-        if ((p.flags & 16384u) != 0u) same = all(lessThan(at, textureSize(depth_source, 0)));
-        uint v16;
-        if ((p.flags & 8192u) != 0u) {
-            v16 = 0u;     // (PS2HOST_GPU_WHATIF=movezfree: the source not read - diagnosis, WRONG pictures)
-        } else if (same) {
-            const float d = texelFetch(depth_source, at, 0).r;
-            v16 = (d >= 1.0 ? 0xFFFFFFFFu : uint(d * 4294967296.0)) & 0xFFFFu;
-        } else {
-            v16 = TexelAt(s, sh, sub, sq);
-        }
-#else
-        const uint v16 = (SourceWord(min(at, SourceSize() - 1), uvec2(0u)) >> (16u * sh)) & 0xFFFFu;
-#endif
+        const uint v16 = MoveTexel(at, sq);
         const uint old16 = (value >> (16u * h)) & 0xFFFFu;
         value = (value & ~(0xFFFFu << (16u * h))) | (Written(old16, v16) << (16u * h));
         StoreTarget(at, value);
@@ -470,3 +601,4 @@ void main() {
     }
     StoreTarget(at, value);
 }
+#endif  // (FRAGMENT: the compute pass's own above)

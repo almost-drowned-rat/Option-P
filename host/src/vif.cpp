@@ -24,6 +24,7 @@
 #include <cstring>
 #include <string>
 
+#include "ps2host/diag.h"
 #include "ps2host/dma.h"
 #include "ps2host/memory.h"
 #include "ps2host/vif1_split.h"
@@ -46,18 +47,12 @@ struct VifWatch {
     std::vector<std::uint32_t> quads;
     unsigned long long from = 0;
     std::atomic<int> left{200};
-    VifWatch() {
-        const char* list = std::getenv("PS2HOST_VIF_WATCH");
-        if (!list) return;
-        for (const char* p = list; *p;) {
-            char* end = nullptr;
-            const unsigned long q = std::strtoul(p, &end, 16);
-            if (end == p) break;
-            quads.push_back(std::uint32_t(q) & 0x3FF);
-            p = *end == ',' ? end + 1 : end;
-        }
-        if (const char* f = std::getenv("PS2HOST_VIF_WATCH_FROM")) from = std::strtoull(f, nullptr, 10);
-        if (const char* m = std::getenv("PS2HOST_VIF_WATCH_MAX")) left = std::atoi(m);
+    VifWatch() {        // diag.h's switches: vif_watch (hex quadwords), vif_watch_from, vif_watch_max
+        for (const auto& r : DiagValues("vif_watch", 16).ranges)
+            for (std::uint64_t q = r.first; q <= r.second && quads.size() < 1024; ++q)
+                quads.push_back(std::uint32_t(q) & 0x3FF);
+        from = static_cast<unsigned long long>(DiagInt("vif_watch_from", 0));
+        left = int(DiagInt("vif_watch_max", 200));
         on = !quads.empty();
     }
     // The UNPACK being watched, dumped from VU1 memory when its data is all in (WatchDone): the worker has the

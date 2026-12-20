@@ -18,6 +18,8 @@ games/*/src/
 games/*/overlays/*/src/
 games/*/include/*/
 !games/*/include/ps2/
+# games/*/port/discovered.txt is tracked (never ignore it): the run-time discovered list, addresses only - a
+# build input the next machine needs (port.py discoveries_path).
 
 # Python
 __pycache__/

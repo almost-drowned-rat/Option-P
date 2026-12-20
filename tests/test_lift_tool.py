@@ -23,10 +23,10 @@ class Verdicts:
         self.known, self.told, self.saved = dict(known or {}), [], False
         self.from_cache = set()             # (Option P's verdicts.py: the addresses taken from the cache)
 
-    def get(self, text, abi):
+    def get(self, text, abi, context=None):
         return self.known.get(text)
 
-    def put(self, text, abi, outcome):
+    def put(self, text, abi, outcome, context=None):
         self.told.append(outcome)
 
     def save(self):

@@ -48,6 +48,7 @@
 #include "ps2host/profile.h"
 #include "ps2host/timeline.h"
 #include "ps2host/run.h"
+#include "ps2host/stage2_split.h"
 #include "ps2host/vif1_split.h"
 #include "ps2host/vu.h"
 
@@ -179,6 +180,7 @@ struct Stage2 {
         return u32(std::clamp<unsigned long>(n, 1ul, 1024ul));
     }();
 
+    // hot-path: VIF1 stage 2 (VU1 and the GS)
     void Run() {
         t_on_worker = true;
         FastThread();
@@ -187,10 +189,15 @@ struct Stage2 {
         if (SampleVif1Thread() && !(std::getenv("PS2HOST_SAMPLE_VIF1_STAGE") &&
                                     std::atoi(std::getenv("PS2HOST_SAMPLE_VIF1_STAGE")) == 1))
             StartSampler();
+        // PS2HOST_STAGE2_SPLIT=1 (stage2_split.h): this thread's time by what it is doing; null without it. The
+        // thread starts idle; a batch of records is the record loop's, each record's work its kind's.
+        StartStage2Split();
+        Stage2Split* const split = Stage2SplitHere();
         Vu& vu = Vu1();
         for (;;) {
             u64 t = tail.load(std::memory_order_relaxed);
             u64 h = head.load(std::memory_order_acquire);
+            if (split) split->Switch(Stage2Split::kIdle);
             if (t == h) {
                 for (int spins = 0; spins < 2000 && t == h && !stop.load(std::memory_order_relaxed); ++spins) {
                     SpinPause();
@@ -208,6 +215,7 @@ struct Stage2 {
                 }
             }
             const auto began = std::chrono::steady_clock::now();
+            if (split) split->Switch(Stage2Split::kLoop);
             u32 since_advance = 0;
             while (t != h) {
                 const u32* e = &ring[t & kRingMask];
@@ -267,7 +275,29 @@ struct Stage2 {
         for (u64 w = from; w < end; w += 16) PrefetchRead(&ring[w & kRingMask]);
     }
 
+    // PS2HOST_STAGE2_SPLIT: a record's category and what it counts (its words; an MPG word that changed memory is
+    // counted where it is found).
+    static int SplitCat(u32 kind) {
+        switch (kind) {
+            case kApply: return Stage2Split::kApply;
+            case kUnpack: return Stage2Split::kUnpack;
+            case kStart: return Stage2Split::kRun;
+            case kMicro: return Stage2Split::kMicro;
+            case kDirect: return Stage2Split::kDirect;
+            default: return Stage2Split::kFunction;
+        }
+    }
+    static void SplitCount(Stage2Split& split, u32 kind, u32 words) {
+        split.Add(Stage2Split::kRecords);
+        if (kind == kApply) split.Add(Stage2Split::kApplyWords, words);
+        else if (kind == kUnpack) split.Add(Stage2Split::kUnpackWords, words - kUnpackHeader);
+        else if (kind == kMicro) split.Add(Stage2Split::kMicroWords, words - 1);
+        else if (kind == kDirect) split.Add(Stage2Split::kDirectWords, words - 3);
+    }
+
     static void RunRecord(Vu& vu, u32 kind, const u32* p, u32 words) {
+        Stage2Scope split(SplitCat(kind));
+        if (split.split()) SplitCount(*split.split(), kind, words);
         switch (kind) {
             case kApply:                // the shadow's marked fields into VU1's data memory
                 for (u32 i = 0; i < words;) {           // runs (FlushShadow): first | fields << 12 | count << 16
@@ -298,12 +328,11 @@ struct Stage2 {
                 vu.itop = p[3];
                 vu.Run(p[1] ? vu.resume : p[0]);
                 break;
-            case kMicro: {
-                const std::size_t at = p[0] & (vu.micro.size() - 1);
-                if (std::memcmp(vu.micro.data() + at, &p[1], 4) != 0) {
-                    std::memcpy(vu.micro.data() + at, &p[1], 4);
-                    vu.MicroWritten();
-                }
+            case kMicro: {          // an MPG upload's run of words (FlushMicro): the address, then the words
+                const u64 generation = vu.micro_generation();
+                Vif1ApplyMicro(vu, p[0], p + 1, words - 1);
+                if (split.split() && vu.micro_generation() != generation)
+                    split.split()->Add(Stage2Split::kMicroChanged);         // (runs that changed memory)
                 break;
             }
             case kDirect: {
@@ -332,8 +361,33 @@ struct Stage2 {
 
 Stage2* g_stage2 = nullptr;
 
+/* Stage 1: an MPG upload's words kept until something else is forwarded, then one record - kMicro: the first
+   word's byte address, then the words - where each word was a record of its own (God of War II's fight: 35 M
+   records for 35 M words on a leg, a header, a publish and a dispatch each; stage 2's split 2026-12-15). The
+   words follow one another in instruction memory (an MPG's do; the next MPG's go on where it ends, or start a
+   new run). Flushed wherever the shadow is (FlushShadow): before any other record and as a command ends.
+   PS2HOST_VIF1_MPG_RUNS=0: a record a word, as before. */
+struct MicroRun {
+    static constexpr u32 kMost = 2048;      // words (an MPG command holds 512 at most)
+    u32 at = 0, count = 0;
+    u32 words[kMost];
+};
+MicroRun g_micro_run;
+
+void FlushMicro() {
+    MicroRun& m = g_micro_run;
+    if (!m.count) return;
+    u32* e = g_stage2->Reserve(2 + m.count);
+    e[0] = Stage2::kMicro << 24 | (1 + m.count);
+    e[1] = m.at;
+    std::memcpy(e + 2, m.words, std::size_t(m.count) * 4);
+    g_stage2->Publish(2 + m.count);
+    m.count = 0;
+}
+
 // Stage 1: the shadow's marked fields to stage 2, ahead of whatever comes next.
 void FlushShadow() {
+    FlushMicro();
     Vif1ShadowMemory& s = g_vif1_shadow;
     if (!s.count) return;
     // Runs: consecutive quadwords with all four fields written (an UNPACK's, nearly all) as one header (first
@@ -389,6 +443,7 @@ struct Worker {
     std::atomic<u64> empties{0}, idle_us{0}, wake_us{0};
     std::chrono::steady_clock::time_point queued_at{};
 
+    // hot-path: VIF1 worker
     void Run() {
         t_on_worker = true;
         t_stage1 = g_stage2 != nullptr;
@@ -569,6 +624,8 @@ void SayVif1Stage2() {
                  (unsigned long long)pairs, pairs ? double(ns) / double(pairs) : 0.0);
     // (a separate line: P1's tools read the one above as it is)
     std::fprintf(stderr, "[vif1] stage 2 waited for the GS thread %.3f ms of it\n", GsVif1WaitNanoseconds() / 1e6);
+    // PS2HOST_STAGE2_SPLIT=1: the whole run's split by category, its counts (stage2_split.h).
+    if (const std::string split = Stage2SplitReport(); !split.empty()) std::fputs(split.c_str(), stderr);
 }
 
 bool Vif1Busy() {
@@ -663,12 +720,40 @@ void Vif1ForwardStart(u32 pc, bool resume, u32 top, u32 itop) {
 }
 
 void Vif1ForwardMicro(u32 at, u32 word) {
-    FlushShadow();
-    u32* e = g_stage2->Reserve(1 + 2);
-    e[0] = Stage2::kMicro << 24 | 2;
-    e[1] = at;
-    e[2] = word;
-    g_stage2->Publish(3);
+    static const bool runs = [] {
+        const char* e = std::getenv("PS2HOST_VIF1_MPG_RUNS");
+        return !(e && *e == '0');
+    }();
+    MicroRun& m = g_micro_run;
+    // Not the next word of the run kept (or none kept, or no runs): what is kept goes first - the shadow's fields
+    // too, as before every record.
+    if (!m.count || !runs || at != m.at + 4 * m.count || m.count == MicroRun::kMost) {
+        FlushShadow();
+        m.at = at;
+    }
+    m.words[m.count++] = word;
+    if (!runs) FlushMicro();
+}
+
+void Vif1ApplyMicro(Vu& vu, u32 at, const u32* words, u32 count) {
+    const std::size_t size = vu.micro.size();
+    const std::size_t from = at & (size - 1);
+    if (from + std::size_t(count) * 4 <= size) {
+        // Games upload the same microcode again and again: only an upload that changes a word makes the compiled
+        // programs be compared again (once for the upload - they are compared with all of memory anyway).
+        if (std::memcmp(vu.micro.data() + from, words, std::size_t(count) * 4) != 0) {
+            std::memcpy(vu.micro.data() + from, words, std::size_t(count) * 4);
+            vu.MicroWritten();
+        }
+        return;
+    }
+    for (u32 i = 0; i < count; ++i) {       // (past the end of instruction memory: word by word, wrapping)
+        const std::size_t to = (at + 4 * i) & (size - 1);
+        if (std::memcmp(vu.micro.data() + to, &words[i], 4) != 0) {
+            std::memcpy(vu.micro.data() + to, &words[i], 4);
+            vu.MicroWritten();
+        }
+    }
 }
 
 void Vif1ForwardDirect(const std::function<void(const u32*, u32, u32)>* sink, const u32* words, u32 count, u32 from) {

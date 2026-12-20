@@ -16,6 +16,13 @@ layout(std430, binding = 1) buffer Linear { uint lin[]; };
 // most of the GPU's time).
 layout(set = 1, binding = 0, rgba8) uniform image2D target;
 #endif
+#ifdef IMAGE_SAMPLED
+// ...and with IMAGE_SAMPLED (P 2026-12-15): a colour target that is no
+// storage image (PS2HOST_GPU_TARGET_STORAGE=0) read sampled, to memory only -
+// texelFetch gives the value imageLoad gives (k / 255), packUnorm4x8 the same
+// bits.
+layout(set = 1, binding = 0) uniform sampler2D target_sampled;
+#endif
 #ifdef DEPTH_IMAGE
 // ...and with DEPTH_IMAGE: a depth buffer's Z sampled straight from it, to
 // memory (depth_load.frag brings it back).
@@ -76,6 +83,8 @@ void main() {
                                             : uvec2(specialized_scale * 1024u);
 #ifdef IMAGE
     const uvec2 size = uvec2(imageSize(target));
+#elif defined(IMAGE_SAMPLED)
+    const uvec2 size = uvec2(textureSize(target_sampled, 0));
 #else
     const uvec2 size = uvec2(p.stride, 0xFFFFFFFFu);
 #endif
@@ -86,7 +95,7 @@ void main() {
     const uint li = (lo.y - first_row) * p.stride + lo.x;
     const uint mid = (c.y - first_row) * p.stride + c.x;
     const uvec2 span = hi - lo;
-#if defined(IMAGE) || defined(DEPTH_IMAGE)
+#if defined(IMAGE) || defined(IMAGE_SAMPLED) || defined(DEPTH_IMAGE)
     const ivec2 at = ivec2(lo);
     const ivec2 centre = ivec2(c);
 #endif
@@ -94,6 +103,8 @@ void main() {
     if (direction == 1u) {
 #ifdef IMAGE
         uint v = packUnorm4x8(imageLoad(target, centre));
+#elif defined(IMAGE_SAMPLED)
+        uint v = packUnorm4x8(texelFetch(target_sampled, centre, 0));
 #elif defined(DEPTH_IMAGE)
         uint v = floatBitsToUint(texelFetch(depth_image, centre, 0).r);
 #else
@@ -106,6 +117,8 @@ void main() {
                 const uint other_x=ScaleMid(x+8u,q.x);
 #ifdef IMAGE
                 uint other=packUnorm4x8(imageLoad(target,ivec2(other_x,c.y)));
+#elif defined(IMAGE_SAMPLED)
+                uint other=packUnorm4x8(texelFetch(target_sampled,ivec2(other_x,c.y),0));
 #elif defined(DEPTH_IMAGE)
                 uint other=floatBitsToUint(texelFetch(depth_image,ivec2(other_x,c.y),0).r);
 #else
@@ -149,6 +162,8 @@ void main() {
                 if (keep) c = vec4(imageLoad(target, xy).rgb, c.a);
                 imageStore(target, xy, c);
             }
+#elif defined(IMAGE_SAMPLED)
+        // (To memory only: never memory into a sampled image.)
 #else
         for (uint dy = 0u; dy < span.y; ++dy)
             for (uint dx = 0u; dx < span.x; ++dx) lin[li + dy * p.stride + dx] = value;

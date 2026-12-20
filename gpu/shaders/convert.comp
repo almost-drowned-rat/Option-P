@@ -13,7 +13,17 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0, rgba8) uniform image2D dst;
+// SAMPLED_SOURCE (convert_sampled_comp, P 2026-12-15, PS2HOST_GPU_TARGET_STORAGE=0): the source a target that is no
+// storage image, read sampled - texelFetch gives the value imageLoad gives (k / 255), so the same bits throughout.
+#ifdef SAMPLED_SOURCE
+layout(set = 1, binding = 0) uniform sampler2D src;
+ivec2 SrcSize() { return textureSize(src, 0); }
+vec4 SrcLoad(ivec2 at) { return texelFetch(src, at, 0); }
+#else
 layout(set = 1, binding = 0, rgba8) uniform readonly image2D src;
+ivec2 SrcSize() { return imageSize(src); }
+vec4 SrcLoad(ivec2 at) { return imageLoad(src, at); }
+#endif
 
 layout(push_constant) uniform Params {
     uint dst_bp, dst_bw, dst_psm;       // the image brought up to date: base (blocks), FBW, PSM
@@ -102,7 +112,7 @@ uvec2 Pixel16(uint half_word, uint bp, uint bw, uint psm) {
 uvec2 g_span = uvec2(1u);       // the destination's core square (main)
 bool SourceAt(uvec2 s, uvec2 sub, uvec2 q, out ivec2 at) {
     if (s.x >= p.src_w || s.y >= p.src_h) return false;
-    at = min(ivec2(ScaleCoreAt(s, sub, g_span, q)), imageSize(src) - 1);
+    at = min(ivec2(ScaleCoreAt(s, sub, g_span, q)), SrcSize() - 1);
     return true;
 }
 
@@ -120,7 +130,7 @@ void main() {
         ivec2 at;
         if (!SourceAt(Pixel16(Half16(p.dst_bp, p.dst_bw, p.dst_psm, pixel), p.src_bp, p.src_bw, p.src_psm), sub, q, at))
             return;
-        imageStore(dst, ivec2(i), imageLoad(src, at));
+        imageStore(dst, ivec2(i), SrcLoad(at));
     } else if (!Is16(p.dst_psm) && !Is16(p.src_psm)) {
         // The same 32-bit word laid out at another width, or in the other block order (a colour format's and a Z
         // format's as colour, zviews.glsl: God of War II's CT24 glow views over its Z24 buffer's memory).
@@ -128,13 +138,13 @@ void main() {
         if (!SourceAt(PixelOf(WordOf(p.dst_bp, p.dst_bw, p.dst_psm, pixel), p.src_bp, p.src_bw, p.src_psm), sub, q,
                       at))
             return;
-        imageStore(dst, ivec2(i), imageLoad(src, at));
+        imageStore(dst, ivec2(i), SrcLoad(at));
     } else if (Is16(p.dst_psm)) {
         // A half of a 32-bit pixel's word.
         const uint half_word = Half16(p.dst_bp, p.dst_bw, p.dst_psm, pixel);
         ivec2 at;
         if (!SourceAt(Pixel32(half_word >> 1u, p.src_bp, p.src_bw), sub, q, at)) return;
-        const uint word = packUnorm4x8(imageLoad(src, at));
+        const uint word = packUnorm4x8(SrcLoad(at));
         imageStore(dst, ivec2(i), unpackUnorm4x8(From16((word >> (16u * (half_word & 1u))) & 0xFFFFu)));
     } else {
         // A 32-bit pixel's word: its two halves, two 16-bit pixels.
@@ -143,7 +153,7 @@ void main() {
         for (uint h = 0u; h < 2u; ++h) {
             ivec2 at;
             if (!SourceAt(Pixel16(word * 2u + h, p.src_bp, p.src_bw, p.src_psm), sub, q, at)) return;
-            value |= To16(packUnorm4x8(imageLoad(src, at))) << (16u * h);
+            value |= To16(packUnorm4x8(SrcLoad(at))) << (16u * h);
         }
         imageStore(dst, ivec2(i), unpackUnorm4x8(value));
     }

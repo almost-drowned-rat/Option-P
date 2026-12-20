@@ -37,6 +37,15 @@ K_ADD, K_SUB, K_MUL, K_MADD, K_MSUB, K_MAX, K_MINI = range(7)
 OP_NAMES = ["lifted::kAdd", "lifted::kSub", "lifted::kMul", "lifted::kMadd", "lifted::kMsub",
             "lifted::kMax_", "lifted::kMini"]
 EFU_LATENCY = [11, 18, 18, 24, 54, 54, 12, 0, 12, 18, 12, 0, 29, 54, 44, 0]
+# The cycles after a CLIP from which the clip flag readers see its judgement: 4 as every FMAC flag, unless the game
+# sets less (game.json "vu_clip_latency", --clip-latency; God of War I / II 2, P 2026-12-19) - the same the host's
+# interpreter and queue take (g_vu_clip_latency, main.cpp). Everything below that is a CLIP's landing takes it.
+CLIP_LATENCY = 4
+
+
+def flag_latency(kind: str) -> int:
+    """When a held entry of `kind` ('mac' | 'clip') lands: its issue cycle + this."""
+    return CLIP_LATENCY if kind == "clip" else 4
 
 
 def field(word: int, low: int, count: int) -> int:
@@ -502,8 +511,8 @@ def lower_writes(lines: list) -> list:
             if line.startswith("C::%s(v, pd, " % name):
                 args = line[len("C::%s(" % name):].rstrip(");").split(", ")
                 out.append((int(args[it]), int(args[dest].rstrip("u"))))
-        if line.startswith("C::LoadNow(v, cyc, "):
-            args = line[len("C::LoadNow("):].rstrip(");").split(", ")
+        if line.startswith("C::LoadNow(v, cyc, ") or line.startswith("C::LoadOnly(v, "):
+            args = line[line.index("(") + 1:].rstrip(");").split(", ")
             out.append((int(args[-2]), int(args[-1].rstrip("u"))))
     return out
 
@@ -524,7 +533,7 @@ def direct_loads(lower_lines: list, upper: int, upper_written: int) -> bool:
     return True
 
 
-def ready_stores(block: list, pairs: dict) -> set:
+def ready_stores(block: list, pairs: dict, plan: list = None) -> set:
     """The block's pairs whose upper must store its result's ready cycle (FinishUpper's vf_ready_): a pair i's
     result lands at its issue cycle + 4, and a pair takes a cycle at least, so it has landed by the end of pair
     i + 3. Nothing reads the store but a stall check (C::Wait, which takes the larger of it and the cycle - one
@@ -534,7 +543,11 @@ def ready_stores(block: list, pairs: dict) -> set:
     leaves after itself where it is the last, the first (a delay slot or E bit pending from before the block) or
     follows an E bit or a branch (emit_pair's may_stop / may_branch). Exact: the same stalls, the same cycles
     (God of War II's VU1: the pipeline bookkeeping 17 % of stage 2, P1's nopipe fixed work 2026-12-10 - nopipe
-    itself visibly wrong). PS2_VU_ALL_READY_STORES=1: every one stored, as before."""
+    itself visibly wrong). PS2_VU_ALL_READY_STORES=1: every one stored, as before.
+    `plan` (stall_plan): a pair of the block that reads the register reads the store only where its check is still
+    one on memory (plan's "memory") - a stall the generator worked out, or one checked against the writer's cycle
+    in a local, reads none. With a plan the set is of every pair that stamps a register (plan's "regs": the
+    upper's, and a load's - emit_pair's LoadOnly where it is not in the set), by the same rule."""
     if os.environ.get("PS2_VU_ALL_READY_STORES", "") not in ("", "0"):
         return set(range(len(block)))
     last = len(block) - 1
@@ -546,16 +559,19 @@ def ready_stores(block: list, pairs: dict) -> set:
         return bool(upper & 0x40000000) or is_branch(lower, upper)[0]
 
     def reads(k):
+        if plan is not None:
+            return {r for r, _ in plan[k]["memory"]}
         lower, upper = pairs[block[k]]
         return {r for r, _ in upper_reads(upper) + ([] if upper & 0x80000000 else lower_reads(lower))}
 
     stores = set()
     for i, pc in enumerate(block):
         reg = emit_upper(pairs[pc][1])[1]
-        if reg <= 0:
+        regs = set(plan[i]["regs"]) if plan is not None else {reg} if reg > 0 else set()
+        if not regs:
             continue
         if i + 3 > last or any(leaves_after(j) for j in range(i, i + 3)) or \
-                any(reg in reads(k) for k in range(i + 1, min(i + 4, last + 1))):
+                any(regs & reads(k) for k in range(i + 1, min(i + 4, last + 1))):
             stores.add(i)
     return stores
 
@@ -574,6 +590,433 @@ def needless_wait(r: int, lane: int, index: int, written: dict) -> bool:
     return index - j >= 4 if j is not None else index >= 3
 
 
+# The held lower writes that stamp their fields' ready cycle only where the value changes (vu_core.h: HoldVf,
+# ThroughCop2 - Finish lands, and stamps, only a Pending that was filled). LQ's and MFP's are always filled.
+MAYBE_STAMPED = ("Move", "Mr32", "Mfir", "ThroughCop2")
+
+
+def static_stalls_on() -> bool:
+    """PS2_VU_STATIC_STALLS=0 at generation: every stall check on memory, as before stall_plan (2026-12-15)."""
+    return os.environ.get("PS2_VU_STATIC_STALLS", "1") != "0"
+
+
+def pair_timing(pc: int, lower: int, upper: int, mask: int) -> dict:
+    """What a pair's place in time turns on, as emit_pair makes it: "reads" - the vector fields [(register, lane)]
+    whose landing it waits for; "stamped" - the fields it writes whose ready cycle is its issue cycle + 4 whatever
+    the values (the upper's, LQ's, MFP's); "maybe" - those stamped only if the value changed (MAYBE_STAMPED; the
+    fields of the same register the upper writes too are the upper's: stamped); "q_waits" / "p_waits" - it waits
+    for a busy divider / EFU; "q" / "p" - the latency of the DIV / EFU operation it starts, or 0."""
+    immediate = bool(upper & 0x80000000)
+    reads = []
+    for r, lanes in upper_reads(upper) + ([] if immediate else lower_reads(lower)):
+        for lane in range(4):
+            if r and lanes & (8 >> lane) and (r, lane) not in reads:
+                reads.append((r, lane))
+    upper_written, upper_lanes = emit_upper(upper)[1:3]
+    stamped = {(upper_written, lane) for lane in range(4) if upper_written > 0 and upper_lanes & (8 >> lane)}
+    maybe = set()
+    for line in ([] if immediate else emit_lower(lower, pc, mask)[0]):
+        line = line.strip()
+        for name, (it, dest) in HELD_WRITES.items():
+            if not line.startswith("C::%s(v, pd, " % name):
+                continue
+            args = line[len("C::%s(" % name):].rstrip(");").split(", ")
+            r, lanes = int(args[it]), int(args[dest].rstrip("u"))
+            for lane in range(4):
+                if r > 0 and lanes & (8 >> lane) and (r, lane) not in stamped:
+                    (maybe if name in MAYBE_STAMPED else stamped).add((r, lane))
+    index = special_index(lower)
+    return {"reads": reads, "stamped": stamped, "maybe": maybe,
+            "q_waits": not immediate and (is_divide(lower) or is_wait(lower, 0x3B)),
+            "p_waits": not immediate and (is_efu(lower) or is_wait(lower, 0x7B)),
+            "q": Q_LATENCY[index] if not immediate and is_divide(lower) else 0,
+            "p": (EFU_LATENCY[(index - 0x70) & 15] or 1) if not immediate and is_efu(lower) else 0}
+
+
+def stall_plan(block: list, pairs: dict, mask: int, entry: tuple = None, snapshots: list = None) -> list:
+    """The block's stalls as far as the generator can work them out (2026-12-15; God of War II's VU1 outer batch
+    loop: 108 of program E0's 166 stall checks read a field the same block wrote one to three pairs before - each
+    a load, a compare and a conditional move on a ready cycle the pair before had just stored). For each pair:
+
+        "stall"   cycles it waits for certain, a constant: C::Stall
+        "memory"  [(register, lane)] checked against the ready cycle in the Vu, as ever: C::Wait
+        "local"   [pair index] checked against that pair's issue cycle + 4, kept in a local wN: C::WaitUntil
+        "q", "p"  the divider / the EFU checked in the Vu, as ever: C::WaitQ, C::WaitP
+        "mark"    its issue cycle kept in wN (a later pair's "local" names it)
+        "regs"    the registers it stamps a ready cycle for whatever the values (ready_stores)
+
+    How: a pair's issue cycle is followed as (base, offset) - offset cycles after a point in time the generator
+    cannot place, the block's entry cycle at first (base 0). A pair with no check left takes its offset from the
+    pair before (+ 1) and from what it waits for in the same base: a field the block's pair j stamped at
+    (base, o) is ready at o + 4, a DIV's Q at o + its latency - a constant stall, or none. A pair with a check
+    left (memory, local, Q, P) issues at a cycle no one knows before it runs: a new base starts there. A field
+    stamped under an earlier base is checked against the writer's own issue cycle (local) while it can still be
+    in flight (fewer than four pairs on). A field the block has not written landed by the entry cycle + 3
+    (needless_wait): checked on memory only while the pair may issue before that - `floor` is the least the base
+    is after the entry cycle. A field last written by a maybe-stamping lower (MAYBE_STAMPED) is in the Vu's
+    ready cycles or not, as the values fell: on memory, as ever.
+
+    Exact: each check left out is one whose outcome is the constant taken instead - the ready cycle the check
+    would have read is the writer's issue cycle + 4 (Finish, FinishUpper, LoadNow), both in the same base.
+
+    `entry`: the pipeline as the block's variant finds it (entry_key; None: not known - the block as the driver
+    enters it). A field it lists is landed, or in flight for k more cycles: ready at offset k of base 0, as if a
+    pair had stamped it - no ready cycle of it is in the Vu; a later base checks it against the entry cycle kept
+    in the local `we` ("local" then holds ("e", k)). `snapshots`: appended to, per pair, what is known after it
+    (Region: the state a way out of the block hands on)."""
+    plan = []
+    base, offset, floor = 0, 0, 0
+    # field -> ("at", base, offset, pair) | ("maybe", pair, what it had before) | ("landed",); with an entry state
+    # (entry_key: a variant's), a field in flight at the entry is ("at", 0, k - 4, -1): ready k cycles in.
+    last = {}
+    # (base, the offset Q / P is ready at) of the block's last DIV / EFU op; base None: ready, whatever the base.
+    q_at = p_at = None
+    if entry is not None:
+        for r, lane, k in entry[0]:
+            last[(r, lane)] = ("at", 0, k - 4, -1) if k else ("landed",)
+        q_at = (None, 0) if entry[1] else None
+        p_at = (None, 0) if entry[2] else None
+    for i, pc in enumerate(block):
+        f = pair_timing(pc, pairs[pc][0], pairs[pc][1], mask)
+        need = offset
+        early, memory, local = [], [], []
+        for field_ in f["reads"]:
+            w = last.get(field_)
+            if w is not None and w[0] == "maybe":
+                if i - w[1] >= 4:
+                    continue            # (landed, and so has whatever was stamped before it)
+                memory.append(field_)
+                # What was there before the maybe counts where the maybe left it: in the Vu's ready cycles too
+                # (the block's own stamp: stored for this check - ready_stores), but for a field of the entry
+                # state, which no one stored: checked as below, beside the check on memory.
+                w = w[2]
+                if w is None or w[0] != "at" or w[3] >= 0:
+                    continue
+            if w is None:
+                early.append(field_)
+            elif w[0] == "at" and w[1] == base:
+                need = max(need, w[2] + 4)
+            elif w[0] == "at" and w[3] < 0:
+                if ("e", w[2] + 4) not in local:
+                    local.append(("e", w[2] + 4))
+            elif w[0] == "at" and i - w[3] < 4 and w[3] not in local:
+                local.append(w[3])
+        q = p = False
+        if f["q_waits"]:
+            if q_at is not None and q_at[0] in (None, base):
+                need = max(need, q_at[1])
+            else:
+                q = True
+        if f["p_waits"]:
+            if p_at is not None and p_at[0] in (None, base):
+                need = max(need, p_at[1])
+            else:
+                p = True
+        if floor + need < 3:
+            memory = early + memory
+        # (a field of the entry state, a base on: landed for certain once the block is that many cycles in)
+        local = [j for j in local if not isinstance(j, tuple) or floor + need < j[1]]
+        stall = need - offset
+        if memory or local or q or p:
+            base, floor, offset = base + 1, floor + need, 0
+        else:
+            offset = need
+        for field_ in f["stamped"]:
+            last[field_] = ("at", base, offset, i)
+        for field_ in f["maybe"]:
+            before = last.get(field_)
+            last[field_] = ("maybe", i, before[2] if before is not None and before[0] == "maybe" else before)
+        if f["q"]:
+            q_at = (base, offset + f["q"])
+        if f["p"]:
+            p_at = (base, offset + f["p"])
+        plan.append({"stall": stall, "memory": memory, "local": local, "q": q, "p": p, "mark": False,
+                     "regs": sorted({r for r, _ in f["stamped"]})})
+        offset += 1
+        if snapshots is not None:
+            snapshots.append((base, offset, floor, dict(last), q_at, p_at))
+    for step in plan:
+        for j in step["local"]:
+            if not isinstance(j, tuple):
+                plan[j]["mark"] = True
+    return plan
+
+
+# ---------------------------------------------------------------- entry states
+
+def entry_states_on() -> bool:
+    """PS2_VU_ENTRY_STATES=1 at generation: a block's variants by the pipeline state its way in hands on (Region).
+    Off by default until it is measured; needs the stall_plan, and not with superblocks (a measurement of its
+    own)."""
+    return entry_states_can() and os.environ.get("PS2_VU_ENTRY_STATES", "0") not in ("", "0")
+
+
+def entry_states_can() -> bool:
+    return static_stalls_on() and not os.environ.get("PS2HOST_VU_SUPERBLOCKS")
+
+
+# The most variants a block gets beside the plain one (a way in with yet another state: the plain block, after
+# its fields in flight were stored - Region.target).
+ENTRY_STATES = 4
+# How many pairs ahead a wait for Q or P is looked for (whether a state says "Q is ready").
+QP_AHEAD = 16
+
+
+class Reach:
+    """What the program's pairs from one on can read of the pipeline within so many pairs - a pair takes a
+    cycle at least, so within so many cycles at most. within(pc, pending, d): (the vector fields and "q" / "p"
+    (a wait for the divider / the EFU) read by the next d pairs to run, pc the first, along every way the code
+    can go; whether code no one knows may run within them - a jump to a register's address, pairs not
+    recorded). pending: None, or how pc was reached - "end" (the pair before had the E bit: the run ends after
+    pc), "any" (it is the delay slot of a branch that is no plain one: anywhere after it) or the targets of the
+    branch it is the delay slot of."""
+
+    def __init__(self, pairs: dict, mask: int):
+        self.pairs, self.mask, self.memo = pairs, mask, {}
+
+    def reads(self, pc: int) -> frozenset:
+        key = (pc, None, 0)
+        if key not in self.memo:
+            f = pair_timing(pc, self.pairs[pc][0], self.pairs[pc][1], self.mask)
+            self.memo[key] = frozenset(f["reads"]) | ({"q"} if f["q_waits"] else set()) | \
+                ({"p"} if f["p_waits"] else set())
+        return self.memo[key]
+
+    def within(self, pc: int, pending, d: int) -> tuple:
+        if d <= 0:
+            return frozenset(), False
+        if pc not in self.pairs:
+            return frozenset(), True
+        key = (pc, pending, d)
+        if key in self.memo:
+            return self.memo[key]
+        lower, upper = self.pairs[pc]
+        branch, static, conditional = is_branch(lower, upper)
+        end = bool(upper & 0x40000000)
+        fields, unknown = self.reads(pc), False
+        nexts = []
+        if pending == "end":
+            pass
+        elif pending == "any" or (pending is not None and (branch or end)) or (branch and end):
+            unknown = d > 1
+        elif pending is not None:
+            nexts = [(t, None) for t in pending]
+        elif end:
+            nexts = [((pc + 8) & self.mask, "end")]
+        elif branch and static:
+            targets = ((pc + 8 + imm11(lower) * 8) & self.mask,) + (((pc + 16) & self.mask,) if conditional else ())
+            nexts = [((pc + 8) & self.mask, targets)]
+        elif branch:
+            nexts = [((pc + 8) & self.mask, "any")]
+        else:
+            nexts = [((pc + 8) & self.mask, None)]
+        for n, np in nexts:
+            more, more_unknown = self.within(n, np, d - 1)
+            fields, unknown = fields | more, unknown or more_unknown
+        self.memo[key] = (fields, unknown)
+        return self.memo[key]
+
+
+def leaving_pending(lower: int, upper: int, pc: int, mask: int):
+    """Reach's `pending` for the pair that runs after this one where the block leaves after it (a delay slot, or
+    the block's last): the E bit here ends the run after the next pair; a branch here (one in a delay slot) goes
+    anywhere after it, as far as this looks."""
+    if upper & 0x40000000:
+        return "end" if not is_branch(lower, upper)[0] else "any"
+    return "any" if is_branch(lower, upper)[0] else None
+
+
+class Region:
+    """A program's blocks of one kind (exact or fast) with the pipeline state handed from block to block (2026-12-15;
+    what microVU does with a block per pipeline state at its entry, worked out here ahead of time over the
+    program's own graph). A block the driver enters knows nothing of the pipeline (the plain block: every field
+    from before it checked on memory in its first cycles). Where a block goes straight on into another
+    (PS2HOST_VU_NEXT) the generator knows more: which fields are in flight and for how many cycles (the block's own
+    stamps under the base the way out stands in), which have landed. The block it goes into is then a variant
+    made for that state - an entry_key: ((register, lane, k) ..., Q ready, P ready), k cycles still in flight, 0
+    landed; fields it does not list are as in the plain block (in the Vu's ready cycles if in flight). A field in
+    flight is listed only where a pair can read it before it lands (Reach), a landed one only where the plain
+    block would have checked it; a key that lists nothing is the plain block.
+
+    The contract between a block and the variant it enters: a field the key lists in flight has NO ready cycle in
+    the Vu (the stamp was left out, or is stale) - the variant knows it; whoever leaves that knowledge behind puts
+    it back first (C::StampReady): the variant itself where it does not start (the limit), where it leaves to the
+    driver or calls a steady loop, and where it hands the field on to a block that does not list it but could
+    read it. A field no pair can read before it lands needs no ready cycle anywhere (ready_stores' own argument).
+    Q, P and the flags stay in the Vu as ever: a state only says where a wait for Q or P cannot stall."""
+
+    def __init__(self, name: str, variant: str, pairs: dict, mask: int, blocks: list, loops: dict):
+        self.name, self.variant, self.pairs, self.mask = name, variant, pairs, mask
+        self.blocks = {b[0]: b for b in blocks}
+        self.loops = loops or {}
+        self.reach = Reach(pairs, mask)
+        self.names = {}                 # (block start, entry_key or None) -> the function
+        self.counts = {}                # block start -> variants made
+        self.todo = []                  # [(block start, entry_key)] to emit
+
+    def plain(self, start: int) -> str:
+        return "%sBlock%04X%s" % (self.name, start, self.variant)
+
+    def target(self, start: int, key: tuple):
+        """The function for the block at `start` entered with `key`, or None where there are too many (the
+        caller stores what the key lists in flight and enters the plain block)."""
+        if not key[0] and not key[1] and not key[2]:
+            return self.plain(start)
+        if (start, key) not in self.names:
+            n = self.counts.get(start, 0)
+            if n >= ENTRY_STATES:
+                return None
+            self.counts[start] = n + 1
+            self.names[(start, key)] = "%sBlock%04X%s_e%d" % (self.name, start, self.variant, n + 1)
+            self.todo.append((start, key))
+        return self.names[(start, key)]
+
+    def steady_heads(self, block: list) -> set:
+        """The loop heads a way out of this block calls the steady function of first (add_steady_calls)."""
+        return {head for head, loop in self.loops.items()
+                if loop["path"][-1][0] in block and block.index(loop["path"][-1][0]) != 0}
+
+    def ways_out(self, block: list, x: int) -> list:
+        """Where the block can leave after its pair x, as emit_pair lets it: [None] - to the driver, where it goes
+        on is not known here (a branch pending from before the block, a jump to a register's address) - and the
+        pairs it goes on at (a branch's target after its delay slot, the pair after the block's last). The
+        program's end (stopping) is none: everything lands there (Vu::Run's LandAll)."""
+        out = []
+        if x == 0:
+            out.append(None)
+        else:
+            lower, upper = self.pairs[block[x - 1]]
+            branch, static, _ = is_branch(lower, upper)
+            if branch and static:
+                out.append((block[x - 1] + 8 + imm11(lower) * 8) & self.mask)
+            elif branch:
+                out.append(None)
+        if x == len(block) - 1:
+            out.append((block[x] + 8) & self.mask)
+        return out
+
+    def plan(self, block: list, entry: tuple) -> dict:
+        """The block's stall_plan for `entry`, and for its ways out: "stores" (ready_stores' set: the pairs whose
+        stamps must be in the Vu), "chain" [{target: function}] and "edge" [{target or None: statements before
+        the block leaves that way}] per pair, "bail" (statements before it returns without starting), "we"
+        (whether the entry cycle is kept in the local `we`)."""
+        pairs, mask = self.pairs, self.mask
+        snapshots = []
+        plan = stall_plan(block, pairs, mask, entry, snapshots)
+        last = len(block) - 1
+        # The stamps a check on memory of the block reads (ready_stores' second rule).
+        stores = set()
+        for i in range(len(block)):
+            regs = set(plan[i]["regs"])
+            if any(regs & {r for r, _ in plan[k]["memory"]} for k in range(i + 1, min(i + 4, last + 1))):
+                stores.add(i)
+        steady = self.steady_heads(block)
+        entered = {(r, lane): k for r, lane, k in entry[0] if k} if entry else {}
+        chain, edge = [], []
+        uses_we = any(isinstance(j, tuple) for step in plan for j in step["local"])
+
+        def stamps(fields: dict, clock: str) -> str:
+            """StampReady statements for {field: cycles after `clock`}, a register's fields with the same count
+            as one."""
+            groups = {}
+            for (r, lane), k in fields.items():
+                groups[(r, k)] = groups.get((r, k), 0) | (8 >> lane)
+            return "".join("C::StampReady(v, %d, %du, %s + %d); " % (r, dest, clock, k)
+                           for (r, k), dest in sorted(groups.items()))
+
+        for x in range(len(block)):
+            base, offset, floor, known, q_at, p_at = snapshots[x]
+            since = floor + offset          # the least the cycle after pair x is after the entry cycle
+            # What is, or may be, in flight after pair x: exact {field: (cycles left, the pair that stamped it or
+            # -1)}; in the Vu or to be put there {field: (cycles left at most, what puts it there)} - a pair of
+            # the block (its stamp stored), "entry" (a StampReady of entry cycle + k here) or None (it is there).
+            exact, vague = {}, {}
+            for f, w in known.items():
+                if w[0] == "maybe":
+                    if 4 - (x + 1 - w[1]) > 0:
+                        vague[f] = (4 - (x + 1 - w[1]), None)
+                    w = w[2]            # (what was there before it, where the maybe left it)
+                    if w is None or w[0] != "at":
+                        continue
+                    if w[3] >= 0:
+                        if 4 - (x + 1 - w[3]) > 0:
+                            vague[(f, "before")] = (4 - (x + 1 - w[3]), w[3])
+                    elif w[2] + 4 - since > 0:
+                        vague[(f, "before")] = (w[2] + 4 - since, "entry")
+                elif w[0] == "at":
+                    if w[1] == base and (w[3] >= 0 or base == 0):
+                        if w[2] + 4 - offset > 0:
+                            exact[f] = (w[2] + 4 - offset, w[3])
+                    elif w[3] >= 0:
+                        if 4 - (x + 1 - w[3]) > 0:
+                            vague[f] = (4 - (x + 1 - w[3]), w[3])
+                    elif w[2] + 4 - since > 0:
+                        vague[f] = (w[2] + 4 - since, "entry")
+            chain.append({})
+            edge.append({})
+            lower, upper = pairs[block[x]]
+            pending = leaving_pending(lower, upper, block[x], mask)
+            for to in self.ways_out(block, x):
+                if to is None or to not in self.blocks or to in steady:
+                    # To the driver, or through a steady loop's function: all that is in flight into the Vu.
+                    for f, (left, by) in list(exact.items()) + list(vague.items()):
+                        if isinstance(by, int) and by >= 0:
+                            stores.add(by)
+                    late = {(f[0] if isinstance(f[0], tuple) else f): entered[f[0] if isinstance(f[0], tuple) else f]
+                            for f, (left, by) in list(exact.items()) + list(vague.items())
+                            if by == "entry" or by == -1}
+                    edge[x][to] = stamps(late, "we")
+                    uses_we = uses_we or bool(late)
+                    if to is not None and to in self.blocks:
+                        chain[x][to] = self.plain(to)
+                    continue
+                key, late, now = [], {}, {}
+                near, _ = self.reach.within(to, pending, 3)
+                for f, (left, by) in exact.items():
+                    fields, unknown = self.reach.within(to, pending, left)
+                    if f in fields:
+                        key.append((f[0], f[1], left))
+                        now[f] = left
+                    elif unknown:
+                        if by >= 0:
+                            stores.add(by)
+                        else:
+                            late[f] = entered[f]
+                    elif f in near:
+                        key.append((f[0], f[1], 0))         # (read only once it has landed)
+                for f, (left, by) in vague.items():
+                    field_ = f[0] if isinstance(f[0], tuple) else f
+                    fields, unknown = self.reach.within(to, pending, left)
+                    if field_ in fields or unknown:
+                        if by == "entry":
+                            late[field_] = entered[field_]
+                        elif by is not None:
+                            stores.add(by)
+                # Landed for certain: the fields the block (or its entry state) knows of that are in neither
+                # list, and - three cycles in - every field the block has not touched.
+                flying = set(exact) | {f[0] if isinstance(f[0], tuple) else f for f in vague}
+                for f in near:
+                    if isinstance(f, tuple) and f not in flying and (f in known or since >= 3):
+                        key.append((f[0], f[1], 0))
+                far, _ = self.reach.within(to, pending, QP_AHEAD)
+                ready = [at is not None and (at[0] is None or (at[0] == base and at[1] <= offset)) and which in far
+                         for at, which in ((q_at, "q"), (p_at, "p"))]
+                made = self.target(to, (tuple(sorted(set(key))), ready[0], ready[1]))
+                text = stamps(late, "we")
+                uses_we = uses_we or bool(late)
+                if made is None:
+                    # Too many variants: the plain block, the fields it would have known in flight stored first.
+                    text += stamps(now, "cyc")
+                    made = self.plain(to)
+                elif now and made != self.plain(to):
+                    # (a build that does not go straight on enters the plain block: vu_core.h)
+                    text += "PS2HOST_VU_UNCHAINED(%s) " % stamps(now, "cyc").strip()
+                chain[x][to] = made
+                edge[x][to] = text
+        bail = stamps(entered, "C::Cycle(v)")
+        return {"plan": plan, "stores": stores, "chain": chain, "edge": edge, "bail": bail, "we": uses_we}
+
+
 class Flags:
     """A block's flags as the generator follows them. A pair that sets MAC
     (and STATUS) or CLIP does not queue them (FinishUpper's flag queue, a
@@ -588,7 +1031,14 @@ class Flags:
     are queued as FinishUpper would have (QueueFlags) - those certain to
     have landed by then landed instead, as Issue would land them anyway.
     `held`: [(pair, 'mac' | 'clip')], in order; every one is newer than
-    anything queued."""
+    anything queued.
+
+    A CLIP lands CLIP_LATENCY cycles after its issue: with less than 4, a
+    CLIP may land before an FMAC of a pair before it, so what has landed is
+    no longer a prefix of `held` - only of its MACs and of its CLIPs apart
+    (the two land into different flags, so their order between them changes
+    nothing). Landing then takes what the queue has landed by the reader's
+    cycle (LandFlags), not all of it, where no MAC lands with it."""
 
     def __init__(self):
         self.held = []
@@ -596,22 +1046,32 @@ class Flags:
         self.stalls = set()
         self.declared = []
 
-    def landed(self, j: int, i: int):
-        """Whether pair j's flags have landed by pair i's issue: True, False
-        or None (not known: a stall between)."""
-        if i - j >= 4:
+    def landed(self, j: int, i: int, kind: str = "mac"):
+        """Whether pair j's flags (of `kind`) have landed by pair i's issue:
+        True, False or None (not known: a stall between)."""
+        if i - j >= flag_latency(kind):
             return True
         if any(k in self.stalls for k in range(j + 1, i + 1)):
             return None
         return False
 
-    def land(self, entries: list) -> list:
-        """Lines landing `entries` (a prefix of held, in order)."""
+    @staticmethod
+    def lands_all(entries: list) -> bool:
+        """Whether landing `entries` lands all the queue holds: everything
+        queued is older than any of them, and lands by a MAC's landing; with
+        CLIPs alone and CLIP_LATENCY < 4 an older FMAC's may be on its way."""
+        return CLIP_LATENCY == 4 or any(kind == "mac" for _, kind in entries)
+
+    def land(self, entries: list, everything: bool = False) -> list:
+        """Lines landing `entries` (of held, in order: for each kind the
+        oldest of it). `everything`: all the queue holds has landed too."""
         lines = []
         if not entries:
             return lines
         if not self.empty:
-            lines.append("C::LandAllFlags(v);")
+            # CLIPs alone (CLIP_LATENCY < 4): the queue's landed by now (an older FMAC's maybe not), the older CLIPs
+            # with them - so none of them lands after this one, over it.
+            lines.append("C::LandAllFlags(v);" if everything or self.lands_all(entries) else "C::LandFlags(v, cyc);")
         macs = [j for j, kind in entries if kind == "mac"]
         clips = [j for j, kind in entries if kind == "clip"]
         if macs:
@@ -629,24 +1089,22 @@ class Flags:
     def before_reader(self, i: int) -> list:
         """At a reader in pair i: the held flags landed by now landed, or all
         of them queued if it cannot tell. Changes what is held."""
-        states = [self.landed(j, i) for j, _ in self.held]
+        states = [self.landed(j, i, kind) for j, kind in self.held]
+        landed = [e for e, state in zip(self.held, states) if state is True]
+        rest = [e for e, state in zip(self.held, states) if state is not True]
         if None in states:
-            # Those certain to have landed (a prefix: later pairs land later, and i - j >= 4 is True whatever
-            # stalled) landed, the rest queued - not all of them queued and landed again through the queue's loop by
-            # the reader (God of War II's 0x1728 culling block: six QueueFlags and their landing each pass for one
-            # flag a stall made uncertain, 2026-11-26).
-            count = 0
-            while count < len(states) and states[count] is True:
-                count += 1
-            lines = self.land(self.held[:count]) + self.queue(self.held[count:])
+            # Those certain to have landed (with CLIP_LATENCY 4 a prefix: later pairs land later, and i - j >= 4 is
+            # True whatever stalled) landed, the rest queued - not all of them queued and landed again through the
+            # queue's loop by the reader (God of War II's 0x1728 culling block: six QueueFlags and their landing
+            # each pass for one flag a stall made uncertain, 2026-11-26).
+            lines = self.land(landed) + self.queue(rest)
             self.held = []
             self.empty = False
             return lines
-        count = states.count(True)                  # a prefix: later pairs land later
-        lines = self.land(self.held[:count])
-        if count:
+        lines = self.land(landed)                   # for each kind a prefix: its later pairs land later
+        if landed and (self.empty or self.lands_all(landed)):
             self.empty = True
-        self.held = self.held[count:]
+        self.held = rest
         return lines
 
     def leaving(self, i: int, quiet: bool = False) -> str:
@@ -657,10 +1115,10 @@ class Flags:
         anything read after has landed (held flags land by c_i + 4, and its
         third pair issues at c_i + 3 at the earliest), as Issue would have
         landed them on the way. Changes nothing: the block goes on where it
-        does not leave."""
-        certain = [(j, kind) for j, kind in self.held if quiet or i - j >= 3]
-        rest = self.held[len(certain):]
-        return " ".join(self.land(certain) + self.queue(rest))
+        does not leave. (A CLIP's: i - j >= CLIP_LATENCY - 1.)"""
+        certain = [(j, kind) for j, kind in self.held if quiet or i - j >= flag_latency(kind) - 1]
+        rest = [e for e in self.held if e not in certain]
+        return " ".join(self.land(certain, everything=quiet) + self.queue(rest))
 
 
 # How a block leaves: its locals back where the driver and the Vu keep them.
@@ -679,7 +1137,7 @@ def emit_pair(pc: int, lower: int, upper: int, mask: int, last: bool, index: int
               written: dict = None, clean: dict = None, dead_flags: bool = False,
               after: tuple = None, no_flags: bool = False, chain: dict = None, fl: Flags = None,
               quiet: set = frozenset(), no_status: bool = False, follow: int = None,
-              ready_store: bool = True) -> list:
+              ready_store: bool = True, stall: dict = None, edge: dict = None) -> list:
     """One pair, as Run runs it, then where the run goes: on to the next pair
     of the block, or (`last`, a branch taken, the program's end) back to the
     driver with s.pc. `index` is its place in the block and `written` where
@@ -691,9 +1149,15 @@ def emit_pair(pc: int, lower: int, upper: int, mask: int, last: bool, index: int
     checked only after one that may set them. `no_flags`: the fast blocks
     of a program that never reads MAC or STATUS (fast_eligible) - an FMAC
     leaves both alone (CLIP is as ever). `no_status`: the fast blocks of a
-    program that never reads STATUS - an FMAC sets MAC alone (mac_only)."""
+    program that never reads STATUS - an FMAC sets MAC alone (mac_only).
+    `stall`: the pair's step of the block's stall_plan - its stalls as worked
+    out there, in place of a check on memory for every field it reads.
+    `edge`: {where the block leaves to after this pair (None: not known):
+    statements to run first} - Region.plan's."""
     if written is None:
         written = {}
+    if edge is None:
+        edge = {}
     immediate = bool(upper & 0x80000000)
     end = bool(upper & 0x40000000)
     reads = upper_reads(upper) + ([] if immediate else lower_reads(lower))
@@ -706,19 +1170,30 @@ def emit_pair(pc: int, lower: int, upper: int, mask: int, last: bool, index: int
                 waits.append((r, lane))
     q_waits = not immediate and (is_divide(lower) or is_wait(lower, 0x3B))
     p_waits = not immediate and (is_efu(lower) or is_wait(lower, 0x7B))
-    if (waits or q_waits or p_waits) and fl is not None:
+    # The checks made as the pair runs, and the cycles it stalls for certain (stall_plan; none known without it).
+    q_checked, p_checked, certain, since = q_waits, p_waits, 0, []
+    if stall is not None:
+        waits, since = stall["memory"], stall["local"]
+        q_checked, p_checked, certain = stall["q"], stall["p"], stall["stall"]
+    if (waits or since or q_checked or p_checked or certain) and fl is not None:
         fl.stalls.add(index)
-    if waits or q_waits or p_waits:
+    if waits or since or q_checked or p_checked or certain:
         body.append("u64 t = cyc;")
+        if certain:
+            body.append("C::Stall(t, %d);" % certain)
         body += ["C::Wait(t, v, %d, %d);" % w for w in waits]
-        if q_waits:
+        body += ["C::WaitUntil(t, we + %d);" % j[1] if isinstance(j, tuple) else "C::WaitUntil(t, w%d + 4);" % j
+                 for j in since]
+        if q_checked:
             body.append("C::WaitQ(t, v);")
-        if p_waits:
+        if p_checked:
             body.append("C::WaitP(t, v);")
         body.append("C::Issue(v, cyc, t);")
     else:
         body.append("C::Issue(v, cyc, cyc);")
     issue_at = len(body) - 1
+    if stall is not None and stall["mark"]:
+        body.append("w%d = cyc;" % index)       # (its issue cycle: a later pair's WaitUntil)
     lower_lines, pending, branch = ([], False, None) if immediate else emit_lower(lower, pc, mask)
     if pending:
         body.append("C::Pending pd;")
@@ -729,8 +1204,10 @@ def emit_pair(pc: int, lower: int, upper: int, mask: int, last: bool, index: int
     if pending and direct_loads(lower_lines, upper, upper_written):
         # The lower's only held write a load the upper never touches: straight into the register (LoadNow) -
         # the same fields, ready at the same cycle - without the Pending and Finish's blend (2026-11-23).
-        body = [line.replace("C::Load(v, pd, ", "C::LoadNow(v, cyc, ") for line in body if line != "C::Pending pd;"]
-        lower_lines = [line.replace("C::Load(v, pd, ", "C::LoadNow(v, cyc, ") for line in lower_lines]
+        # With a stall_plan, where nothing can read the ready cycle (ready_stores): the fields alone (LoadOnly).
+        now = "C::LoadNow(v, cyc, " if ready_store or stall is None else "C::LoadOnly(v, "
+        body = [line.replace("C::Load(v, pd, ", now) for line in body if line != "C::Pending pd;"]
+        lower_lines = [line.replace("C::Load(v, pd, ", now) for line in lower_lines]
         pending = False
     if no_flags and set_flags and not upper_lines[0].startswith("C::ClipJudge"):
         upper_lines = [line for line in upper_lines if not line.startswith("C::Flags<")]
@@ -842,17 +1319,18 @@ def emit_pair(pc: int, lower: int, upper: int, mask: int, last: bool, index: int
             # An unconditional branch whose target the block goes on with (superblock): taken, nothing to leave.
             body.append("delayed = kNone;")
         elif target is not None:
-            body.append("if (delayed != kNone) { s.pc = 0x%Xu; delayed = %s; %s%s }" %
-                        (target, new_delayed, landing_into(target), leave_to(target, chain)))
+            body.append("if (delayed != kNone) { s.pc = 0x%Xu; delayed = %s; %s%s%s }" %
+                        (target, new_delayed, landing_into(target), edge.get(target, ""), leave_to(target, chain)))
         else:
-            body.append("if (delayed != kNone) { s.pc = delayed; delayed = %s; %s%s }" % (new_delayed, leaving, LEAVE))
+            body.append("if (delayed != kNone) { s.pc = delayed; delayed = %s; %s%s%s }"
+                        % (new_delayed, leaving, edge.get(None, ""), LEAVE))
     if branch:
         body.append("delayed = branch;")
     if last:
         body.append("s.pc = 0x%Xu;" % next_pc)
         if leaving:
             body.append(landing_into(next_pc).strip())
-        body.append(leave_to(next_pc, chain))
+        body.append(edge.get(next_pc, "") + leave_to(next_pc, chain))
     out += ["        " + line for line in body]
     out.append("    }")
     return out
@@ -960,10 +1438,19 @@ def mac_live(pairs: dict, mask: int, start: int) -> bool:
     """Whether a reader of MAC can see the flags of the FMAC at `start`: a
     walk of the program from the pair after it, branches and delay slots as
     they run, until a later FMAC's flags have landed for certain - four
-    pairs after it, a pair taking a cycle at least - or the program ends.
-    A reader met before then (even one it reaches before `start`'s own
-    flags land) sees them; so does code not recorded, or a jump to a
-    register's address (where it goes is not known)."""
+    pairs after the FIRST later FMAC on the path, a pair taking a cycle at
+    least - or the program ends. A reader met before then (even one it
+    reaches before `start`'s own flags land) sees them; so does code not
+    recorded, or a jump to a register's address (where it goes is not
+    known).
+
+    Counted from the first later FMAC, not the newest (P 2026-12-19, as
+    upstream 1c0eab9c's first refinement): every FMAC that sets MAC replaces
+    it whole as its flags land (Vu LandMac; the sticky bits go to STATUS),
+    so from the first later one's landing on MAC is that FMAC's or a newer
+    one's, never `start`'s - further FMACs only make it newer. The FMAC a
+    reader does see is the newest landed before it: its own walk reaches
+    that reader before any later FMAC has had four pairs, so it is kept."""
     END = "end"
     seen = set()
     todo = []
@@ -1016,8 +1503,8 @@ def mac_live(pairs: dict, mask: int, start: int) -> bool:
             return True                             # a branch in a delay slot: not followed
         if reads_mac_only(lower, upper):
             return True
-        if sets_mac(upper):
-            since = 0
+        if sets_mac(upper) and since is None:
+            since = 0                               # the first later FMAC: its landing ends the walk
         nexts = after(pc, pending)
         if nexts is None:
             return True
@@ -1526,7 +2013,7 @@ def steady_arms(head: int, pairs: dict, mask: int):
             for i, lk in enumerate(loop["lowers"]):
                 if lk[0] == "macread" and not [j for j in loop["flagged"] if j < i and o[j] + 4 <= o[i]]:
                     own = False
-                if lk[0] == "clipread" and not [j for j in loop["clips"] if j < i and o[j] + 4 <= o[i]]:
+                if lk[0] == "clipread" and not [j for j in loop["clips"] if j < i and o[j] + CLIP_LATENCY <= o[i]]:
                     own = False
             if own and loop["conditions"] == (variants or [loop])[0]["conditions"] and \
                     all(arms_follow(head, pairs, mask, x, loop) for x in variants):
@@ -1867,7 +2354,7 @@ def emit_steady_arms(fn: str, loop: dict, mask: int, no_status: bool = False, dr
                     return fallback
                 sources[i] = inside[-1]
             if lk[0] == "clipread":
-                inside = [j for j in a["clips"] if j < i and o[j] + 4 <= o[i]]
+                inside = [j for j in a["clips"] if j < i and o[j] + CLIP_LATENCY <= o[i]]
                 if not inside:
                     return fallback
                 clip_sources[i] = inside[-1]
@@ -1950,7 +2437,8 @@ def emit_steady_arms(fn: str, loop: dict, mask: int, no_status: bool = False, dr
             end = []
             fl, cls, per = info[rep]["flagged"], a["clips"], a["period"]
             need_m = [j for j in fl if a["o"][j] + 4 > per] + [j for j in fl if a["o"][j] + 4 <= per][-1:] + fl[-1:]
-            need_c = [j for j in cls if a["o"][j] + 4 > per] + [j for j in cls if a["o"][j] + 4 <= per][-1:]
+            need_c = [j for j in cls if a["o"][j] + CLIP_LATENCY > per] + \
+                [j for j in cls if a["o"][j] + CLIP_LATENCY <= per][-1:]
             for j in sorted(set(need_m)):
                 end.append("cm%d_%d = fm%s; cs%d_%d = fs%s;" % (rep, j, names[j], rep, j, names[j]))
                 kept.append("    u32 cm%d_%d = 0, cs%d_%d = 0;" % (rep, j, rep, j))
@@ -2103,7 +2591,7 @@ def emit_steady_arms(fn: str, loop: dict, mask: int, no_status: bool = False, dr
     for k, a in enumerate(arms):
         out.append("    case %d:" % k)
         landed_m = [j for j in info[k]["flagged"] if a["o"][j] + 4 <= a["period"]]
-        landed_c = [j for j in a["clips"] if a["o"][j] + 4 <= a["period"]]
+        landed_c = [j for j in a["clips"] if a["o"][j] + CLIP_LATENCY <= a["period"]]
         if landed_m:
             out.append("        C::LandMac(v, cm%d_%d, cs%d_%d);" % (k, landed_m[-1], k, landed_m[-1]))
         elif has_flags:
@@ -2182,8 +2670,8 @@ def emit_steady(fn: str, loop: dict, mask: int, no_status: bool = False, drops: 
     for i, lk in enumerate(lowers):
         if lk[0] != "clipread":
             continue
-        inside = [j for j in clips if j < i and o[j] + 4 <= o[i]]
-        before = [j for j in clips if o[j] + 4 - period <= o[i]]
+        inside = [j for j in clips if j < i and o[j] + CLIP_LATENCY <= o[i]]
+        before = [j for j in clips if o[j] + CLIP_LATENCY - period <= o[i]]
         if inside:
             clip_sources[i] = ("fc%d" % inside[-1], None)
         elif before:
@@ -2415,7 +2903,7 @@ def emit_steady(fn: str, loop: dict, mask: int, no_status: bool = False, drops: 
     # pass's queued at their pairs' issues, nothing in the queue before them (SteadyEnter / SteadyLand), the
     # latest ones the last FMAC's (P's cut, P1 2026-12-13: 15 queued a run overflowed the queue of 8).
     landed_m = [j for j in flagged if o[j] + 4 <= period]
-    landed_c = [j for j in clips if o[j] + 4 <= period]
+    landed_c = [j for j in clips if o[j] + CLIP_LATENCY <= period]
     if landed_m:
         out.append("    C::LandMac(v, fm%d, fs%d);" % (landed_m[-1], landed_m[-1]))
     elif flagged:
@@ -2456,6 +2944,28 @@ def emit_steady(fn: str, loop: dict, mask: int, no_status: bool = False, drops: 
     return out
 
 
+def jumps_on() -> bool:
+    """PS2_VU_JUMPS=0 at generation: no PS2HOST_VU_JUMP in the blocks (the text as before 2026-12-15)."""
+    return os.environ.get("PS2_VU_JUMPS", "1") != "0"
+
+
+# A way out to the driver's loop with the run not over and the target in `delayed` alone: after the delay slot of
+# a jump to a register's address (JR, JALR), or of a branch pending from before the block (emit_pair).
+JUMP_EXIT = "{ s.pc = delayed; delayed = "
+
+
+def add_jumps(out: list) -> list:
+    """The block's ways out to the driver's loop at a target not known here (JUMP_EXIT): straight on where
+    vu_core.h's JumpOn finds the block that loop would call next (PS2HOST_VU_JUMP: after the state is written
+    back, before the return - nothing in a build that does not go straight on). In every program: one entered at
+    every pair too, which that loop looks up again after each block - JumpOn does the same there."""
+    tail = LEAVE + " }"
+    for k, line in enumerate(out):
+        if JUMP_EXIT in line and line.endswith(tail) and "s.done = true" not in line:
+            out[k] = line[:-len("return; }")] + "PS2HOST_VU_JUMP(); return; }"
+    return out
+
+
 def add_steady_calls(out: list, block: list, loops: dict, name: str, variant: str) -> list:
     """Where the block goes round to a steady loop's head by the branch that closes its pass: the passes after
     as one (emit_steady) before it leaves into the head's block. Returns the heads it calls."""
@@ -2470,7 +2980,8 @@ def add_steady_calls(out: list, block: list, loops: dict, name: str, variant: st
             if key in line and fn not in line and "s.count = count;" in line:
                 # After the held flags are landed or queued (the passes read the queue as it stands), before LEAVE.
                 at = line.index("s.count = count;", line.index(key))
-                out[k] = line[:at] + "%s(v, cyc, count, limit); " % fn + line[at:]
+                # (PS2HOST_VU_STEADY_CALL, vu_core.h: the call - timed apart with PS2HOST_STAGE2_SPLIT)
+                out[k] = line[:at] + "PS2HOST_VU_STEADY_CALL(%s(v, cyc, count, limit)); " % fn + line[at:]
                 if head not in called:
                     called.append(head)
     return called
@@ -2522,7 +3033,8 @@ def superblock(block: list, blocks_at: dict, pairs: dict, mask: int) -> list:
 
 def emit_block(name: str, block: list, pairs: dict, mask: int, drops: set = frozenset(),
                chain: dict = None, quiet: set = frozenset(), no_status: bool = False,
-               blocks_at: dict = None, loops: dict = None, program: str = None, variant: str = "") -> list:
+               blocks_at: dict = None, loops: dict = None, program: str = None, variant: str = "",
+               region: Region = None, entry: tuple = None) -> list:
     # The run's state and the cycle as locals, written back where the block
     # leaves (LEAVE): nothing the block does can reach them through memory.
     # A block starts only with as many pairs left to the limit as it has
@@ -2533,9 +3045,14 @@ def emit_block(name: str, block: list, pairs: dict, mask: int, drops: set = froz
     # dead_flags relies on; the first pair's flags are never left out.
     # `chain`: the program's blocks of the same kind by where they start, for
     # going straight on into the next (leave_to).
+    # `region` (PS2_VU_ENTRY_STATES): the block as a variant for the pipeline state `entry` (None: the plain
+    # block), each way out into the variant made for the state it hands on (Region.plan).
     block = superblock(block, blocks_at, pairs, mask)
+    shared = region.plan(block, entry) if region is not None else None
     out = ["PS2HOST_VU_BLOCK void %s(Vu& v, VuRunState& s, std::uint64_t limit) {" % name,
-           "    if (s.count + %d > limit) return;" % len(block),
+           # (a variant that does not start: the ready cycles its entry state stood for, back in the Vu)
+           "    if (s.count + %d > limit) { %sreturn; }" % (len(block), shared["bail"]) if shared and shared["bail"]
+           else "    if (s.count + %d > limit) return;" % len(block),
            "    u64 count = s.count, cyc = C::Cycle(v);",
            # (PS2_VU_ENTRY_STATS: whether it starts with the pipeline quiet - nothing in a default build)
            "    C::NoteEntry(v, cyc, reinterpret_cast<const void*>(&%s), %du, 0x%Xu);" % (name, len(block), block[0]),
@@ -2543,14 +3060,23 @@ def emit_block(name: str, block: list, pairs: dict, mask: int, drops: set = froz
            "    u32 delayed = s.delayed;"]
     written, clean = {}, {}
     dead = dead_flags(block, pairs) - {0}
-    stores = ready_stores(block, pairs)
+    # The stalls the generator can work out itself (stall_plan; PS2_VU_STATIC_STALLS=0 at generation: none).
+    if shared is not None:
+        plan, stores = shared["plan"], shared["stores"]
+    else:
+        plan = stall_plan(block, pairs, mask) if static_stalls_on() else None
+        stores = ready_stores(block, pairs, plan)
     fl = Flags()
     head = len(out)
     for i, pc in enumerate(block):
         out += emit_pair(pc, pairs[pc][0], pairs[pc][1], mask, i == len(block) - 1, i, written, clean,
-                         i in dead, pairs[block[i - 1]] if i else None, pc in drops, chain, fl, quiet,
-                         no_status, block[i + 1] if i + 1 < len(block) else None, i in stores)
-    out[head:head] = ["    " + line for line in fl.declared]
+                         i in dead, pairs[block[i - 1]] if i else None, pc in drops,
+                         shared["chain"][i] if shared else chain, fl, quiet,
+                         no_status, block[i + 1] if i + 1 < len(block) else None, i in stores,
+                         plan[i] if plan else None, shared["edge"][i] if shared else None)
+    out[head:head] = ["    " + line for line in fl.declared] + \
+        ["    u64 w%d;" % i for i, step in enumerate(plan or []) if step["mark"]] + \
+        (["    const u64 we = cyc;"] if shared and shared["we"] else [])
     out.append("}")
     drop_unread_macs(out, fl)
     if loops:
@@ -2615,10 +3141,13 @@ FOOTER = """
 LINES_PER_FILE = 6000
 
 
-def generate_files(programs: list, what: str, single: str = None) -> dict:
+def generate_files(programs: list, what: str, single: str = None, entry_states: frozenset = frozenset()) -> dict:
     """programs: [(unit, [entries], pairs)] -> {file name: C++}. `single`
     names one file for everything (the tests' corpus); otherwise the blocks go
-    in vu_blocks_N.cpp and the tables in vu_programs.cpp."""
+    in vu_blocks_N.cpp and the tables in vu_programs.cpp. `entry_states`: the
+    programs (by their place in the list) that get their blocks' variants by
+    entry state whatever PS2_VU_ENTRY_STATES says (the corpus: the host tests
+    run them while the switch is off by default)."""
     files = {}
     chunks = [[]]
     chunk_steady = [set()]
@@ -2656,26 +3185,46 @@ def generate_files(programs: list, what: str, single: str = None) -> dict:
             if not ends:
                 n = (last + 8) & mask
                 blocks_at[("ways", n)] = blocks_at.get(("ways", n), 0) + 1
+        kinds = [("", frozenset())] + ([("Fast", drops)] if fast else [])
+        # PS2_VU_ENTRY_STATES=1 at generation: the blocks' variants by entry state (Region) - a recorded program's
+        # (an image entered at every pair is the fallback: left as it is).
+        regions = {variant: Region(name, variant, pairs, mask, blocks, loops) for variant, _ in kinds} \
+            if (entry_states_on() or (number in entry_states and entry_states_can())) and len(entries) == 1 else {}
+
+        jumps = jumps_on()
+
+        def add(code: list, variant: str, dropped: frozenset) -> None:
+            if jumps:
+                code = add_jumps(code)
+            if single is None and len(chunks[-1]) + len(code) > LINES_PER_FILE and chunks[-1]:
+                chunks.append([])
+                chunk_steady.append(set())
+            # The steady loops it calls, defined before it once in its file.
+            for head, loop in loops.items():
+                fn = steady_name(name, head) + variant
+                if fn not in chunk_steady[-1] and any(fn + "(" in line for line in code):
+                    emit = emit_steady_arms if "arms" in loop else emit_steady
+                    chunks[-1] += emit(fn, loop, mask, variant == "Fast", dropped) + [""]
+                    chunk_steady[-1].add(fn)
+            chunks[-1] += code + [""]
+
         for block in blocks:
             block_name = "%sBlock%04X" % (name, block[0])
             names.append((block[0], block_name))
-            for variant, dropped in [("", frozenset())] + ([("Fast", drops)] if fast else []):
+            for variant, dropped in kinds:
                 chain = {b[0]: "%sBlock%04X%s" % (name, b[0], variant) for b in blocks}
-                code = emit_block(block_name + variant, block, pairs, mask, dropped, chain, quiet,
-                                  no_status=variant == "Fast", blocks_at=blocks_at, loops=loops, program=name,
-                                  variant=variant)
-                if single is None and len(chunks[-1]) + len(code) > LINES_PER_FILE and chunks[-1]:
-                    chunks.append([])
-                    chunk_steady.append(set())
-                # The steady loops it calls, defined before it once in its file.
-                for head, loop in loops.items():
-                    fn = steady_name(name, head) + variant
-                    if fn not in chunk_steady[-1] and any(fn + "(" in line for line in code):
-                        emit = emit_steady_arms if "arms" in loop else emit_steady
-                        chunks[-1] += emit(fn, loop, mask, variant == "Fast", dropped) + [""]
-                        chunk_steady[-1].add(fn)
-                chunks[-1] += code + [""]
+                add(emit_block(block_name + variant, block, pairs, mask, dropped, chain, quiet,
+                               no_status=variant == "Fast", blocks_at=blocks_at, loops=loops, program=name,
+                               variant=variant, region=regions.get(variant)), variant, dropped)
                 declarations.append("PS2HOST_VU_BLOCK void %s%s(Vu& v, VuRunState& s, std::uint64_t limit);" % (block_name, variant))
+        # The variants the plain blocks' ways out asked for, and those theirs ask for, until none is new.
+        for variant, dropped in kinds:
+            region = regions.get(variant)
+            while region is not None and region.todo:
+                start, key = region.todo.pop(0)
+                add(emit_block(region.names[(start, key)], region.blocks[start], pairs, mask, dropped, None, quiet,
+                               no_status=variant == "Fast", blocks_at=blocks_at, loops=loops, program=name,
+                               variant=variant, region=region, entry=key), variant, dropped)
         tables.append("const u32 k%sCode[] = {" % name)
         tables.append(code_array(runs_of(pairs)))
         tables.append("};")
@@ -2820,7 +3369,103 @@ def random_program(rng: random.Random, unit: int, flag_reads: bool = True) -> di
     return pairs
 
 
-def corpus(count: int, seed: int, name: str) -> dict:
+def folded_program(pairs: dict, rng: random.Random) -> dict:
+    """The program with its vector registers folded onto VF1-VF4 (the uppers' three, the special lowers' two)."""
+    out = {}
+    for pc, (lower, upper) in pairs.items():
+        reg = lambda: rng.randrange(1, 5)
+        if not upper & 0x80000000 and is_special(lower):
+            lower = (lower & ~(0x3FF << 11)) | (reg() << 16) | (reg() << 11)
+        if not upper & 0x40000000:                              # (the program's end stays the NOP it is)
+            upper = (upper & ~(0x7FFF << 6)) | (reg() << 16) | (reg() << 11) | \
+                ((upper >> 6 & 0x1F) << 6 if (upper & 0x3F) >= 0x3C else reg() << 6)
+        out[pc] = (lower, upper)
+    return out
+
+
+# Where a jump group's first program and its routine start (VU1, bytes) - host_tests.cpp's VuJumpsStraightOn
+# knows both.
+JUMP_MAIN = 0x3000
+JUMP_ROUTINE = 0x3400
+
+
+def jump_group(rng: random.Random, flag_reads: bool, everywhere: bool = False) -> list:
+    """Four VU1 programs in one image, each as a recording would have it (the code reachable from its entry, to
+    the next jump to a register's address): the first sets VI15 to the routine's address and calls it (JALR
+    VI14, VI15); the second - where the routine returns to - calls it again; the third ends the run; the fourth
+    is the routine, which returns by JR VI14. Random pairs around them, none a branch and none writing VI14 or
+    VI15. In memory together, a run goes main -> routine -> second -> routine -> third: four jumps from program
+    to program. `everywhere`: the routine entered at every pair (each pair a block), as an image from the game's
+    files is - the driver's loop looks such a program up again after each of its blocks."""
+    def straight(pc: int) -> tuple:
+        while True:
+            upper = random_upper(rng)
+            if upper & 0x80000000:
+                return struct.unpack("<I", struct.pack("<f", rng.uniform(-4, 4)))[0], upper
+            lower = random_lower(rng, pc, 0x4000, pc // 8 + 1, flag_reads)
+            fields = ((lower >> 16) & 15, (lower >> 11) & 15, (lower >> 6) & 15)
+            if not is_branch(lower, upper)[0] and 14 not in fields and 15 not in fields:
+                return lower, upper
+
+    nop_upper = 0x000002FF
+    call = ((0x25 << 25) | (14 << 16) | (15 << 11), nop_upper)                  # JALR VI14, VI15
+    programs = []
+    pc = JUMP_MAIN
+    for part in range(3):
+        pairs = {}
+        for _ in range(rng.randrange(2, 9)):
+            pairs[pc] = straight(pc)
+            pc += 8
+        if part == 0:
+            pairs[pc] = ((0x08 << 25) | (15 << 16) | (JUMP_ROUTINE // 8), nop_upper)    # IADDIU VI15, VI0, routine
+            pc += 8
+        if part < 2:
+            pairs[pc] = call
+            pairs[pc + 8] = straight(pc + 8)                    # (its delay slot)
+        else:
+            pairs[pc] = (0x8000033C, 0x400002FF)                # NOP with E
+            pairs[pc + 8] = (0x8000033C, nop_upper)
+        pc += 16
+        programs.append((1, [min(pairs)], pairs))
+    pairs = {}
+    pc = JUMP_ROUTINE
+    for _ in range(rng.randrange(2, 9)):
+        pairs[pc] = straight(pc)
+        pc += 8
+    pairs[pc] = ((0x24 << 25) | (14 << 11), nop_upper)          # JR VI14
+    pairs[pc + 8] = straight(pc + 8)
+    programs.append((1, sorted(pairs) if everywhere else [JUMP_ROUTINE], pairs))
+    return programs
+
+
+def mac_cases() -> list:
+    """VU1 programs on MAC liveness (mac_live, refinement 1; P 2026-12-19) for VuFastIsTheExactButFlags: fast
+    mode must read in every MAC reader what exact mode does. The writers' results differ (ADD, SUB, MUL of the
+    random registers: other signs and zeros), so a reader given an older writer's MAC shows. FMOR VI1, VI0 reads
+    MAC whole into VI1; IBNE on it takes the reader's value into the path."""
+    nop_u, nop_l, e_bit = 0x000002FF, 0x8000033C, 0x40000000
+    add = (0xF << 21) | (3 << 16) | (2 << 11) | (1 << 6) | 0x28      # ADD.xyzw VF1, VF2, VF3
+    sub = (0xF << 21) | (6 << 16) | (5 << 11) | (4 << 6) | 0x2C      # SUB.xyzw VF4, VF5, VF6
+    mul = (0xF << 21) | (9 << 16) | (8 << 11) | (7 << 6) | 0x2A      # MUL.xyzw VF7, VF8, VF9
+    fmor = lambda it: ((0x1B << 25) | (it << 16), nop_u)              # FMOR VIit, VI0
+    ibne = lambda it, off: ((0x29 << 25) | (it << 16) | (off & 0x7FF), nop_u)   # IBNE VIit, VI0
+    b = lambda off: ((0x20 << 25) | (off & 0x7FF), nop_u)
+    W0, W1, W3, N = (nop_l, add), (nop_l, sub), (nop_l, mul), (nop_l, nop_u)
+    end = [(nop_l, nop_u | e_bit), N]
+    cases = [
+        [W0, W1, N, W3, N, fmor(1), N, N, N, N] + end,                  # writers 0/1/3, reader 5: W1's
+        [W0, W1, N, N, fmor(1), N, N, N] + end,                         # reader at W1 + 3: W0's (W1 not yet)
+        [W0, W1, N, N, N, fmor(1), N, N, N] + end,                      # reader at W1 + 4: W1's
+        [W0, W1, N, W3, N, fmor(1), ibne(1, 3), N, W1, N, N, fmor(2), N, N, N, N, N] + end,   # a read decides
+        [W0, ibne(10, 6), W1, N, N, N, fmor(1)] + end + [N, fmor(2), N, N] + end,   # writer in a delay slot
+        [W0, W1, W3, fmor(1), N, fmor(2), N, N, N, N, fmor(3)] + end,   # readers one after another
+        [W0, N, W1, (nop_l, nop_u | e_bit), fmor(1), N],                # a read in the E bit's pair after it
+        [W0, W1, N, b(2), W3, N, N, fmor(1), N, N, N, N] + end,         # a jump, a writer in its slot
+    ]
+    return [{8 * k: p for k, p in enumerate(case)} for case in cases]
+
+
+def corpus(count: int, seed: int, name: str, note: str = "") -> dict:
     rng = random.Random(seed)
     programs = []
     for _ in range(count):
@@ -2841,8 +3486,33 @@ def corpus(count: int, seed: int, name: str) -> dict:
         unit = 1 if rng.random() < 0.8 else 0
         pairs = random_program(rng, unit)
         programs.append((unit, sorted(pairs), pairs))
-    return generate_files(programs, "%d random programs (seed %d) for VuCompiledIsTheInterpreter"
-                          % (count, seed), single=name)
+    # And programs that stall (2026-12-15): their vector registers folded onto VF1-VF4, so that pairs read what
+    # the pairs just before wrote - with registers out of 32 they rarely meet, and the stalls the generator works
+    # out itself (stall_plan) were hardly run. Each twice: as the switches say, and with its blocks' variants by
+    # entry state (Region) whatever PS2_VU_ENTRY_STATES says.
+    rng = random.Random(seed + 3000)
+    forced = set()
+    for k in range(count // 5):
+        pairs = folded_program(random_program(rng, 1, flag_reads=(True, "mac", False)[k % 3]), rng)
+        programs.append((1, [min(pairs)], pairs))
+        forced.add(len(programs))
+        programs.append((1, [min(pairs)], pairs))
+    # And programs that call one another by a jump to a register's address (2026-12-15: PS2HOST_VU_JUMP), as God
+    # of War II's renderers are recorded - each target a program of its own. Last, so the ones above stay as they
+    # were; the host test VuJumpsStraightOn finds each group by its first program's entry (JUMP_MAIN) with the
+    # routine's (JUMP_ROUTINE) three on.
+    rng = random.Random(seed + 4000)
+    assert not any(a[0] == 1 and a[1] == [JUMP_MAIN] and b[1] == [JUMP_ROUTINE]
+                   for a, b in zip(programs, programs[3:])), "a random program where a jump group is looked for"
+    for k in range(count // 20):
+        programs += jump_group(rng, flag_reads=k % 2 == 0)
+    # (after those, so they stay as they were: groups whose routine is entered at every pair)
+    for k in range(count // 30):
+        programs += jump_group(rng, flag_reads=k % 2 == 0, everywhere=True)
+    # (last: the MAC liveness cases, P 2026-12-19)
+    programs += [(1, [min(pairs)], pairs) for pairs in mac_cases()]
+    return generate_files(programs, "%d random programs (seed %d) for VuCompiledIsTheInterpreter%s"
+                          % (count, seed, note), single=name, entry_states=frozenset(forced))
 
 
 def write_if_changed(path: str, text: str) -> None:
@@ -2862,11 +3532,17 @@ def main(argv=None) -> int:
     parser.add_argument("--out-dir", help="the programs: vu_programs.cpp and vu_blocks_N.cpp here")
     parser.add_argument("--static", action="append", default=[],
                         help="a game file to take microcode from (vu_static.py); may repeat")
+    parser.add_argument("--clip-latency", type=int, default=4, choices=(1, 2, 3, 4),
+                        help="cycles after a CLIP from which FC* readers see it (game.json vu_clip_latency; the host "
+                             "must run with the same: main.cpp's SetVuClipLatency)")
     args = parser.parse_args(argv)
+    global CLIP_LATENCY
+    CLIP_LATENCY = args.clip_latency
+    latency_note = "" if CLIP_LATENCY == 4 else ", CLIP latency %d" % CLIP_LATENCY
     if args.corpus:
         if not args.out:
             parser.error("--corpus needs --out")
-        for name, text in corpus(args.count, args.seed, os.path.basename(args.out)).items():
+        for name, text in corpus(args.count, args.seed, os.path.basename(args.out), latency_note).items():
             write_if_changed(os.path.join(os.path.dirname(args.out), name), text)
         return 0
     if not args.out_dir:
@@ -2879,9 +3555,9 @@ def main(argv=None) -> int:
     # runs compiled, not in the interpreter, while the memory holds what the disc has.
     images = vu_static.images_of(args.static) if args.static else []
     programs += [(unit, sorted(image), image) for unit, image in images]
-    files = generate_files(programs, "%d programs from %s, %d images from %s" %
+    files = generate_files(programs, "%d programs from %s, %d images from %s%s" %
                            (recorded, args.manifest or "nothing", len(images),
-                            ", ".join(os.path.basename(p) for p in args.static) or "nothing"))
+                            ", ".join(os.path.basename(p) for p in args.static) or "nothing", latency_note))
     for name, text in files.items():
         write_if_changed(os.path.join(args.out_dir, name), text)
     # Blocks files a smaller set of programs no longer needs.

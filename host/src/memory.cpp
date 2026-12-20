@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "ps2host/guest_window.h"
 #include "ps2host/run.h"
 #include "ps2host/vu.h"
 #include "ps2rt/generated.h"
@@ -30,11 +31,24 @@ int HookIndex(u32 address) {
 }  // namespace
 
 Memory::Memory()
-    : rdram_(kRdramSize), scratchpad_(kScratchpadSize), ee_registers_(kEeRegisterSize),
+    : ee_registers_(kEeRegisterSize),
       vu_memory_(kVuMemorySize), gs_registers_(kGsRegisterSize), iop_ram_(kIopRamSize),
       bios_(kBiosSize),
       read_hooks_(kEeWords + kGsWords), write_hooks_(kEeWords + kGsWords),
-      read_counts_(kEeWords + kGsWords), write_counts_(kEeWords + kGsWords) {}
+      read_counts_(kEeWords + kGsWords), write_counts_(kEeWords + kGsWords) {
+#if PS2RT_HOST_FASTMEM
+    // The guest window's host view (made here, once, before any guest code): what the lifted code reaches at
+    // guest_window + address are the same pages.
+    const GuestWindow& window = TheGuestWindow();
+    rdram_ = window.ram;
+    scratchpad_ = window.scratchpad;
+#else
+    own_rdram_.resize(kRdramSize);
+    own_scratchpad_.resize(kScratchpadSize);
+    rdram_ = own_rdram_.data();
+    scratchpad_ = own_scratchpad_.data();
+#endif
+}
 
 std::map<u32, u64> Memory::RegisterCounts(bool written) const {
     const std::vector<u64>& counts = written ? write_counts_ : read_counts_;
@@ -56,7 +70,7 @@ u8* Memory::Translate(u32 address, u32 size) {
         case 0x0: case 0x2: case 0x3: {
             const u32 offset = address & 0x0FFFFFFFu;
             if (offset < kRdramSize && (last & 0x0FFFFFFFu) < kRdramSize)
-                return rdram_.data() + offset;
+                return rdram_ + offset;
             break;
         }
         default:
@@ -64,16 +78,16 @@ u8* Memory::Translate(u32 address, u32 size) {
     }
     // The other windows, by the address's top byte (each lies within one):
     // the scratchpad and the device registers are reached a great deal.
-    auto in = [&](u32 base, u32 size, std::vector<u8>& bytes) -> u8* {
-        return address - base < size && last - base < size ? bytes.data() + (address - base) : nullptr;
+    auto in = [&](u32 base, u32 size, u8* bytes) -> u8* {
+        return address - base < size && last - base < size ? bytes + (address - base) : nullptr;
     };
     switch (address >> 24) {
         case kScratchpadBase >> 24: return in(kScratchpadBase, kScratchpadSize, scratchpad_);
-        case kEeRegisterBase >> 24: return in(kEeRegisterBase, kEeRegisterSize, ee_registers_);
-        case kVuMemoryBase >> 24: return in(kVuMemoryBase, kVuMemorySize, vu_memory_);
-        case kGsRegisterBase >> 24: return in(kGsRegisterBase, kGsRegisterSize, gs_registers_);
-        case 0x1C: case 0x1D: return in(kIopRamBase, kIopRamSize, iop_ram_);
-        case 0x1F: return in(kBiosBase, kBiosSize, bios_);
+        case kEeRegisterBase >> 24: return in(kEeRegisterBase, kEeRegisterSize, ee_registers_.data());
+        case kVuMemoryBase >> 24: return in(kVuMemoryBase, kVuMemorySize, vu_memory_.data());
+        case kGsRegisterBase >> 24: return in(kGsRegisterBase, kGsRegisterSize, gs_registers_.data());
+        case 0x1C: case 0x1D: return in(kIopRamBase, kIopRamSize, iop_ram_.data());
+        case 0x1F: return in(kBiosBase, kBiosSize, bios_.data());
         default: return nullptr;
     }
 }
@@ -119,6 +133,12 @@ u64 Memory::Read(u32 address, u32 size) {
 void Memory::WatchWrites(const std::vector<u32>& addresses) {
     watched_ = addresses;
     generated::ram_watched = !addresses.empty();     // writes come here to be seen
+    // (generated.h's host stores: no inline store while anything is watched.)
+    generated::ram_store_base = addresses.empty() ? generated::ram_base : nullptr;
+#if PS2RT_HOST_FASTMEM
+    // (The guest window's views read-only meanwhile: the lifted code's every store faults, to PortWrite.)
+    ProtectWindowStores(!addresses.empty());
+#endif
 }
 
 void Memory::Watched(u32 address, u64 value, u32 size) {
@@ -223,8 +243,11 @@ Memory& GuestMemoryFirst() {
 
 // Main RAM for the derived code's inline loads and stores (generated.h).
 namespace {
+// Given here, before main, and never taken back (the vectors are never reallocated): generated.h's host accessors
+// do not test them for null.
 const bool g_ram_given = (generated::ram_base = GuestMemory().rdram(),
-                          generated::scratchpad_base = GuestMemory().scratchpad(), true);
+                          generated::scratchpad_base = GuestMemory().scratchpad(),
+                          generated::ram_store_base = generated::ram_watched ? nullptr : generated::ram_base, true);
 }  // namespace
 
 u32 GuestText(const std::string& text) {
@@ -254,6 +277,7 @@ namespace generated {
 u8* ram_base = nullptr;
 bool ram_watched = false;
 u8* scratchpad_base = nullptr;
+u8* ram_store_base = nullptr;       // ram_base while no address is watched (generated.h, PS2RT_HOST_MEMORY)
 
 u64 PortRead(u32 address, u32 size, bool is_signed) {
     u64 value = ps2host::GuestMemory().Read(address, size);

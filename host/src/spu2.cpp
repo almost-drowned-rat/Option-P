@@ -189,6 +189,7 @@ Spu2::u32 Spu2::GetParam(u32 entry) const {
 
 void Spu2::Start(Voice& v) {
     v.nax = v.ssa & ~15u;
+    v.ssa_unplayed = false;
     v.counter = 0;
     v.older = v.old = 0;
     v.window[0] = v.window[1] = v.window[2] = 0;
@@ -259,9 +260,9 @@ void Spu2::SetAddr(u32 entry, u32 value) {
         case 0x1D: c.eea = value; break;
         case 0x1E: c.tsa = value; break;
         case 0x1F: c.irqa = value; break;
-        case 0x20: v.ssa = value; break;
+        case 0x20: v.ssa = value; v.ssa_unplayed = true; break;
         case 0x21: v.lsax = value; break;
-        case 0x22: v.nax = value; break;
+        case 0x22: v.nax = value; v.ssa_unplayed = false; break;
         default: break;
     }
 }
@@ -276,7 +277,13 @@ Spu2::u32 Spu2::GetAddr(u32 entry) const {
         case 0x1F: return c.irqa;
         case 0x20: return v.ssa;
         case 0x21: return v.lsax;
-        case 0x22: return v.nax;
+        // A silent voice given a new SSA and not keyed on since: its NAX reads the SSA, where it plays from. The
+        // hardware's (and PCSX2's) runs on wherever the voice last was until the key-on, and a driver that asks
+        // for it in between gets a position by chance: God of War's 989snd starts a PCM stream (SSA, its ring
+        // filled), asks the voice's NAX at once for how much was played (RPC 91) and keys on only at its 240 Hz
+        // tick - our stray NAX said 7 of the ring's 16 blocks, it wrote them over, and the movie's sound played
+        // one ring (149 ms) ahead of its pictures (P2 2026-12-20; PCSX2's capture: the ring's start at the cut).
+        case 0x22: return v.ssa_unplayed && v.phase == Phase::Off ? v.ssa & ~15u : v.nax;
         default: return 0;
     }
 }
@@ -598,11 +605,13 @@ void Spu2::Envelope(Voice& v) {
     }
 }
 
-void Spu2::SetInput(u32 core, const u8* data, u32 size) {
+void Spu2::SetInput(u32 core, const u8* data, u32 size, u32 start) {
     Core& c = cores_[core & 1];
     c.input = size >= 0x400 ? data : nullptr;
     c.input_size = size;
-    c.input_sample = 0;
+    // The buffer is planar 0x400-byte blocks (0x200 left, 0x200 right): 256 samples a block.
+    const u32 frames = size / 0x400 * 256, from = start / 0x400 * 256 + (start % 0x400) / 2;
+    c.input_sample = from < frames ? from : 0;
     c.input_hash[0] = c.input_hash[1] = 0;
 }
 
@@ -618,6 +627,11 @@ Spu2::u32 Spu2::InputHalf(u32 core) const {
     const u32 frames = InputFrames(c.input_size);
     if (!c.input || frames < 2) return 0;
     return c.input_sample >= frames / 2 ? 1 : 0;
+}
+
+Spu2::u32 Spu2::InputBlock(u32 core) const {
+    const Core& c = cores_[core & 1];
+    return c.input ? c.input_sample / 256 : 0;
 }
 
 void Spu2::Advance(u64 now_us, const std::function<void(u32 core)>& irq,

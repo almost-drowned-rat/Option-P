@@ -55,6 +55,10 @@ struct Thread {
     u32 event_bits = 0, event_mode = 0, event_result = 0;
     s32 wakeups = 0;
     u64 until_us = 0;               // DelayThread
+    // When a delay it was woken from ended (~0: not woken from one since it last blocked). The IOP runs in bursts
+    // (at the blanks, between the EE's work), so a delay's thread runs late; the disc drive takes this as the moment
+    // its next read began (CdDriveRead), as a console's IOP would have woken on the drive's interrupt.
+    u64 woke_at_us = ~0ull;
     u32 entry = 0, stack = 0, stack_size = 0;
     RpcRequest serving;             // the RPC request its server function is running
     u32 rpc_queue = 0;              // the queue it serves (sceSifRpcLoop)

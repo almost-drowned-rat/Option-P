@@ -154,6 +154,7 @@ u16 g_held = 0;                     // PadButtonsHeld: port 0's
 u16 g_stick_dpad = 0;               // PadMenuHeld: port 0's left stick as d-pad bits
 std::atomic<bool> g_hold_game_input{false};     // HoldGameInput
 u16 (*g_pad_hook)() = nullptr;      // SetPadHook
+u16 (*g_pad_filter)(u16) = nullptr;     // SetPadFilter
 bool (*g_stick_hook)(u8*, u8*) = nullptr;   // SetStickHook
 void (*g_controller_filter)(HostPadState*) = nullptr;     // SetControllerFilter
 u16 (*g_keyboard_mapper)() = nullptr;                       // SetKeyboardMapper
@@ -219,18 +220,13 @@ void RecordOrReplay(u8* data) {
 // controller's, bit n the DualShock 2 input n (1: held) - what SELECT's menu reads (it follows the binding: the
 // port's swapped defaults, SwapDefaults). Not the scripted presses, not the game's own controller filter.
 u16 BoundButtonsNow() {
-    u16 held = 0;
-    const bind::Map& km = bind::KeyboardMap();
-    for (int c = 0; c < bind::kPadControls; ++c)
-        for (int i = 0; i < bind::kSources; ++i)
-            if (km.src[c][i] && WindowFocused() && SourceDown(km.src[c][i])) held |= u16(1u << c);
+    // Keyboard and controllers together (R35): either drives the menu, neither replaces the other.
+    u16 held = WindowFocused() ? bind::KeyboardHeld(bind::KeyboardMap(), [](u16 src) { return SourceDown(src); }) : 0;
     if (!WindowFocused()) return held;
     for (const HostDevice& d : WindowControllers()) {
         HostPadState pad;
         if (!WindowControllerPad(d.id, &pad)) continue;
-        u8 pressure[16] = {};
-        bind::ApplyPad(bind::PadMap(d.name), &pad.buttons, pressure, pad.extra);
-        held |= pad.buttons;
+        held |= bind::ControllerHeld(bind::PadMap(d.name), pad.buttons, pad.extra);
     }
     return held;
 }
@@ -239,26 +235,13 @@ u16 BoundButtonsNow() {
 // the menu is open (PadData), so PadMenuHeld's bits 0 there. Read from the devices as BoundButtonsNow does.
 u16 StickDpadNow() {
     if (!WindowFocused()) return 0;
-    constexpr int kTilt = 0x50;                             // (PadMenuHeld's)
-    u16 held = 0;
     // The keyboard's left stick (W A S D by default: its binding's kStick* controls, as PadData reads them) - the
     // maintainer's next look the same day: Enter's menu, W A S D still nothing.
-    const bind::Map& km = bind::KeyboardMap();
-    auto key = [&](int control) {
-        for (int i = 0; i < bind::kSources; ++i)
-            if (km.src[control][i] && SourceDown(km.src[control][i])) return true;
-        return false;
-    };
-    if (key(bind::kStickUp)) held |= 0x10u;
-    if (key(bind::kStickRight)) held |= 0x20u;
-    if (key(bind::kStickDown)) held |= 0x40u;
-    if (key(bind::kStickLeft)) held |= 0x80u;
+    u16 held = bind::KeyboardStickDpad(bind::KeyboardMap(), [](u16 src) { return SourceDown(src); });
     for (const HostDevice& d : WindowControllers()) {
         HostPadState pad;
         if (!WindowControllerPad(d.id, &pad)) continue;
-        const int x = int(pad.sticks[2]) - 0x80, y = int(pad.sticks[3]) - 0x80;     // the left stick (X, Y)
-        held |= u16((y < -kTilt ? 0x10u : 0u) | (x > kTilt ? 0x20u : 0u) | (y > kTilt ? 0x40u : 0u) |
-                    (x < -kTilt ? 0x80u : 0u));
+        held |= bind::StickDpad(pad.sticks[2], pad.sticks[3]);     // the left stick (X, Y)
     }
     return held;
 }
@@ -390,6 +373,22 @@ void PadData(u32 port, u8* data) {
         for (int i = 0; i < 16; ++i)
             if (hooked & (1u << i)) pressure[i] = 0xFF;
     }
+    if (g_pad_filter && Everyones(port)) {
+        // Everything held so far - keyboard, controllers, the pad hook - as the game would see it, made into what the
+        // game's own controls want (God of War I's USE GOW II CONTROLS, P2 2026-12-20). Asked once a frame: a second
+        // port read with the same input that frame gets the same answer, so a filter may keep state.
+        static u64 filter_frame = ~0ull;
+        static u16 filter_in = 0, filter_out = 0;
+        const u16 held = u16(~buttons);
+        if (filter_frame != g_frame || filter_in != held)
+            filter_out = g_pad_filter(held), filter_in = held, filter_frame = g_frame;
+        const u16 added = u16(filter_out & ~held), removed = u16(held & ~filter_out);
+        for (int i = 0; i < 16; ++i) {
+            if (added & (1u << i)) pressure[i] = 0xFF;
+            if (removed & (1u << i)) pressure[i] = 0;
+        }
+        buttons = u16(~filter_out);
+    }
     // Select is the port's menu's (EnableSelectMenu), never the game's - where the menu does not open (scenes,
     // movies, menus: SetSelectAllowed) it does nothing (the maintainer 2026-11-21: Select skipping a scene as Start
     // "sorgt für mehr Probleme als es wert ist" - taken out again).
@@ -423,12 +422,7 @@ void PadData(u32 port, u8* data) {
     // hold makes the game's report neutral (the maintainer's fresh-user session 2026-12-06: W A S D did nothing in
     // God of War II's OPTIONS, only in the game's main menu).
     if (port == 0 && PcMenuOpen()) g_stick_dpad = 0;       // (the panel has the keys; its sticks read 0 there)
-    else if (port == 0) {
-        constexpr int kTilt = 0x50;
-        const int x = int(data[4]) - 0x80, y = int(data[5]) - 0x80;
-        g_stick_dpad = u16((y < -kTilt ? 0x10u : 0u) | (x > kTilt ? 0x20u : 0u) | (y > kTilt ? 0x40u : 0u) |
-                           (x < -kTilt ? 0x80u : 0u));
-    }
+    else if (port == 0) g_stick_dpad = bind::StickDpad(data[4], data[5]);       // (left stick X, Y)
     // The game's own left stick (SetStickHook), after the merge and PadMenuHeld's look (a port's pages keep the
     // player's stick); asked once a frame, both ports the same.
     if (g_stick_hook && Everyones(port) && !PcMenuOpen()) {
@@ -1039,6 +1033,7 @@ InputDevice LastInputDevice(u64* frame) {
 }
 
 void SetPadHook(u16 (*hook)()) { g_pad_hook = hook; }
+void SetPadFilter(u16 (*filter)(u16 held)) { g_pad_filter = filter; }
 void SetStickHook(bool (*hook)(u8* lx, u8* ly)) { g_stick_hook = hook; }
 
 void HoldGameInput(bool hold) { g_hold_game_input.store(hold, std::memory_order_relaxed); }

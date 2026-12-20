@@ -38,6 +38,7 @@
 #include "ps2host/timeline.h"
 #include "ps2host/profile.h"
 #include "ps2host/run.h"
+#include "ps2host/stage2_split.h"
 #include "ps2host/vif1_split.h"
 #include "ps2rt/fp_mode.h"          // (ps2rt::Ticks: Gs::stats)
 
@@ -295,14 +296,24 @@ struct Feed {
         }
     }
 
+    /* Words written after `head` and not yet handed over (Hold): VU1's XGKICKs of one run, published together -
+       head is stored once a run, not once a kick (the store takes the line the GS thread reads it from; and the
+       look at `sleeping` and `tail` with it). Only the feeding thread's. Everything that writes goes on after
+       them (Reserve) and hands them over with its own words (Publish), so the GS thread gets the same words in
+       the same order; a wait for room or for the GS thread hands them over first (WaitFor, Sync). */
+    u64 held = 0;
+    /* Where the next word goes. */
+    u64 WriteAt() const { return head.load(std::memory_order_relaxed) + held; }
+
     /* Room for `words` contiguous words: their index in the ring. */
     u32* Reserve(u32 words) {
         Rethrow();
-        u64 at = head.load(std::memory_order_relaxed);
+        u64 at = WriteAt();
         if ((at & kRingMask) + words > kRing) {       // no room before the end: wrap
             WaitFor(kRing - u32(at & kRingMask));
             ring[at & kRingMask] = Header(kWrap, 0, 0);
             at += kRing - (at & kRingMask);
+            held = 0;                                 // (what was held goes with it)
             head.store(at, std::memory_order_release);
         }
         WaitFor(words);
@@ -310,10 +321,13 @@ struct Feed {
     }
 
     void WaitFor(u32 words) {
-        const u64 at = head.load(std::memory_order_relaxed);
+        const u64 at = WriteAt();
         if (at + words - tail.load(std::memory_order_acquire) <= kRing) return;
+        Flush();                                      // (the GS thread cannot make room past what it was not given)
         Wake();
         Timed timed(Section::GsWait);
+        Stage2Scope split(Stage2Split::kGsWait);        // (PS2HOST_STAGE2_SPLIT: stage 2's waits a category)
+        if (split.split()) split.split()->Add(Stage2Split::kGsWaits);
         const auto began = std::chrono::steady_clock::now();
         while (at + words - tail.load(std::memory_order_acquire) > kRing) {
             Rethrow();
@@ -335,9 +349,21 @@ struct Feed {
     }
 
     void Publish(u32 words, bool now = false) {
-        const u64 h = head.load(std::memory_order_relaxed) + words;
+        const u64 h = WriteAt() + words;
+        held = 0;
         head.store(h, std::memory_order_release);
         if (sleeping.load() && (now || h - tail.load(std::memory_order_acquire) >= kWakeWords)) Wake();
+    }
+
+    /* `words` written at WriteAt, handed over later: with the next Publish, at Flush (the run's end), or here
+       once kHoldWords are waiting (a long run's kicks do not wait for its end). */
+    static constexpr u64 kHoldWords = 8192;
+    void Hold(u32 words) {
+        held += words;
+        if (held >= kHoldWords) Publish(0);
+    }
+    void Flush() {
+        if (held) Publish(0);
     }
 
     void Wake() {
@@ -361,12 +387,15 @@ struct Feed {
         sync_done.store(r, std::memory_order_release);
     }
     void Sync() {
+        Flush();
         const u64 target = head.load(std::memory_order_relaxed);
         const bool keeps_back = g_gs_keeps_back.load(std::memory_order_relaxed);
         if (!keeps_back && tail.load(std::memory_order_acquire) >= target) return Rethrow();
         const u64 req = keeps_back ? sync_req.fetch_add(1, std::memory_order_acq_rel) + 1 : 0;
         Wake();
         Timed timed(Section::GsWait);
+        Stage2Scope split(Stage2Split::kGsWait);
+        if (split.split()) split.split()->Add(Stage2Split::kGsWaits);
         const auto began = std::chrono::steady_clock::now();
         for (int spins = 0; tail.load(std::memory_order_acquire) < target ||
                             (keeps_back && sync_done.load(std::memory_order_acquire) < req);
@@ -379,6 +408,7 @@ struct Feed {
         Rethrow();
     }
 
+    // hot-path: GS thread
     void Run() {
         gs::Gs& g = gs::TheGs();
         while (true) {
@@ -597,10 +627,35 @@ void GsWords(int path, const u32* words, u32 count, u32 from) {
     // last, the next copy's stores would each wait for the line.
 #if defined(__clang__) || defined(__GNUC__)
     if (Vif1Prefetch() & 2) {
-        const u64 at = g_feed->head.load(std::memory_order_relaxed);
+        const u64 at = g_feed->WriteAt();
         for (u64 w = at; w < at + 1024; w += 16) __builtin_prefetch(&g_feed->ring[w & kRingMask], 1, 2);
     }
 #endif
+}
+
+u32* GsWordsReserve(int path, u32 count) {
+    if (!g_feed || !count || count > kMaxRun) return nullptr;
+    Producing producing;
+    u32* e = g_feed->Reserve(2 + count);
+    e[0] = Header(kWords, path, count);
+    e[1] = gs::Gs::kNoSource;
+    return e + 2;
+}
+
+void GsWordsCommit(int path, u32* words, u32 count, bool hold) {
+    if (g_early_event) ScanWords(path, words, count);
+    if (hold) g_feed->Hold(2 + count);
+    else g_feed->Publish(2 + count);
+#if defined(__clang__) || defined(__GNUC__)
+    if (Vif1Prefetch() & 2) {
+        const u64 at = g_feed->WriteAt();
+        for (u64 w = at; w < at + 1024; w += 16) __builtin_prefetch(&g_feed->ring[w & kRingMask], 1, 2);
+    }
+#endif
+}
+
+void GsWordsFlush() {
+    if (g_feed) g_feed->Flush();
 }
 
 void SetGsFrameHandler(std::function<void(u64)> handler) { g_frame_handler = std::move(handler); }

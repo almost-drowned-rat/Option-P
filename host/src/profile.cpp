@@ -1,6 +1,7 @@
 /* Timed sections for the report (profile.h). */
 
 #include "ps2host/profile.h"
+#include "ps2host/guest_window.h"
 #include "ps2host/timeline.h"
 #include "ps2host/run.h"
 
@@ -797,6 +798,11 @@ void InstallCrashReport() {
     action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
     sigemptyset(&action.sa_mask);
     for (int signal : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(signal, &action, nullptr);
+#if PS2RT_HOST_FASTMEM
+    // The guest window's handler first again (guest_window.cpp): its own faults it completes, the rest it passes
+    // to this one.
+    InstallWindowHandler();
+#endif
     void* warm[1];
     backtrace(warm, 1);                       // (glibc loads its unwinder on the first call: not in the crash)
 }

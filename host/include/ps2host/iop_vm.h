@@ -28,7 +28,8 @@ namespace ps2host {
 namespace iop {
 
 /* A module, by file name ("RWA.IRX"), that runs in the interpreter when the
-   game loads it. Ports register theirs. */
+   game loads it. The modules of game.json's "iop_modules" (compiled ahead of
+   time) are registered by themselves; a port calls this for any other. */
 void RunModule(const std::string& file_name);
 bool RunsModule(const std::string& path);
 

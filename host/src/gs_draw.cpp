@@ -341,6 +341,22 @@ void Gs::CarryQueue() {
 }
 
 void Gs::Draw() {
+    // A port's veto (draw_veto): the primitive dropped before anything takes it.
+    if (draw_veto) {
+        Vertex shared[3];
+        const Vertex* vertices = queue_;
+        if (Batching()) {                       // (shared vertices: the queue's are in the batch)
+            const u32 n = std::min<u32>(queued_, 3);
+            for (u32 i = 0; i < n; ++i) shared[i] = batch_vertices_[queue_at_[i]];
+            vertices = shared;
+        }
+        const DrawCall call{Prim(), &Ctx(), texa_, vertices, queued_, fogcol_, (pabe_ & 1) != 0,
+                            (colclamp_ & 1) != 0, generation_};
+        if (draw_veto(call, path_)) {
+            ++vetoed;
+            return;
+        }
+    }
     // Timed only when it rasterises: under --gpu the bridge times itself, and
     // a timer per primitive is a measurable share of a race.
     std::optional<Timed> timed;

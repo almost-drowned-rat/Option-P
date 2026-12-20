@@ -124,6 +124,11 @@ public:
     /* The picture's left `x` columns and top `y` rows left out of what is shown (PresentImage, PresentImageAt):
        a picture drawn larger whose first PS2 column / row is only half drawn (gpu_bridge's PresentGpuPicture). */
     virtual void SetPictureCrop(std::uint32_t x, std::uint32_t y) { (void)x, (void)y; }
+    /* The content serial of the image the next PresentImage / PresentImageAt is given (GsRenderer::DisplayedSerial),
+       set by the same thread right before it and taken by that call alone: a present whose picture and post
+       settings are those of the last one that ran the post chain shows that chain's result again
+       (present_reuse.h). Not set (0): the chain runs. */
+    virtual void SetPictureSerial(std::uint64_t serial) { (void)serial; }
     /* The last picture given (PresentImage / PresentImageAt) shown again now, with the overlay as it is: a game
        held still behind a menu (the host's SELECT menu). False when there is none. */
     virtual bool RepeatLast() { return false; }

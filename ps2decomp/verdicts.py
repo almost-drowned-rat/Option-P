@@ -6,14 +6,23 @@ original machine code, so the verdict depends on nothing but
 
 * the function's own C++ text, and whether it is checked whole or at the
   calling-convention level;
+* the function's own record in the analysis (its start, end and chunks: where
+  verification calls it and which bytes it compares) - the key's `context`;
 * the environment: the interpreter, the test memory and its seeding, the
-  runtime it is compiled with, the verification code, and the game's image
-  and analysis.
+  runtime it is compiled with, the verification code, and the game's image.
 
-The text goes into each key; the environment is one fingerprint over the files
+Text and record go into each key; the environment is one fingerprint over the files
 that make it up. Change any of them and every verdict is recomputed. Change only
 code that produces text - structuring, folding, naming - and only the functions
 whose text changed are verified again.
+
+The analysis is no longer part of the environment (the maintainer's OK
+2026-12-14): it reaches a verdict only through the function's text (function
+starts, jump tables, calls are all in it), its record (the key's context) and
+the test memory's seeds (in the environment). So after an analysis change only
+the functions whose text or record changed are verified again - God of War's
+gap fix fd5c91f moved 21 starts and left the 1,286 seeds as they were; it cost
+a full lift (51 min plain) before.
 
 What the key cannot see: the compiler's version, and the order functions run in
 within a process (a function needing more fresh pages than
@@ -92,6 +101,10 @@ def modules(package: str) -> set:
 
 def _files(repository: str) -> list:
     engine = os.path.join(repository, "engine")
+    if not os.path.isdir(os.path.join(engine, "ps2decomp")):
+        # Run from the toolkit's own checkout (no game project around it): the toolkit is the engine. Without this
+        # the fingerprint held no code at all there, so a code change kept every verdict (P 2026-12-14).
+        engine = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     package = os.path.join(engine, "ps2decomp")
     files = [os.path.join(package, name) for name in modules(package)]
     # The native core of the interpreter (emu_native.py builds it from native/emu_core.c): it decides
@@ -158,16 +171,18 @@ class Verdicts:
         self.sample_share = share
         self._random = random.Random(seed)
 
-    def key(self, text: str, abi: bool) -> str:
+    def key(self, text: str, abi: bool, context: str = None) -> str:
         digest = hashlib.sha256(self.environment.encode())
         digest.update(b"abi" if abi else b"whole")
         digest.update(text.encode("utf-8"))
+        if context is not None:
+            digest.update(b"\0context\0" + context.encode("utf-8"))
         return digest.hexdigest()
 
-    def get(self, text: str, abi: bool):
+    def get(self, text: str, abi: bool, context: str = None):
         """The remembered outcome, or None (also when not using remembered ones,
         and for a remembered one picked for the sample)."""
-        key = self.key(text, abi)
+        key = self.key(text, abi, context)
         outcome = self.entries.get(key) if self.use else None
         if outcome is not None and self.sample_share and self._random.random() < self.sample_share:
             self.sampled[key] = outcome
@@ -179,12 +194,14 @@ class Verdicts:
             self.hits += 1
         return outcome
 
-    def put(self, text: str, abi: bool, outcome: str) -> None:
-        key = self.key(text, abi)
+    def put(self, text: str, abi: bool, outcome: str, context: str = None) -> None:
+        key = self.key(text, abi, context)
         if key in self.sampled:
             remembered = self.sampled.pop(key)
             if remembered != outcome:
-                self.mismatches.append((key, remembered, outcome))
+                # With the function's record (its address): GoW II's two mismatches of 11-25 left only keys, and their
+                # cause could not be traced later (rule 7, 2026-12-14).
+                self.mismatches.append((key, remembered, outcome, context))
         self.entries[key] = outcome
 
     def save(self) -> None:
@@ -246,7 +263,7 @@ class Safeguards:
         if not self.state.get("last_full"):
             return "full", "no full run recorded for this version yet"
         if environment_changed:
-            return "full", "the environment changed (verification code, runtime, image or analysis)"
+            return "full", "the environment changed (verification code, runtime, image or test memory's seeds)"
         return "partial", "only changed texts (cache reused, %d%% sampled)" % round(SAMPLE_SHARE * 100)
 
     def record_fault(self, description: str, function=None) -> str:
@@ -285,6 +302,18 @@ class Safeguards:
         os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
         with open(self.log_path, "a", encoding="utf-8") as handle:
             handle.write(line)
+
+    def log_mismatches(self, mismatches) -> None:
+        """Each sample mismatch in the run log: the function's record (address, end, chunks), both outcomes."""
+        import time
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+        with open(self.log_path, "a", encoding="utf-8") as handle:
+            for entry in mismatches:
+                _key, remembered, fresh = entry[:3]
+                context = entry[3] if len(entry) > 3 else None
+                handle.write("%s |   mismatch %s | remembered: %s | fresh: %s\n"
+                             % (stamp, context or "(no record)", remembered, fresh))
 
     def force_full(self, reason: str) -> None:
         self.state["force_full"] = reason

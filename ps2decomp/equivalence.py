@@ -36,6 +36,33 @@ CASES = 2000
 # A function whose cases take longer than this stops early with what it has run.
 SECONDS_PER_FUNCTION = 1.0
 BATCH = 500
+# A form of more lines than this compiles without optimisation (#pragma optimize): MSVC's inliner spent up to ~50 min
+# on one (God of War's S_00109518, 3,154 s; equivalence_002.cpp's build alone set the stage's 3,505 s - P 2026-12-14,
+# as tools/lift.py's COLD_LINES). Such a form runs slower, so within SECONDS_PER_FUNCTION it may run fewer cases - as
+# 569 of GoW 1's 5,225 did anyway. PS2_LIFT_COLD_LINES: another bound, 0 = off.
+COLD_LINES = int(os.environ.get("PS2_LIFT_COLD_LINES", "450") or "0")
+_FORM = re.compile(r"^void [A-Z]_[0-9A-F]{8}\(lifted::Context& c\) \{$")
+
+
+def _cold(text: str, lines: int = None) -> str:
+    """`text` with every function of more than `lines` lines between #pragma optimize("", off) and on."""
+    lines = COLD_LINES if lines is None else lines
+    if lines <= 0:
+        return text
+    src = text.split("\n")
+    out, i = [], 0
+    while i < len(src):
+        if _FORM.match(src[i]):
+            j = i
+            while j < len(src) and src[j] != "}":
+                j += 1
+            if j < len(src) and j - i > lines:
+                out += ['#pragma optimize("", off)'] + src[i:j + 1] + ['#pragma optimize("", on)']
+                i = j + 1
+                continue
+        out.append(src[i])
+        i += 1
+    return "\n".join(out)
 
 HARNESS = r'''
 #include <chrono>
@@ -258,9 +285,12 @@ def _build(paths, work: str) -> str:
     script = os.path.join(work, "build.bat")
     with open(script, "w", encoding="utf-8") as handle:
         handle.write('@echo off\ncall "%s" >nul\ncd /d "%s"\n' % (cppcheck.find_vcvars(), work))
-        handle.write('cl /nologo /std:c++17 /O2 /EHsc /bigobj /MP4 /W1 /LD /I"%s" @"%s" /Fe"%s" '
+        # Compilers at once: PS2_LIFT_COMPILE_JOBS as lift's own check build (8 for a full lift alone, the
+        # maintainer 2026-12-14), else 4 as before.
+        parallel = max(1, int(os.environ.get("PS2_LIFT_COMPILE_JOBS", "4") or "4"))
+        handle.write('cl /nologo /std:c++17 /O2 /EHsc /bigobj /MP%d /W1 /LD /I"%s" @"%s" /Fe"%s" '
                      '>build.log 2>&1\nexit /b %%errorlevel%%\n'
-                     % (os.path.join(cppcheck.RUNTIME, "include"), response, dll))
+                     % (parallel, os.path.join(cppcheck.RUNTIME, "include"), response, dll))
     if subprocess.run(["cmd", "/c", script], capture_output=True).returncode or \
             not os.path.exists(dll):
         log = os.path.join(work, "build.log")
@@ -280,7 +310,7 @@ def check(pairs: dict, work: str, cases: int = CASES) -> dict:
     for number, text in enumerate([driver] + bodies):
         path = os.path.join(work, "equivalence_%03d.cpp" % number)
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
+            handle.write(_cold(text))
         paths.append(path)
     import time
 

@@ -171,6 +171,15 @@ public:
         u64 generation = 0;
     };
     std::function<void(const DrawCall&)> on_draw;
+    /* A port's veto on single draws (P2 2026-12-20: God of War I's title - HOR+ shows two black quads near the camera,
+       beside the 4:3 view, that the game never meant to be seen, cutting Kratos' face): asked for every primitive
+       before anything draws it - either renderer, the trace, the batches - with its DrawCall (the queue's vertices,
+       PRIM, the context) and the GIF path it came by (1-3; 0 for a register written directly); true drops it, as
+       if never kicked. Null (the default): none, nothing asked, every fast path as ever. While set, PACKED tags of
+       vertices alone go the ordinary way (no BulkVertices / DirectHooks), so every draw is asked. Set it before the
+       GS runs, or between pictures; the function runs on the GS's thread. `vetoed` counts the drops. */
+    bool (*draw_veto)(const DrawCall& call, int path) = nullptr;
+    u64 vetoed = 0;
     /* --gpu: the GS model draws nothing itself (rasterize false) and a second
        renderer draws instead; to keep its images and local memory in step it
        hears of every other access to local memory first - blocks
@@ -204,6 +213,67 @@ public:
        same calls in the same order, only later; one call for many. */
     std::function<void(const DrawCall* calls, std::size_t count)> on_draw_batch;
     bool batch_draws = false;
+    /* Triangles straight to the second renderer (PS2HOST_GS_DIRECT, 2026-12-15; docs/option_p/gs_cpu_design.md,
+       step S1): a PACKED tag of vertices alone (BulkVertices) asks `begin` once, with the batch handed over first -
+       kDirectYes: each of the tag's drawn triangles goes to `triangle` (the queue's three vertices, in the GS's
+       order) in place of a DrawCall in the batch, until the tag's last or until `triangle` says false (that one and
+       the tag's rest go into the batch as ever); `end` after the tag's last one taken. kDirectLater: not now (this
+       tag the batch's way), asked again at the next tag; three tags in a row in one register generation, or
+       kDirectNever: not asked again while the generation stays. The hooks see what on_draw_batch would have seen,
+       in the same order, and must do with each triangle what they would have done with its DrawCall - only the way
+       there is shorter (no DrawCall, no copy of the vertices into the batch and out of it again). Plain function
+       pointers: `triangle` is called for every triangle of a picture. */
+    struct DirectHooks {
+        int (*begin)(u64 prim, const Context* context, u64 generation) = nullptr;
+        bool (*triangle)(const Vertex* queue) = nullptr;
+        void (*end)() = nullptr;
+        // `triangle` with the triangle's box worked out by the GS from the vertices' fixed point positions
+        // (PS2HOST_GS_INT_BOUNDS; step S4): {least x, least y, greatest x, greatest y} in sixteenths of a pixel,
+        // XYOFFSET taken off - 16 times the queue's x and y, exactly. Optional (nullptr: `triangle`).
+        bool (*triangle_box)(const Vertex* queue, const s32* box) = nullptr;
+    };
+    /* A triangle's pixel rectangle as the second renderer's lean path works it out (RawLean, DirectHooks):
+       `outside` - wholly outside the scissor's rectangle (left..right, top..bottom inclusive, pixels), nothing
+       drawn; else x0..x1, y0..y1 clamped to the frame's 0..width, 0..height. DirectBoxOf from the vertices' floats,
+       DirectBoxOfFixed from DirectHooks::triangle_box's box in integers alone: the same answer for every position
+       the GS has (sixteenths; floor is a shift, ceil a shift of the value plus 15) - the host tests hold the two
+       against each other. */
+    struct DirectBox {
+        bool outside = false;
+        u32 x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+    };
+    static DirectBox DirectBoxOf(const Vertex* v, s32 width, s32 height, s32 left, s32 top, s32 right, s32 bottom);
+    static DirectBox DirectBoxOfFixed(const s32* box, s32 width, s32 height, s32 left, s32 top, s32 right, s32 bottom) {
+        DirectBox out;
+        const s32 floor_hx = box[2] >> 4, floor_hy = box[3] >> 4;
+        const s32 ceil_lx = (box[0] + 15) >> 4, ceil_ly = (box[1] + 15) >> 4;
+        if (floor_hx < left || ceil_lx > right || floor_hy < top || ceil_ly > bottom) {
+            out.outside = true;
+            return out;
+        }
+        const auto clamp = [](s32 value, s32 most) { return u32(value < 0 ? 0 : value > most ? most : value); };
+        out.x0 = clamp(box[0] >> 4, width);
+        out.x1 = clamp((box[2] + 15) >> 4, width);
+        out.y0 = clamp(box[1] >> 4, height);
+        out.y1 = clamp((box[3] + 15) >> 4, height);
+        return out;
+    }
+    /* BulkVertices' two shortcuts (step S4), set from the environment, a test's to change:
+       direct_int_box (PS2HOST_GS_INT_BOUNDS, 0 off): DirectHooks::triangle_box in place of `triangle`.
+       skip_dead_vertices (PS2HOST_GS_DEAD_VERTICES, 0 off): a vertex whose own kick and the next two vertices'
+       all have ADC set (no triangle it is a corner of is drawn - a strip's reach, more than a list's or a fan's
+       needs; a fan's first vertex is always kept) is counted and takes its place in the queue but is not
+       converted: nothing reads it. */
+    static bool EnvNotOff(const char* name);
+    bool direct_int_box = EnvNotOff("PS2HOST_GS_INT_BOUNDS");
+    bool skip_dead_vertices = EnvNotOff("PS2HOST_GS_DEAD_VERTICES");
+    u64 stats_dead_vertices = 0;
+    enum DirectAnswer { kDirectNever = 0, kDirectLater = 1, kDirectYes = 2 };
+    DirectHooks direct;
+    // (Counted for PS2HOST_GS_STATS: tags that went direct, their triangles, tags whose `triangle` said false, and
+    // `begin`'s other answers.)
+    u64 stats_direct_tags = 0, stats_direct_triangles = 0, stats_direct_refused = 0, stats_direct_later = 0,
+        stats_direct_never = 0;
     /* PS2HOST_GS_STATS (the bridge sets `stats`): time-stamp counter ticks - the GS thread's ring entries handled
        (gs_thread.cpp: the front end and everything it calls), and of it on_draw_batch's (the bridge's draws). */
     bool stats = false;
@@ -347,6 +417,12 @@ private:
     std::vector<Vertex> batch_vertices_;
     u64 batch_generation_ = 0, batch_prim_ = 0;
     const Context* batch_context_ = nullptr;
+    // DirectHooks: the generation `begin` is not asked in again (0: none), the one it last said kDirectLater in and
+    // how many tags in a row.
+    u64 direct_never_generation_ = 0, direct_later_generation_ = 0;
+    u32 direct_later_count_ = 0;
+    /* Whether the tag BulkVertices is about to take goes to DirectHooks (asks `begin`; the batch handed over first). */
+    bool DirectBegin(u64 prim, const Context* context);
     u64 prim_ = 0, prmode_ = 0, prmodecont_ = 1, rgbaq_ = 0, st_ = 0, uv_ = 0;
     u8 fog_ = 0;                                // FOG: F for XYZ2/XYZ3 vertices
     u64 texclut_ = 0, texa_ = 0, fogcol_ = 0, dthe_ = 0, colclamp_ = 1, pabe_ = 0;
@@ -356,6 +432,7 @@ private:
     u32 xyz_source_ = 0;                        // ...and the last vertex (trace)
     Vertex queue_[3];
     u32 queued_ = 0;
+    int path_ = 0;                              // the GIF path of the data being taken (draw_veto)
     // Shared vertices (Batching(), PS2HOST_GS_SHARED_VERTICES=1, off by default): each vertex written once, straight into
     // batch_vertices_, the queue its indices there (queue_ unused) - a strip's triangles, a list's and sprites point
     // into it (consecutive), no copy each; a fan's are copied. The queue's vertices are carried over when the batch

@@ -43,10 +43,10 @@ class NoCache:
     def __init__(self):
         self.from_cache = set()
 
-    def get(self, text, abi):
+    def get(self, text, abi, context=None):
         return None
 
-    def put(self, text, abi, outcome):
+    def put(self, text, abi, outcome, context=None):
         pass
 
     def save(self):

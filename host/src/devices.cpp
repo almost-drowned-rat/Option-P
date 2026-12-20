@@ -51,6 +51,7 @@
 #include "ps2host/path3.h"
 #include "ps2host/music.h"
 #include "ps2host/run.h"
+#include "ps2host/stage2_split.h"
 #include "ps2host/vif1_split.h"
 #include "ps2host/settings.h"
 #include "ps2host/vif.h"
@@ -581,11 +582,16 @@ namespace {
 long long g_trace_frame = -1;
 std::function<void(u32*, u32, u32)> g_path2_filter;    // SetPath2Filter
 std::function<void(u32, u32*, u32)> g_path1_filter;    // SetPath1Filter
+// The same filter where the port gave a plain function (God of War II's UiPath1Filter): called straight, once a
+// kick, not through the std::function (2026-12-15). Null: through it.
+void (*g_path1_plain)(u32, u32*, u32) = nullptr;
 }  // namespace
 
 void SetPath2Filter(std::function<void(u32* words, u32 count, u32 from)> filter) { g_path2_filter = std::move(filter); }
 void SetPath1Filter(std::function<void(u32 program, u32* words, u32 count)> filter) {
     g_path1_filter = std::move(filter);
+    void (*const* plain)(u32, u32*, u32) = g_path1_filter.target<void (*)(u32, u32*, u32)>();
+    g_path1_plain = plain ? *plain : nullptr;
     Vu1().whole_kicks = bool(g_path1_filter);     // without a filter PATH1 streams run by run, as always
 }
 
@@ -858,6 +864,9 @@ void FrameTimes(u64 frame) {
                  (idle != last_idle && seconds > 0
                       ? ", EE idle " + std::to_string(int(100.0 * double(idle - last_idle) / 1e9 / seconds + 0.5)) + "%"
                       : std::string()) + job_text).c_str());
+    // PS2HOST_STAGE2_SPLIT=1: VIF1 stage 2's time by category and its counts for the same window, a line of its
+    // own (stage2_split.h; divide by the window's pictures above for a picture's).
+    if (const std::string split = Stage2SplitWindow(); !split.empty()) std::fprintf(stderr, "%s\n", split.c_str());
     last_lost = lost;
     last_idle = idle;
     last = now;
@@ -1225,10 +1234,20 @@ void FrameDone(u64 frame) {
         else if ((long long)frame == g_trace_frame + 5) gs::TheGs().trace = false;
         if (gs::TheGs().trace) std::fprintf(gs::TheGs().trace_out, "[gs] ---- frame %llu\n", static_cast<unsigned long long>(frame + 1));
     }
-    DbcFrame();
-    PresentFrame();
-    if (WindowClosed()) throw GuestExit{0};             // the user closed the window
-    GpuShadowFrame(frame, dump ? g_frames_dir : std::string());
+    if (GpuFrameEndNow(frame, dump ? g_frames_dir : std::string())) {
+        // --gpu: the frame ended as every other (the GPU's picture to the window, at the internal resolution), the
+        // window's events and SELECT's menu as there. PresentFrame here showed the CPU's read-back of the buffer
+        // at the PS2's size for this one frame: the window flickered every --frames-every frames (ZOE's check
+        // runs; the maintainer saw it, 2026-12-19). The dump below reads the same target afterwards, as before.
+        if (!PumpWindow()) throw GuestExit{0};
+        if (!HoldForSelectMenu()) throw GuestExit{0};
+        DbcFrame();
+    } else {
+        DbcFrame();
+        PresentFrame();
+        if (WindowClosed()) throw GuestExit{0};         // the user closed the window
+        GpuShadowFrame(frame, dump ? g_frames_dir : std::string());
+    }
     if (!dump) return;
     char name[64];
     std::snprintf(name, sizeof name, "/frame_%06llu.bmp", static_cast<unsigned long long>(frame));
@@ -1407,9 +1426,37 @@ void InstallDevices() {
         if (!g_path1_filter) return GsWords(1, words, count);
         thread_local std::vector<u32> copy;
         copy.assign(words, words + count);
-        g_path1_filter(Vu1().last_start, copy.data(), count);
+        {
+            Stage2Scope split(Stage2Split::kKickFilter);        // (PS2HOST_STAGE2_SPLIT: the filter's own time)
+            g_path1_filter(Vu1().last_start, copy.data(), count);
+        }
         GsWords(1, copy.data(), count);
     };
+    // The filter's kicks straight into the GS feed's ring (GsWordsReserve / GsWordsCommit): the filter works on the
+    // words there. PS2HOST_KICK_IN_RING=0: the old way, through two buffers (a measurement).
+    Vu1().on_kick_reserve = [](u32 count) -> u32* {
+        static const bool in_ring = [] {
+            const char* e = std::getenv("PS2HOST_KICK_IN_RING");
+            return !e || *e != '0';
+        }();
+        return in_ring && g_path1_filter ? GsWordsReserve(1, count) : nullptr;
+    };
+    // The kick's hand-over to the GS thread once a run (GsWordsCommit's hold, on_kicks_end), not once a kick: the
+    // GS thread gets the same words in the same order, a run's kicks together. PS2HOST_KICK_HOLD=0: each kick
+    // handed over as it is written, as before 2026-12-15 (a measurement).
+    static const bool hold = [] {
+        const char* e = std::getenv("PS2HOST_KICK_HOLD");
+        return !e || *e != '0';
+    }();
+    Vu1().on_kick_commit = [](u32* words, u32 count) {
+        {
+            Stage2Scope split(Stage2Split::kKickFilter);
+            if (g_path1_plain) g_path1_plain(Vu1().last_start, words, count);
+            else g_path1_filter(Vu1().last_start, words, count);
+        }
+        GsWordsCommit(1, words, count, hold);
+    };
+    Vu1().on_kicks_end = [] { GsWordsFlush(); };
     // The GS's privileged registers: what is displayed. A 64-bit store reaches
     // both words; each passes the whole register on.
     for (u32 reg : {0x12000000u, 0x12000020u, 0x12000070u, 0x12000080u, 0x12000090u, 0x120000A0u, 0x120000E0u}) {

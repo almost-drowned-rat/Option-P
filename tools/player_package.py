@@ -12,7 +12,8 @@ Writes DIR/game, a game folder with only:
 * build/forms.json - which form each function took in the verified lift (translate.py --derive-forms);
 * build/vu_refs.txt - each microprogram a run recorded, as references into the disc's files (file, offset,
   pairs), not its words (vurecomp's manifest is written from them on the player's PC);
-* build/port/discovered.txt - the run addresses of code found at run time (addresses only);
+* port/discovered.txt - the run addresses of code found at run time (addresses only; the game's tracked list,
+  port.py discoveries_path);
 * config/names.csv where the game has one;
 * player.json - the executable's SHA-1 (the player's disc must hold the same one) and the game's own extra
   steps (--steps: a game's extraction of run-time code from its archives, say) for player_build.py.
@@ -37,6 +38,7 @@ sys.path[:0] = [HERE, os.path.dirname(HERE)]
 
 from ps2decomp import game as game_config  # noqa: E402
 
+import port  # noqa: E402
 import translate  # noqa: E402
 import vurecomp  # noqa: E402
 
@@ -188,6 +190,18 @@ def package_part(part, out_dir: str, top: bool) -> None:
         shutil.copyfile(names, os.path.join(out_dir, os.path.dirname(part.status), "names.csv"))
 
 
+def write_discovered(game, out: str) -> int:
+    """The run-time discovered list into the package's port/discovered.txt: the tracked list, with an old build/port/
+    list's lines not in it (port.py reads both). A package never goes without it - God of War II's Linux stop at
+    0x00286440. Returns the number of pairs."""
+    pairs = port.game_discovered_pairs(game)
+    if pairs:
+        os.makedirs(os.path.join(out, "port"), exist_ok=True)
+        with open(os.path.join(out, "port", "discovered.txt"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("".join("0x%08X 0x%08X\n" % pair for pair in sorted(pairs)))
+    return len(pairs)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     game_config.add_argument(parser)
@@ -204,9 +218,7 @@ def main(argv=None) -> int:
     os.makedirs(os.path.join(out, game.build, "port"), exist_ok=True)
     count = vu_refs(game, game.path(os.path.join(game.build, "vu_programs.txt")),
                     os.path.join(out, game.build, "vu_refs.txt"))
-    discovered = game.path(os.path.join(game.build, "port", "discovered.txt"))
-    if os.path.exists(discovered):
-        shutil.copyfile(discovered, os.path.join(out, game.build, "port", "discovered.txt"))
+    write_discovered(game, out)
     steps = []
     if args.steps:
         with open(game.path(args.steps), encoding="utf-8") as handle:

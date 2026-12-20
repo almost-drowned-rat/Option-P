@@ -102,6 +102,10 @@ public:
     std::size_t capacity() const { return cap_; }
     bool empty() const { return n_ == 0; }
     void clear() { n_ = 0; }
+    // The last bytes given back (Grow's, not all of them written): `size` is what stays.
+    void Truncate(std::size_t size) {
+        if (size < n_) n_ = size;
+    }
     void reserve(std::size_t cap) {
         if (cap <= cap_) return;
         std::unique_ptr<std::uint8_t[]> grown(new std::uint8_t[cap]);
@@ -255,6 +259,62 @@ public:
         at += sizeof params;
         std::memcpy(at, raw, bytes);
         ++run_n_;
+    }
+    /* Triangles written in place (the bridge's direct triangles): one entry of the open run - kSpanEntry in place of
+       a count, the triangles' number, then their vertices, three each, where the caller writes them. The room is
+       taken for the most there can be and the rest given back (RunSpanEnd). */
+    GsVertex* RunSpanBegin(std::size_t triangles) override {
+        if (run_at_ == kNoRun || !triangles || span_at_ != kNoRun) return nullptr;
+        span_at_ = open_.size();
+        std::uint8_t* at = open_.Grow(kSpanHead + triangles * 3 * sizeof(GsVertex));
+        // (Every record is whole words, so the vertices lie aligned; if ever not, not this way.)
+        if (reinterpret_cast<std::uintptr_t>(at) % alignof(GsVertex) != 0) {
+            open_.Truncate(span_at_);
+            span_at_ = kNoRun;
+            return nullptr;
+        }
+        return reinterpret_cast<GsVertex*>(at + kSpanHead);
+    }
+    void RunSpanEnd(std::size_t triangles) override {
+        if (span_at_ == kNoRun) return;
+        if (triangles) {
+            const std::uint32_t head[2] = {kSpanEntry, std::uint32_t(triangles)};
+            std::memcpy(const_cast<std::uint8_t*>(open_.data()) + span_at_, head, sizeof head);
+            open_.Truncate(span_at_ + kSpanHead + triangles * 3 * sizeof(GsVertex));
+            ++run_n_;
+        } else {
+            open_.Truncate(span_at_);
+        }
+        span_at_ = kNoRun;
+    }
+    /* A packed span (step S2): as RunSpanBegin's entry, kPackedEntry and a head of the triangles' number, their
+       fold and their box, then the vertices in the GPU's form. The run's state is the last one recorded (RunBegin
+       asks for it): the writer's to fold with (RunState). */
+    const GsDrawState* RunState() const override { return run_at_ != kNoRun && has_last_ ? &last_ : nullptr; }
+    PackedVertex* RunPackedBegin(std::size_t triangles) override {
+        if (run_at_ == kNoRun || !triangles || span_at_ != kNoRun) return nullptr;
+        span_at_ = open_.size();
+        std::uint8_t* at = open_.Grow(kPackedHead + triangles * 3 * sizeof(PackedVertex));
+        if (reinterpret_cast<std::uintptr_t>(at) % alignof(PackedVertex) != 0) {
+            open_.Truncate(span_at_);
+            span_at_ = kNoRun;
+            return nullptr;
+        }
+        return reinterpret_cast<PackedVertex*>(at + kPackedHead);
+    }
+    void RunPackedEnd(std::size_t triangles, int fold, const float* box) override {
+        if (span_at_ == kNoRun) return;
+        if (triangles) {
+            std::uint8_t* head = const_cast<std::uint8_t*>(open_.data()) + span_at_;
+            const std::uint32_t words[4] = {kPackedEntry, std::uint32_t(triangles), std::uint32_t(fold), 0};
+            std::memcpy(head, words, sizeof words);
+            std::memcpy(head + sizeof words, box, 4 * sizeof(float));
+            open_.Truncate(span_at_ + kPackedHead + triangles * 3 * sizeof(PackedVertex));
+            ++run_n_;
+        } else {
+            open_.Truncate(span_at_);
+        }
+        span_at_ = kNoRun;
     }
     void RunEnd() override {
         CloseRun();
@@ -473,6 +533,19 @@ public:
         End();
     }
     bool CanConvertDepth() const override { return inner_->CanConvertDepth(); }
+    bool CanClearDepth() const override { return inner_->CanClearDepth(); }
+    void ClearDepthRects(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t count,
+                         const std::uint32_t* rects) override {
+        depths_.insert(DepthKey(zbp, width, height));
+        count = std::min(count, 16u);
+        std::uint32_t a[4 + 4 * 16];
+        a[0] = zbp, a[1] = width, a[2] = height, a[3] = count;
+        std::memcpy(a + 4, rects, 4 * sizeof(std::uint32_t) * count);
+        const std::size_t bytes = (4 + 4 * std::size_t(count)) * sizeof(std::uint32_t);
+        Op(kClearDepthRects, bytes);
+        Put(a, bytes);
+        End();
+    }
     bool CanPointwiseDepth() const override { return inner_->CanPointwiseDepth(); }
     void PointwiseDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t first_row,
                         std::uint32_t rows, std::uint32_t ops, std::uint32_t cs) override {
@@ -565,6 +638,9 @@ public:
         End();
         Submit();
     }
+    // Not drained: read inside DisplayTargetThen's `then` (on the renderer's thread, right after the inner
+    // DisplayTarget it answers for), or after DisplayTarget, which drained the queue first.
+    std::uint64_t DisplayedSerial() const override { return inner_->DisplayedSerial(); }
     bool ReadTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm, std::vector<std::uint32_t>* pixels,
                     std::uint32_t* width, std::uint32_t* height) override {
         Drain(11);
@@ -582,7 +658,7 @@ private:
         kReleaseTexture, kMemoryWrite, kMemoryPatch, kTargetFromMemory, kDepthFromMemory, kTextureFromMemory,
         kClutFromMemory, kClutRows, kReloadKeepsColour, kTargetRowsFromMemory, kDepthRowsFromMemory,
         kTargetToMemory, kDepthToMemory, kChannelShuffle, kClutVersion, kDisplayThen, kConvertTarget,
-        kConvertDepthToTarget, kConvertTargetToDepth, kPointwiseDepth,
+        kConvertDepthToTarget, kConvertTargetToDepth, kPointwiseDepth, kClearDepthRects,
         kDrawRun,       // kDrawSame, of a primitive run (PS2HOST_GPU_RUN_STATS only)
         kDrawMany,      // DrawTrianglesRun: the last state, several primitives
     };
@@ -628,6 +704,11 @@ private:
     // An open run's head completed: its size and count (RunBegin).
     void CloseRun() const {
         if (run_at_ == kNoRun) return;
+        // (A span still open - RunSpanEnd not called, which the caller must: its room, never committed, is no entry.)
+        if (span_at_ != kNoRun) {
+            open_.Truncate(span_at_);
+            span_at_ = kNoRun;
+        }
         std::uint8_t* head = const_cast<std::uint8_t*>(open_.data()) + run_at_;
         const std::uint32_t size = std::uint32_t(open_.size() - run_at_ - 2 * sizeof(std::uint32_t));
         std::memcpy(head + sizeof(std::uint32_t), &size, sizeof size);
@@ -706,6 +787,7 @@ private:
         NoteGpuWait(why, ns(from), ns(to));
     }
 
+    // hot-path: render thread
     void Run() {
         std::unique_lock<std::mutex> hold(lock_);
         const auto ns = [](std::chrono::steady_clock::time_point t) {
@@ -877,6 +959,40 @@ private:
                             at += tail + (bytes % 4 ? 4 - bytes % 4 : 0);
                             continue;
                         }
+                        if (count == kSpanEntry) {          // (RunSpanBegin's: triangles, three vertices each)
+                            const std::uint32_t triangles = Take<std::uint32_t>(at);
+                            const std::size_t bytes = std::size_t(triangles) * 3 * sizeof(GsVertex);
+                            if (reinterpret_cast<std::uintptr_t>(at) % alignof(GsVertex) == 0) {
+                                r.DrawTrianglesSpan(played_, reinterpret_cast<const GsVertex*>(at), triangles, drawn);
+                            } else {
+                                vertices_.resize(std::size_t(triangles) * 3);
+                                std::memcpy(vertices_.data(), at, bytes);
+                                r.DrawTrianglesSpan(played_, vertices_.data(), triangles, drawn);
+                            }
+                            drawn = true;
+                            at += bytes;
+                            continue;
+                        }
+                        if (count == kPackedEntry) {        // (RunPackedBegin's: triangles in the GPU's vertex form)
+                            const std::uint32_t triangles = Take<std::uint32_t>(at);
+                            const int fold = int(Take<std::uint32_t>(at));
+                            (void)Take<std::uint32_t>(at);
+                            float box[4];
+                            std::memcpy(box, at, sizeof box);
+                            at += sizeof box;
+                            const std::size_t bytes = std::size_t(triangles) * 3 * sizeof(PackedVertex);
+                            if (reinterpret_cast<std::uintptr_t>(at) % alignof(PackedVertex) == 0) {
+                                r.DrawPackedSpan(played_, reinterpret_cast<const PackedVertex*>(at), triangles, fold,
+                                                 box, drawn);
+                            } else {
+                                packed_.resize(std::size_t(triangles) * 3);
+                                std::memcpy(packed_.data(), at, bytes);
+                                r.DrawPackedSpan(played_, packed_.data(), triangles, fold, box, drawn);
+                            }
+                            drawn = true;
+                            at += bytes;
+                            continue;
+                        }
                         if (reinterpret_cast<std::uintptr_t>(at) % alignof(GsVertex) == 0) {
                             draw(reinterpret_cast<const GsVertex*>(at), count);
                         } else {
@@ -1024,6 +1140,14 @@ private:
                     r.ConvertTargetToDepth(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
                     break;
                 }
+                case kClearDepthRects: {
+                    std::uint32_t a[4 + 4 * 16];
+                    std::memcpy(a, at, 4 * sizeof(std::uint32_t));
+                    const std::uint32_t n = std::min(a[3], 16u);
+                    std::memcpy(a + 4, at + 4 * sizeof(std::uint32_t), 4 * sizeof(std::uint32_t) * n);
+                    r.ClearDepthRects(a[0], a[1], a[2], n, a + 4);
+                    break;
+                }
                 case kPointwiseDepth: {
                     std::uint32_t a[7];
                     std::memcpy(a, at, sizeof a);
@@ -1081,6 +1205,15 @@ private:
     // An open kDrawMany record (RunBegin): where its head is in open_, its primitives so far.
     static constexpr std::size_t kNoRun = ~std::size_t(0);
     static constexpr std::uint32_t kRawEntry = ~std::uint32_t(0);     // a kDrawMany entry of raw primitives (RunAddRaw)
+    // A kDrawMany entry of triangles written in place (RunSpanBegin): its head's size, and where the open one began.
+    static constexpr std::uint32_t kSpanEntry = ~std::uint32_t(0) - 1;
+    static constexpr std::size_t kSpanHead = 2 * sizeof(std::uint32_t);
+    // A kDrawMany entry of triangles in the GPU's vertex form (RunPackedBegin): four words (the entry, the
+    // triangles, their fold, none) and the box's four floats.
+    static constexpr std::uint32_t kPackedEntry = ~std::uint32_t(0) - 2;
+    static constexpr std::size_t kPackedHead = 4 * sizeof(std::uint32_t) + 4 * sizeof(float);
+    std::vector<PackedVertex> packed_;              // (Play: a packed span that lay unaligned, never seen)
+    mutable std::size_t span_at_ = kNoRun;
     mutable std::size_t run_at_ = kNoRun;
     mutable std::uint32_t run_n_ = 0;
     std::uint64_t run_played_seen_ = 0, run_kicks_ = 0;

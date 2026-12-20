@@ -82,6 +82,19 @@ class TestConfiguration(unittest.TestCase):
         with self.assertRaises(KeyError):
             layout.configure(not_a_field=1)
 
+    def test_clip_latency_is_four_unless_the_game_sets_it(self):
+        # P 2026-12-19: game.json vu_clip_latency (God of War I / II 2), 1-4, a whole number
+        def load(extra):
+            directory = tempfile.mkdtemp()
+            with open(os.path.join(directory, "game.json"), "w") as handle:
+                json.dump(dict({"executable": "NONE.00"}, **extra), handle)
+            return game.load(directory)
+        self.assertEqual(load({}).vu_clip_latency, 4)
+        self.assertEqual(load({"vu_clip_latency": 2}).vu_clip_latency, 2)
+        for bad in (0, 5, "2", True, 2.5):
+            with self.assertRaises(ValueError):
+                load({"vu_clip_latency": bad})
+
 
 class TestCallersKnown(unittest.TestCase):
     """A loads with B resident; C loads with B too. B's callers include C,

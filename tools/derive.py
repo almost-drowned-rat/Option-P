@@ -685,14 +685,20 @@ class StatementEmitter:
         if call.pointer is not None:
             return self._pointer_call(call, passed, later)
         signature = _SIGNATURES.get(call.target)
+        if _CONSULTED is not None:
+            _CONSULTED.append(call.target)
         if signature is None:
             indices = [index for index, _expr in call.arguments]
             _EXTERNS[call.target] = tuple(indices)
+            if _WRITES is not None:
+                _WRITES.append(("extern", call.target, tuple(indices)))
             if call.v0 is not None and any(_mentions_call(expr, call.index, 2)
                                            for expr in later):
                 # Its result is used, and it may be the $v0 handed over: the
                 # declaration takes it as a last parameter, 0 where not passed.
                 _V0_EXTERNS.add(call.target)
+                if _WRITES is not None:
+                    _WRITES.append(("v0", call.target, None))
                 passed[V0_IN] = self._v0(call)
                 indices.append(V0_IN)
             returns_value = True
@@ -721,11 +727,15 @@ class StatementEmitter:
             if call.target in _INTEGER_EXTERNS:
                 raise Unsupported("a callee's result is used as an integer and as a float")
             _FLOAT_EXTERNS.add(call.target)
+            if _WRITES is not None:
+                _WRITES.append(("float", call.target, None))
             return "const u32 rf%d = %s;" % (call.index, text)
         if signature is None and (used or call.index in self.hoisted):
             if call.target in _FLOAT_EXTERNS:
                 raise Unsupported("a callee's result is used as an integer and as a float")
             _INTEGER_EXTERNS.add(call.target)
+            if _WRITES is not None:
+                _WRITES.append(("integer", call.target, None))
         if used and not returns_value:
             raise Unsupported("uses the result of a call to a void function")
         if not used and not (call.index in self.hoisted and returns_value):
@@ -915,6 +925,84 @@ _FLOAT_EXTERNS = set()
 _INTEGER_EXTERNS = set()
 # Underived callees handed the caller's $v0 at some call (StatementEmitter._call).
 _V0_EXTERNS = set()
+
+# Option P (2026-12-13, the derive speed-up for P2): every rendered body, kept across emit()'s rounds and calls (the
+# compiled check's re-emits). A function's rendering reads, of the state outside it, only what its calls consult:
+# each target's signature and whether it is a float or an integer extern (StatementEmitter._call) - and _TYPING,
+# made fresh from the catalog and the address, whose used-sets it only adds to. So the body is the same while those
+# are; the cache keeps, per function, the derivation, the catalog, the consulted targets' state before the render,
+# and what the render added to the extern tables and the typing sets - replayed on a hit, in the same order, so the
+# tables come out as rendering would leave them. PS2_DERIVE_RENDER_CACHE=0: render every time (the A/B's reference).
+_RENDER_CACHE = {}
+_RENDER_CACHE_ON = os.environ.get("PS2_DERIVE_RENDER_CACHE", "1") != "0"
+_CONSULTED = None                  # the targets the render in progress consulted (a list), or None
+# Every write the render in progress makes to the extern tables, in order (a list), or None. Recorded as writes,
+# not as a difference to the tables before: _EXTERNS keeps the last caller's parameters and _V0_EXTERNS is no part
+# of the key, so a write that changed nothing at the miss can matter at a later hit (GoW 1 A/B 2026-12-14: two
+# functions lost a callee's v0 parameter or its last caller's parameters and did not compile).
+_WRITES = None
+_RENDER_STATS = collections.Counter()
+
+
+def _target_state(target):
+    return (_SIGNATURES.get(target), target in _FLOAT_EXTERNS, target in _INTEGER_EXTERNS)
+
+
+def _typing_sets(typing):
+    if typing is None:
+        return None
+    return (set(typing.used), set(typing.used_globals), set(typing.used_objects), set(typing.used_global_arrays))
+
+
+def render_cached(address, derivation, catalog):
+    """render_body(derivation) for the function at `address` under the global _TYPING (see _RENDER_CACHE)."""
+    global _CONSULTED, _WRITES
+    if not _RENDER_CACHE_ON:
+        return render_body(derivation)
+    entry = _RENDER_CACHE.get(address)
+    if (entry is not None and entry["derivation"] is derivation and entry["catalog"] is catalog
+            and all(_target_state(t) == s for t, s in entry["state"].items())):
+        _RENDER_STATS["hit"] += 1
+        for kind, target, value in entry["writes"]:
+            if kind == "extern":
+                _EXTERNS[target] = value
+            else:
+                {"v0": _V0_EXTERNS, "float": _FLOAT_EXTERNS, "integer": _INTEGER_EXTERNS}[kind].add(target)
+        if _TYPING is not None and entry["typing"] is not None:
+            for mine, added in zip((_TYPING.used, _TYPING.used_globals, _TYPING.used_objects,
+                                    _TYPING.used_global_arrays), entry["typing"]):
+                mine |= added
+        if entry["error"] is not None:
+            raise Unsupported(entry["error"])
+        return list(entry["lines"])
+    _RENDER_STATS["miss"] += 1
+    float_before, integer_before = set(_FLOAT_EXTERNS), set(_INTEGER_EXTERNS)
+    typing_before = _typing_sets(_TYPING)
+    # The consulted targets' state as it is now, before this render adds to it: recorded as they are consulted,
+    # each the first time, from the copies above.
+    consulted, writes = [], []
+    _CONSULTED, _WRITES = consulted, writes
+    lines, error = None, None
+    try:
+        lines = render_body(derivation)
+    except Unsupported as exc:
+        error = str(exc)
+    finally:
+        _CONSULTED, _WRITES = None, None
+    state = {}
+    for target in consulted:
+        if target not in state:
+            state[target] = (_SIGNATURES.get(target), target in float_before, target in integer_before)
+    typing_after = _typing_sets(_TYPING)
+    _RENDER_CACHE[address] = {
+        "derivation": derivation, "catalog": catalog, "state": state,
+        "writes": tuple(writes),
+        "typing": None if typing_after is None else tuple(a - b for a, b in zip(typing_after, typing_before)),
+        "lines": tuple(lines) if lines is not None else None, "error": error,
+    }
+    if error is not None:
+        raise Unsupported(error)
+    return lines
 
 
 # Option P: the largest derivation the emitter renders, as the summed expression tree
@@ -1249,6 +1337,8 @@ def collect_parallel(database: dict, image: bytes, base: int, machine: Machine,
     machine = worker_machine(game_directory, seeds)[4]
     for page in sorted(pages):
         machine.memory.map_page(page)
+    # How to make this machine again in another process (the parallel compiled check, a saved sweep).
+    machine.check_source = (game_directory, seeds, sorted(pages))
 
     verified.sort(key=lambda item: item[0]["addr"])
     rejected = {"unsupported": 0, "untestable": 0, "mismatch": 0}
@@ -1546,7 +1636,10 @@ def emit(verified, out_dir: str, source_name: str, catalog=None) -> None:
         finally:
             _TYPING = None
 
+    rounds = 0
     while True:
+        rounds += 1
+        round_started = time.time()
         _SIGNATURES.clear()
         _EXTERNS.clear()
         _FLOAT_EXTERNS.clear()
@@ -1565,7 +1658,7 @@ def emit(verified, out_dir: str, source_name: str, catalog=None) -> None:
             if _TYPING is not None:
                 _TYPING.used |= roots
             try:
-                body_lines = render_body(derivation)
+                body_lines = render_cached(func["addr"], derivation, catalog)
             except Unsupported as exc:
                 NOT_EMITTED[func["addr"]] = "not emitted: %s" % exc
                 why_dropped[re.sub(r"0x[0-9A-Fa-f]+|\b\d+\b", "N", str(exc))] += 1
@@ -1592,6 +1685,9 @@ def emit(verified, out_dir: str, source_name: str, catalog=None) -> None:
             chunk += ["    " + line for line in body_lines]
             chunk += ["}", ""]
             chunks.append(chunk)
+        print("  emit round %d: %d rendered, %d dropped, %.0fs (render cache: %d hits, %d misses so far)"
+              % (rounds, len(chunks), len(dropped), time.time() - round_started,
+                 _RENDER_STATS["hit"], _RENDER_STATS["miss"]))
         if dropped:
             excluded |= set(dropped)
             emitted = [item for item in emitted if item[0]["addr"] not in excluded]
@@ -1731,8 +1827,54 @@ def _functions_at_errors(source: str, errors: str) -> set:
     return found
 
 
+def _check_one(func, returns_float, expectation, machine, compiled):
+    """One function's compiled check: "ok", "mismatch", or anything else (could not run)."""
+    if expectation is not None:
+        arg_sets, profile, recorded = expectation
+        outcome, _tested = run_cases(func, machine, arg_sets, profile,
+                                     compiled.evaluator(func["addr"]), recorded=recorded,
+                                     float_result=returns_float)
+        return outcome
+    plan = test_plan(func, machine)
+    if plan is None:
+        return "untestable"
+    outcome, _tested = run_cases(func, machine, plan[0], plan[1], compiled.evaluator(func["addr"]),
+                                 float_result=returns_float)
+    return outcome
+
+
+def _check_worker(game_directory, seeds, pages, dll, items):
+    """Option P (2026-12-13, P2's request: GoW 1's check ran 22+ min on one core): one process of the parallel
+    compiled check - the sweep's test machine rebuilt as the parent rebuilt it (worker_machine, every page the
+    sweep's workers mapped), the DLL loaded once, its share of the functions checked. [(address, outcome)]."""
+    from ps2decomp import cppcheck
+    game, _database, _image, _section, machine = worker_machine(game_directory, seeds)
+    global CALLERS_KNOWN
+    CALLERS_KNOWN = game_config.callers_known(game)
+    for page in pages:
+        machine.memory.map_page(page)
+    compiled = cppcheck.CompiledFunctions(dll, machine)
+    out = []
+    for func, returns_float, expectation in items:
+        out.append((func["addr"], _check_one(func, returns_float, expectation, machine, compiled)))
+    return out
+
+
+def _check_parallel(verified, source, dll, jobs) -> dict:
+    """{address: outcome} for every function, over `jobs` processes (spawn: each its own machine and DLL)."""
+    import multiprocessing
+    game_directory, seeds, pages = source
+    items = [(item[0], item[1].returns_float, EXPECTATIONS.get(item[0]["addr"])) for item in verified]
+    shares = [items[k::jobs] for k in range(jobs)]             # interleaved: big and small functions spread
+    context = multiprocessing.get_context("spawn")
+    with context.Pool(jobs) as pool:
+        parts = pool.starmap(_check_worker, [(game_directory, seeds, pages, dll, share)
+                                            for share in shares if share])
+    return {address: outcome for part in parts for address, outcome in part}
+
+
 def check_compiled(verified, machine, out_dir: str, database: dict, work: str,
-                   catalog=None) -> list:
+                   catalog=None, jobs: int = 1) -> list:
     """Compile the emitted C++, run it on every function's cases, keep what agrees.
 
     The derivations were verified as expression trees; this verifies the source
@@ -1771,25 +1913,29 @@ def check_compiled(verified, machine, out_dir: str, database: dict, work: str,
             verified = emit(verified, out_dir, database["meta"]["source"], catalog)
     else:
         raise SystemExit("emitted source still does not compile after dropping functions")
-    compiled = cppcheck.CompiledFunctions(dll, machine)
+    # Parallel (Option P): only with the sweep's machine recipe (collect_parallel, or a saved sweep) - the
+    # machine itself cannot be sent to another process. Each case starts on fresh scratch memory and the
+    # original runs under a journal (run_cases), so the verdicts do not depend on which process or order.
+    source = getattr(machine, "check_source", None)
+    outcomes = None
+    if jobs > 1 and source is not None and len(verified) > jobs:
+        stage = time.time()
+        outcomes = _check_parallel(verified, source, dll, jobs)
+        print("  compiled check over %d processes: %.0fs" % (jobs, time.time() - stage))
+    else:
+        compiled = cppcheck.CompiledFunctions(dll, machine)
 
     kept, disagreed, untestable = [], [], []
     for item in verified:
         func = item[0]
-        if func["addr"] in EXPECTATIONS:
-            arg_sets, profile, recorded = EXPECTATIONS[func["addr"]]
-            outcome, tested = run_cases(func, machine, arg_sets, profile,
-                                        compiled.evaluator(func["addr"]), recorded=recorded,
-                                        float_result=item[1].returns_float)
+        if outcomes is not None:
+            outcome = outcomes[func["addr"]]
         else:
-            plan = test_plan(func, machine)
-            if plan is None:
-                untestable.append(func["addr"])
-                continue
-            outcome, tested = run_cases(
-                func, machine, plan[0], plan[1], compiled.evaluator(func["addr"]),
-                float_result=item[1].returns_float
-            )
+            outcome = _check_one(func, item[1].returns_float, EXPECTATIONS.get(func["addr"]),
+                                 machine, compiled)
+        if outcome == "untestable":
+            untestable.append(func["addr"])
+            continue
         if outcome == "ok":
             kept.append(item)
         elif outcome == "mismatch":
@@ -1831,6 +1977,8 @@ def main(argv=None) -> int:
     parser.add_argument("--from-sweep", action="store_true",
                         help="Option P: load the saved sweep instead of deriving again "
                              "(skips the compiled check)")
+    parser.add_argument("--check-jobs", type=int, default=0,
+                        help="Option P: processes for the compiled check (default: --jobs; 1 = serial)")
     parser.add_argument("--max-emit-tree", type=int, default=MAX_EMIT_TREE,
                         help="Option P: leave out derivations whose summed expression tree "
                              "is at least this large (default %(default)d, 0 = no bound)")
@@ -1856,9 +2004,17 @@ def main(argv=None) -> int:
             saved = pickle.load(handle)
         verified, rejected = saved["verified"], saved["rejected"]
         EXPECTATIONS.update(saved["expectations"])
-        if not args.no_compile:
-            # The compiled check needs the sweep's test machine, which is not saved.
-            print("--from-sweep: the compiled check is skipped (needs the sweep's machine)")
+        source = saved.get("check_source")
+        if source is not None:
+            # The sweep's test machine made again from its recipe (saved since 2026-12-13): the compiled check
+            # runs as after a sweep.
+            machine = worker_machine(source[0], source[1])[4]
+            for page in source[2]:
+                machine.memory.map_page(page)
+            machine.check_source = source
+        elif not args.no_compile:
+            # An older save has no recipe for the sweep's test machine.
+            print("--from-sweep: the compiled check is skipped (the saved sweep has no machine recipe)")
             args.no_compile = True
         print("loaded the sweep from %s (%d functions)" % (sweep_path, len(verified)))
     elif args.jobs > 1:
@@ -1870,7 +2026,8 @@ def main(argv=None) -> int:
         import pickle
         with open(sweep_path + ".tmp", "wb") as handle:
             pickle.dump({"verified": verified, "rejected": rejected,
-                         "expectations": dict(EXPECTATIONS)}, handle,
+                         "expectations": dict(EXPECTATIONS),
+                         "check_source": getattr(machine, "check_source", None)}, handle,
                         protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(sweep_path + ".tmp", sweep_path)
         print("saved the sweep to %s" % sweep_path)
@@ -1930,10 +2087,14 @@ def main(argv=None) -> int:
         if not args.untyped:
             started = time.time()
             graph = recovered_graph(database, image, section.addr)
+            t_graph = time.time()
             evidence = typed.add_derived_evidence(graph, verified)
+            t_evidence = time.time()
             catalog = structs.Catalog(graph)
-            print("recovered %d struct types in %.1fs (%d fields added from derivations)"
-                  % (len(catalog.roots), time.time() - started, evidence))
+            print("recovered %d struct types in %.1fs (%d fields added from derivations; graph %.0fs, "
+                  "evidence %.0fs, catalog %.0fs)"
+                  % (len(catalog.roots), time.time() - started, evidence, t_graph - started,
+                     t_evidence - t_graph, time.time() - t_evidence))
         stage = time.time()
         verified = emit(verified, args.emit, database["meta"]["source"], catalog)
         print("  emission took %.0fs" % (time.time() - stage))
@@ -1941,7 +2102,7 @@ def main(argv=None) -> int:
             stage = time.time()
             verified = check_compiled(verified, machine, args.emit, database,
                                       game.path(os.path.join(game.build, "cppcheck")),
-                                      catalog)
+                                      catalog, args.check_jobs or args.jobs)
             print("  compiled check took %.0fs" % (time.time() - stage))
     save_refusals()
     if args.csv:

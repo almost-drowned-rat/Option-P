@@ -55,11 +55,11 @@ and how a release is made is skill `ps2-release`.
 
 ## Repository map
 
-The engine is its own repository (`ps2recomp-option-p`, built on ps2-port-engine); each game is a
+The engine is its own repository (`Option-P`, formerly ps2recomp-option-p, built on ps2-port-engine); each game is a
 repository of its own (`<game>-pc`, e.g. `burnout3-pc`) with the engine as a
 git submodule at `engine/`, pinned to an engine tag. Paths here are from a
 game repository's root. An engine change is made in the submodule (its own
-commits, in `ps2recomp-option-p`), checked against every game's scripted
+commits, in `Option-P`), checked against every game's scripted
 runs, tagged, and then each game moves its pin.
 
 ```
@@ -80,7 +80,7 @@ games/<name>/       game.json, src/, include/, config/functions.csv, docs/,
 
 1. Ask the user for the disc image. Never look for one online.
 2. In a new game repository with this engine as its `engine/` submodule
-   (`git submodule add <the ps2recomp-option-p repository> engine`).
+   (`git submodule add <the Option-P repository> engine`).
 3. `python engine/tools/port.py init <name> --iso "<iso>" --title "<Title>"`
    writes `games/<name>/` from `engine/templates/game` - `game.json` (`name`,
    `title`, `iso` relative to the game directory, and `executable`, read from

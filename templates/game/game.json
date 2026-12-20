@@ -3,5 +3,33 @@
   "title": "@TITLE@",
   "version": "0.0.1-dev",
   "iso": "@ISO@",
-  "executable": "@EXECUTABLE@"
+  "executable": "@EXECUTABLE@",
+  "runkit": {
+    "presses": [],
+    "play_from": null,
+    "measure_guard": {}
+  },
+  "release": {
+    "name": "@TITLE@ Recompiled",
+    "repo": "owner/repository",
+    "short": "@TARGET@",
+    "appimage": "@TARGET@-x86_64.AppImage",
+    "inputs": [
+      {
+        "id": "game",
+        "label": "Your disc image of @TITLE@ for the PS2 (@EXECUTABLE@) - .chd or .iso",
+        "formats": [{ "type": "file", "extensions": ["chd", "iso"] }],
+        "check": { "iso9660": "@EXECUTABLE@" }
+      }
+    ],
+    "linux": {
+      "game": "@TITLE@",
+      "disc": "@TITLE@ (@EXECUTABLE@)",
+      "title": "@TITLE@ - PC port",
+      "desktop_name": "@TITLE@",
+      "desktop_comment": "@TITLE@ Recompiled - built from your own disc on the first start"
+    },
+    "settings": ["display_mode", "vsync", "antialiasing", "anisotropic", "upscaling", "sharpening", "texture_filtering"],
+    "known_issues": []
+  }
 }

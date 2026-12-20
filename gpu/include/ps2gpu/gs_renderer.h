@@ -22,8 +22,10 @@
 #ifndef PS2GPU_GS_RENDERER_H
 #define PS2GPU_GS_RENDERER_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -112,6 +114,49 @@ struct GsVertex {
     std::uint8_t fog = 0xFF;            /* F: 255 keeps the colour, 0 is all FOGCOL */
 };
 
+/* The vertex as the GPU reads it (gs.vert's; the renderer's batches are arrays of these): 32 bytes, no padding.
+   fog_clut: F in bits 0-7; bits 8-31 a palettized texture's CLUT word, the renderer's own to set (0 from GsPack).
+   Here, not in the renderer, since step S2 (docs/option_p/gs_cpu_design.md, 2026-12-15): the GS's thread writes a
+   run's triangles in this form (RunPackedBegin), so the renderer's thread copies them into its batch whole instead
+   of making each one. GsPack and GsUnpack are each other's inverse for every GsVertex (all of its fields have their
+   place), so a packed triangle can still go any way a GsVertex one can. */
+struct PackedVertex {
+    float x, y;
+    std::uint8_t r, g, b, a;
+    float s, t, q;
+    std::uint32_t z;
+    std::uint32_t fog_clut;
+};
+static_assert(sizeof(PackedVertex) == 32, "gs.vert's vertex: 32 bytes");
+inline void GsPack(const GsVertex& v, PackedVertex* out) {
+    out->x = v.x;
+    out->y = v.y;
+    out->r = v.r;
+    out->g = v.g;
+    out->b = v.b;
+    out->a = v.a;
+    out->s = v.s;
+    out->t = v.t;
+    out->q = v.q;
+    out->z = v.z;
+    out->fog_clut = std::uint32_t(v.fog);
+}
+inline GsVertex GsUnpack(const PackedVertex& p) {
+    GsVertex v{};
+    v.x = p.x;
+    v.y = p.y;
+    v.z = p.z;
+    v.r = p.r;
+    v.g = p.g;
+    v.b = p.b;
+    v.a = p.a;
+    v.s = p.s;
+    v.t = p.t;
+    v.q = p.q;
+    v.fog = std::uint8_t(p.fog_clut);
+    return v;
+}
+
 /* TEX0.TFX: how the texel and the vertex colour combine. */
 enum class TextureFunction : std::uint32_t { Modulate = 0, Decal = 1, Highlight = 2, Highlight2 = 3 };
 
@@ -168,6 +213,9 @@ struct GsDrawState {
        texel's within [tex_alpha_lo, tex_alpha_hi]; lo > hi unknown. Lets an alpha test the range decides be
        folded away (DrawTriangles); not part of the batch's state. */
     std::int32_t tex_alpha_lo = 1, tex_alpha_hi = 0;
+    /* ...and that range is the alpha the shader takes from the texture byte for byte: the CLUT's own alpha bytes
+       (a CT32 CLUT - not one whose alpha TEXA made at its load). ALPHA ZERO SKIP's (gs_renderer.cpp, VoidBound). */
+    bool tex_alpha_direct = false;
 
     /* The alpha test (TEST.ATE, ATST, AREF, AFAIL). What a failing pixel
        writes: AFAIL 0 KEEP nothing, 1 FB_ONLY its colour (not depth), 2
@@ -234,6 +282,110 @@ struct GsTextureDecode {
        (ClutFromMemory, ClutRows) at this point of what is recorded. */
     const std::uint32_t* clut = nullptr;
 };
+
+/* The two answers the renderer's quick way (VulkanGsRenderer::DrawQuick) takes from a primitive's own values, as
+   functions of the state and the vertices alone - no renderer needed, so a caller on another thread can have them
+   before the renderer sees the primitive (docs/option_p/gs_cpu_design.md, step S2), and the host tests can hold
+   them against the alpha test itself.
+
+   GsAlphaFold: the alpha test folded for a primitive - 1: every pixel passes it (drawn as with no test), 2: every
+   pixel fails it and AFAIL keeps the frame buffer only (FB_ONLY), 3: every pixel fails it under RGB_ONLY
+   (GsRgbOnlyFolds), 4: none of these but the blend gives Cs (GsBlendIdentityByAlpha), 0: neither, the test stays. From the vertices'
+   alphas; with the texel's alpha counting (TCC), from the texture's alpha range through the texture function, a
+   step wider each way. `no_texel_fold`, `no_atest_fold`: the renderer's diagnosis switches
+   (PS2HOST_GPU_NO_TEXEL_ALPHA_FOLD, PS2HOST_GPU_NO_ATEST_FOLD). */
+/* RGB ONLY FOLD (P 2026-12-17, external GPU audit group 6; PS2HOST_GPU_RGB_ONLY_FOLD=0: off): every pixel failing
+   the alpha test under AFAIL RGB_ONLY writes its colour and nothing else - drawn as no test with the target's alpha
+   masked (FBMSK's top byte) and no depth write: one pass, no alpha by the pass, the same pixels. A 32- or 24-bit
+   target only (a 16-bit one's alpha is a bit of its own mask rules). GsAlphaFold's 3. */
+inline bool GsRgbOnlyFolds(const GsDrawState& state) {
+    static const bool off = [] {
+        const char* e = std::getenv("PS2HOST_GPU_RGB_ONLY_FOLD");
+        return e && *e == '0';
+    }();
+    return !off && state.afail == 3 && (state.psm == 0x00 || state.psm == 0x01);
+}
+
+inline int GsAlphaTestFold(const GsDrawState& state, const GsVertex* v, std::size_t count, bool no_texel_fold,
+                           bool no_atest_fold) {
+    const bool texel_alpha = state.textured && state.tcc;
+    if (!(state.alpha_test && state.atst != 1 && count >= 3 &&
+          (!texel_alpha || (!no_texel_fold && state.tex_alpha_lo <= state.tex_alpha_hi))))
+        return 0;
+    int amin = 255, amax = 0;
+    for (std::size_t i = 0; i < count; ++i) amin = std::min<int>(amin, v[i].a), amax = std::max<int>(amax, v[i].a);
+    if (texel_alpha) {
+        const int tlo = state.tex_alpha_lo, thi = state.tex_alpha_hi;
+        switch (state.tfx) {
+            case TextureFunction::Modulate: amin = tlo * amin / 128, amax = thi * amax / 128; break;
+            case TextureFunction::Highlight: amin = tlo + amin, amax = thi + amax; break;
+            default: amin = tlo, amax = thi; break;
+        }
+        amin = std::clamp(amin - 1, 0, 255);
+        amax = std::clamp(amax + 1, 0, 255);
+    }
+    const int ref = int(state.aref & 0xFF);
+    bool all_pass = true, all_fail = true;
+    if (amin <= amax) {
+        switch (state.atst) {
+            case 0: all_pass = false; all_fail = true; break;
+            case 2: all_pass = amax < ref; all_fail = amin >= ref; break;
+            case 3: all_pass = amax <= ref; all_fail = amin > ref; break;
+            case 4: all_pass = amin == ref && amax == ref; all_fail = ref < amin || ref > amax; break;
+            case 5: all_pass = amin >= ref; all_fail = amax < ref; break;
+            case 6: all_pass = amin > ref; all_fail = amax <= ref; break;
+            case 7: all_pass = ref < amin || ref > amax; all_fail = amin == ref && amax == ref; break;
+            default: all_pass = true; all_fail = false; break;
+        }
+    }
+    if (!no_atest_fold && (all_pass || (all_fail && state.afail == 1))) return all_pass ? 1 : 2;
+    if (!no_atest_fold && all_fail && GsRgbOnlyFolds(state)) return 3;
+    return 0;
+}
+
+/* BLEND IDENTITY BY ALPHA (P 2026-12-17; PS2HOST_GPU_BLEND_IDENTITY=0: off): the blend (Cs - X) * As + X with every
+   pixel's As 128 - the vertices' all 128 and no texel alpha, or a texture whose alpha is 128 throughout (its range,
+   the bridge's) through MODULATE with the vertices' 128 (128 * 128 >> 7 = 128) or DECAL / HIGHLIGHT2 - is Cs
+   exactly: drawn as no blend (the bridge folds the same blend with FIX 128). Not under DATE (SOFT DATE's), not into
+   a 16-bit target (its blend in the shader). GsAlphaFold's 4. */
+inline bool GsBlendIdentityByAlpha(const GsDrawState& s, const GsVertex* v, std::size_t count) {
+    static const bool off = [] {
+        const char* e = std::getenv("PS2HOST_GPU_BLEND_IDENTITY");
+        return e && *e == '0';
+    }();
+    if (off || !s.blend || s.date || count < 3 || s.c != BlendAlpha::Source || s.a != BlendColour::Source ||
+        s.b != s.d || s.psm == 0x02 || s.psm == 0x0A || s.psm == 0x32 || s.psm == 0x3A)
+        return false;
+    bool vertices = true;
+    if (s.textured && s.tcc) {
+        if (!(s.tex_alpha_lo == 128 && s.tex_alpha_hi == 128)) return false;
+        if (s.tfx == TextureFunction::Highlight) return false;
+        vertices = s.tfx == TextureFunction::Modulate;
+    }
+    if (vertices)
+        for (std::size_t i = 0; i < count; ++i)
+            if (v[i].a != 128) return false;
+    return true;
+}
+
+inline int GsAlphaFold(const GsDrawState& state, const GsVertex* v, std::size_t count, bool no_texel_fold,
+                       bool no_atest_fold) {
+    const int fold = GsAlphaTestFold(state, v, count, no_texel_fold, no_atest_fold);
+    return fold ? fold : GsBlendIdentityByAlpha(state, v, count) ? 4 : 0;
+}
+
+/* GsQuickSnapOf: what the quick way does about the texel snap of a triangle. kNone: nothing (untextured, the
+   batch snaps already, or no upscaling). kNow: the batch snaps from here (every primitive snapped, or TEX0 gave no
+   size). kLater: the triangle is noted and tested with the batch's others, four at a time. kDecline: not the quick
+   way (the one-at-a-time test and its diagnosis forms are DrawCore's). `vector_snap`: the four-at-a-time test is
+   there and none of PS2HOST_GPU_SNAP_ONE / _SCALAR / _CHECK asks for another. */
+enum class GsQuickSnap { kNone, kNow, kLater, kDecline };
+inline GsQuickSnap GsQuickSnapOf(const GsDrawState& state, bool batch_snaps, bool upscaled, bool snap_all,
+                                 bool vector_snap) {
+    if (!(state.textured && !batch_snaps && upscaled)) return GsQuickSnap::kNone;
+    if (snap_all || !state.tw || !state.th) return GsQuickSnap::kNow;
+    return vector_snap ? GsQuickSnap::kLater : GsQuickSnap::kDecline;
+}
 
 /* A CLUT load (TEX0's CLD) from GS local memory, as the host's GS model does
    one: CBP (blocks), CPSM, CSA, an 8-bit texture's 256 entries or a 4-bit
@@ -388,6 +540,49 @@ public:
         for (std::size_t i = 0; i < primitives; ++i, at += stride)
             if (const std::size_t n = convert(at, params, v)) RunAdd(v, n);
     }
+    /* Triangles written straight into the open run (the bridge's direct triangles, PS2HOST_GS_DIRECT; 2026-12-15,
+       docs/option_p/gs_cpu_design.md step S1): RunSpanBegin gives room for up to `triangles` of them (three
+       vertices each, as RunAdd takes a triangle's) - nullptr: no run open, or not here (then RunAdd each);
+       the caller writes them there, in order, and RunSpanEnd says how many it wrote (0: none - nothing is left in
+       the run). Nothing else is handed to the renderer between the two. Drawn as that many RunAdd(vertices, 3). */
+    virtual GsVertex* RunSpanBegin(std::size_t triangles) { (void)triangles; return nullptr; }
+    virtual void RunSpanEnd(std::size_t triangles) { (void)triangles; }
+    /* `triangles` triangles of one state, three vertices each: the first as DrawTriangles (or, `first_same`, as
+       DrawTrianglesSame), each further one as DrawTrianglesSame - what a run's span is played as. A renderer may
+       take them faster where the result is the same (VulkanGsRenderer's quick way, a span at a time). */
+    virtual void DrawTrianglesSpan(const GsDrawState& state, const GsVertex* vertices, std::size_t triangles,
+                                   bool first_same) {
+        for (std::size_t i = 0; i < triangles; ++i, vertices += 3) {
+            if (i || first_same) DrawTrianglesSame(state, vertices, 3);
+            else DrawTriangles(state, vertices, 3);
+        }
+    }
+    /* A run's triangles in the GPU's vertex form (step S2, the bridge's PS2HOST_GS_FINAL_VERTEX). RunState: the
+       state the open run's primitives are drawn with (nullptr: no run open, or not this way) - the writer's to work
+       out GsAlphaFold from. RunPackedBegin / RunPackedEnd: as RunSpanBegin / RunSpanEnd, the vertices GsPack's,
+       with the colours of each vertex its own (the renderer gives a flat-shaded triangle its last vertex's).
+       `fold`: GsAlphaFold(RunState's, triangle, 3, false, false) of EVERY triangle written - the writer ends the
+       span where it changes; and none of them a flat quad's candidate where the state is textured (its three Z
+       equal and its three Q equal: those go RunSpanBegin's way). `box`: least x, least y, greatest x, greatest y
+       of all the vertices written. Drawn as that many RunAdd(GsUnpack'ed vertices, 3) - a renderer may take them
+       faster where the result is the same (DrawPackedSpan). */
+    virtual const GsDrawState* RunState() const { return nullptr; }
+    virtual PackedVertex* RunPackedBegin(std::size_t triangles) { (void)triangles; return nullptr; }
+    virtual void RunPackedEnd(std::size_t triangles, int fold, const float* box) {
+        (void)triangles; (void)fold; (void)box;
+    }
+    /* What a packed span is played as: each triangle unpacked, the first as DrawTriangles (or, `first_same`, as
+       DrawTrianglesSame), each further one as DrawTrianglesSame. VulkanGsRenderer: whole into its batch where
+       DrawTrianglesSame's quick way would take every one of them. */
+    virtual void DrawPackedSpan(const GsDrawState& state, const PackedVertex* vertices, std::size_t triangles,
+                                int fold, const float* box, bool first_same) {
+        (void)fold; (void)box;
+        for (std::size_t i = 0; i < triangles; ++i, vertices += 3) {
+            const GsVertex v[3] = {GsUnpack(vertices[0]), GsUnpack(vertices[1]), GsUnpack(vertices[2])};
+            if (i || first_same) DrawTrianglesSame(state, v, 3);
+            else DrawTriangles(state, v, 3);
+        }
+    }
     /* Runs what has been drawn. */
     virtual void Flush() = 0;
     /* Hands what has been recorded to the GPU without waiting for it (once a
@@ -503,6 +698,13 @@ public:
        CT24 view would (God of War II's depth "invert": strips of Cs - Cd over whole pages of that view): ops = the
        blend's A (bits 0-1), B (2-3), D (6-7) as 0 Cs, 1 Cd, 2 zero, with C = FIX 0x80; bit 8 COLCLAMP; cs = the
        constant source's RGB. Only where CanPointwiseDepth (the bridge asks first). */
+    /* DEPTH CLEAR STRIPS (P 2026-12-17): rectangles of a depth buffer set to Z 0 (x0, y0, x1, y1 in GS pixels, end
+       exclusive; count <= 16), the stencil left as it is. Only where CanClearDepth (the bridge asks first). */
+    virtual bool CanClearDepth() const { return false; }
+    virtual void ClearDepthRects(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t count,
+                                 const std::uint32_t* rects) {
+        (void)zbp, (void)width, (void)height, (void)count, (void)rects;
+    }
     virtual bool CanPointwiseDepth() const { return false; }
     virtual void PointwiseDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height, std::uint32_t first_row,
                                 std::uint32_t rows, std::uint32_t ops, std::uint32_t cs) {
@@ -538,6 +740,12 @@ public:
         const bool ok = DisplayTarget(fbp, fbw, psm, &image, &layout, &width, &height);
         then(ok, image, layout, width, height);
     }
+    /* The content serial of the image DisplayTarget last answered with: a number that changes whenever anything
+       was written into that image (a draw, an upload, memory brought in, a view conversion, a channel shuffle) or it
+       was made anew, and that no other image has - the display shows its post chain's last result again while it
+       is the same (Display::SetPictureSerial, present_reuse.h). 0: not known (the chain always runs). Read on the
+       thread that called DisplayTarget, right after it - a ThreadedGsRenderer's inside DisplayTargetThen's `then`. */
+    virtual std::uint64_t DisplayedSerial() const { return 0; }
     /* A target's pixels, RGBA in memory, rows top-down; false if there is none. */
     virtual bool ReadTarget(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t psm,
                             std::vector<std::uint32_t>* pixels, std::uint32_t* width,
@@ -634,6 +842,76 @@ std::string RendererCounters();
 std::uint64_t GpuBusyNanoseconds();
 /* PS2HOST_GPU_PROFILE: the GPU's time since the last call, by what it did. */
 std::string GpuProfileReport();
+/* For the renderer tests only: PS2HOST_GPU_SHUFFLE_DRAWS as if set to `mode` (0 the compute passes, 1 the draws where
+   they can; -1 the environment's again) - one process runs the same shuffle both ways. Whether a target may read
+   itself in a feedback loop is decided when the device and the target are made, by the environment alone. Gives
+   back how many shuffles have been drawn so far (the draw path taken, not the compute pass). */
+std::uint64_t SetShuffleDrawsForTests(int mode);
+/* For the renderer tests only: PS2HOST_GPU_TARGET_STORAGE as if set to `storage` (1 every colour target a storage
+   image, 0 the upscaled ones not - their compute passes on twins or sampled; -1 the environment's again). Read when a
+   target is made: SetScale (to another scale and back) drops the targets made before. Gives back how many twins the
+   compute passes have used so far. */
+std::uint64_t SetTargetStorageForTests(int storage);
+/* For the renderer tests only: PS2HOST_GPU_TARGET_USAGE as if set to `usage` (-1 unset, 0 plain, 1 loop, 2 input,
+   3 storage; -2 the environment's again). Read when a target is made, as SetTargetStorageForTests. Gives back how
+   many shuffle draws have read their own target through an input attachment or a snapshot so far. */
+std::uint64_t SetTargetUsageForTests(int usage);
+/* For the renderer tests only: PS2HOST_GPU_ZERO_SHUFFLES as if set to `on` (1 a self shuffle over pixels known to be 0
+   drawn only outside them, 0 over its whole rectangle; -1 the environment's again). Gives back how many shuffles have
+   been cut to strips or left out so far. */
+std::uint64_t SetZeroShufflesForTests(int on);
+/* For the renderer tests only: PS2HOST_GPU_COPY11 as if set to `on` (1 a batch of exact 1:1 copy sprites from a target
+   at the same whole scale read by the image pixel itself, 0 the GS-exact way, 2 every batch whose state qualifies with
+   its vertices not looked at - WRONG pictures, the test's counter check only; -1 the environment's again). Gives back
+   how many batches have been drawn the 1:1 way so far. */
+std::uint64_t SetCopy11ForTests(int on);
+/* For the renderer tests only: PS2HOST_GPU_ZOP_ROWS_IN_PASS as if set to `on` (1 PointwiseDepth's ping-pong on part of
+   the image draws the other rows in its pass, 0 copies them first; -1 the environment's again). Gives back how many
+   passes have drawn them so far. */
+std::uint64_t SetZopRowsInPassForTests(int on);
+/* For the renderer tests only: PS2HOST_GPU_ZOP_OWN as if set to `on` (1 PointwiseDepth's pass with each pixel from its
+   own where the scale is whole and the rows whole pages, 0 the table always; -1 the environment's again). Gives back
+   how many passes have taken each pixel's own so far. */
+std::uint64_t SetZopOwnForTests(int on);
+/* For the renderer tests only: PS2HOST_GPU_ZOP_PAIR as if set to `on` (1 the second of two inversions of a depth
+   buffer with nothing written between them drawn over the strips alone, 0 over the whole image always; -1 the
+   environment's again). Gives back how many second inversions have been drawn over the strips so far. */
+std::uint64_t SetZopPairForTests(int on);
+/* For the renderer tests only, after the GPU's work is done (a read back): the last checked first inversion's flag -
+   1 a pixel on its own would not come back the same (the second then draws the whole image), 0 none; -1 no flags. */
+int ZopPairFlagForTests();
+/* For the renderer tests only: how many first inversions have been checked so far (each takes a flag slot). */
+std::uint64_t ZopPairChecksForTests();
+/* For the renderer tests only: ReadDepth gives every image pixel of the depth image (pw x ph, rows top-down) with its
+   D32 bits as they are, not a GS pixel each (true), or as before (false). */
+void SetDepthReadFullForTests(bool full);
+/* For the renderer tests only: PS2HOST_GPU_ALPHA_ZERO_SKIP as if set to `on` (1 triangles shown to change nothing -
+   As 0 under the plain blend, nothing else written - collapsed in the uploaded vertices, 0 never; -1 the
+   environment's again). Gives back how many triangles have been collapsed so far. */
+std::uint64_t SetAlphaZeroSkipForTests(int on);
+/* For the renderer tests only: PS2HOST_GPU_BLACK_ADD_SKIP as if set to `on` (1 triangles of black vertices under the
+   additive blend Cs * As + Cd, nothing else written, collapsed in the uploaded vertices; 0 never; -1 the
+   environment's again). Gives back how many triangles have been collapsed so far. */
+std::uint64_t SetBlackAddSkipForTests(int on);
+/* For the renderer tests only: PS2HOST_GPU_BLACK_ALPHA_SKIP as if set to `on` (1 whole batches of black triangles under
+   Cs * As + Cd that write the target's alpha noted, and collapsed in their uploaded vertices once a draw in the same
+   open recording writes that alpha again over them from the depth buffer with nothing between that may read it; 0
+   never; 2 for the tests' own check only - WRONG pictures: collapsed even after a reader or a Record (the same
+   recording still); -1 the environment's again). Gives back how many triangles have been collapsed so far; `noted` (if
+   given) how many were noted. */
+std::uint64_t SetBlackAlphaSkipForTests(int on, std::uint64_t* noted = nullptr);
+/* For the renderer tests only: PS2HOST_GPU_SHUFFLE_IN_PASS as if set to `mode` (1 the draws' passes in the local-read
+   layout and a self shuffle through the input attachment drawn in the draws' open pass, 2 the layout alone, 0 neither;
+   -1 the environment's again). Takes effect for passes begun after it. Gives back how many shuffles have been drawn
+   in the draws' pass so far. */
+std::uint64_t SetShuffleInPassForTests(int mode);
+/* For the renderer tests only: whether the device was made with dynamic rendering local read (the input-attachment
+   usage, and THE SHUFFLE IN THE PASS, need it). */
+bool HasLocalReadForTests();
+/* For the renderer tests only: PS2HOST_GPU_SHUFFLE_CHAIN as if set to `on` (1 consecutive shuffles into one target over
+   the same pixels drawn as one, 0 each its own; -1 the environment's again). Gives back how many shuffles have been
+   drawn in chains so far; `in_pass`, how many chains have been drawn in the draws' open pass. */
+std::uint64_t SetShuffleChainForTests(int on, std::uint64_t* in_pass = nullptr);
 
 }  // namespace ps2gpu
 

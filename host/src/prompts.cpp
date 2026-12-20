@@ -2,10 +2,12 @@
  * Button prompts in the player's device's icons (prompts.h).
  */
 
+#include "ps2host/conformance.h"
 #include "ps2host/prompts.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -261,6 +263,8 @@ struct CellMap {
     u32 x, y, w, h;
     int input;
     bool over;
+    float gain;
+    bool upright;
 };
 std::map<std::string, std::vector<CellMap>> g_cells;    // MapCell's: texture name -> its cells
 struct TintMap {
@@ -393,23 +397,27 @@ const Icon* IconFor(int input) {
 std::uint64_t Generation() { return g_generation.load(std::memory_order_relaxed); }
 
 void MapTexture(const std::string& name, int input) {
+    conformance::Declare("prompt symbols", "mapped");
     std::lock_guard<std::mutex> hold(g_textures_lock);
     g_textures[name] = input;
     g_textures_changed = true;
 }
 
-void MapCell(const std::string& name, u32 x, u32 y, u32 w, u32 h, int input, bool over) {
+void MapCell(const std::string& name, u32 x, u32 y, u32 w, u32 h, int input, bool over, float gain, bool upright) {
     if (!w || !h) return;
+    conformance::Declare("prompt symbols", "mapped");
     std::lock_guard<std::mutex> hold(g_textures_lock);
     std::vector<CellMap>& cells = g_cells[name];
     for (CellMap& cell : cells)
         if (cell.x == x && cell.y == y && cell.w == w && cell.h == h) {
             cell.input = input;
             cell.over = over;
+            cell.gain = gain;
+            cell.upright = upright;
             g_textures_changed = true;
             return;
         }
-    cells.push_back({x, y, w, h, input, over});
+    cells.push_back({x, y, w, h, input, over, gain, upright});
     g_textures_changed = true;
 }
 
@@ -485,6 +493,7 @@ struct SymbolTable {
     std::vector<SymbolColour> colours;
     float scale = 1.25f;
     std::int32_t base = -1;                 // the symbols' base's colour (0xRRGGBB), -1 none
+    bool world = false;                     // a colour taken under a depth test too (SymbolColour::world)
 };
 std::mutex g_symbol_lock;
 std::shared_ptr<const SymbolTable> g_symbol_table;          // the port's (under g_symbol_lock)
@@ -515,6 +524,16 @@ const std::vector<u32>& Faded(const Icon& icon, u8 alpha) {
     return out;
 }
 
+std::atomic<u32> g_shown_height{0};     // SetShownHeight
+struct PortBox {
+    int input;
+    float x0, y0, x1, y1;
+    u8 alpha;
+};
+std::mutex g_port_lock;
+std::vector<PortBox> g_port_places;         // ShowSymbols': the last frame's SymbolBase::port places (fractions)
+u64 g_port_frame = 0;                       // bumped at each new frame's places
+
 // The symbols as pictures in the game's picture (SetGameSymbolTexts): each square on screen, centred on where it was
 // drawn, `scale` times its size.
 void ShowSymbols() {
@@ -528,15 +547,36 @@ void ShowSymbols() {
     const auto table = Table();
     u32 shown_w = 0, shown_h = 0;
     gs::TheGs().ShownSize(&shown_w, &shown_h);
+    // The lines the window shows: fewer than DISPLAY's where the frame buffer is shorter (God of War I PAL: 448 of 512
+    // - over 512 every icon sat ~11 % high; P2 2026-12-20). A field picture's (ZOE: 224) keeps DISPLAY's.
+    const u32 picture = GamePictureLines();
+    if (picture >= 300 && picture < shown_h) shown_h = picture;
+    if (const u32 set = g_shown_height.load()) shown_h = set;                 // SetShownHeight
     std::vector<GameText> texts;
+    {
+        // The port's places (SymbolBase::port): handed over, not drawn here.
+        std::vector<PortBox> port;
+        if (shown_w && shown_h)
+            for (const SymbolPlace& p : places)
+                if (p.port)
+                    port.push_back({p.input, p.x0 / float(shown_w), p.y0 / float(shown_h), p.x1 / float(shown_w),
+                                    p.y1 / float(shown_h), p.alpha});
+        std::lock_guard<std::mutex> hold(g_port_lock);
+        g_port_places = std::move(port);
+        ++g_port_frame;
+    }
     if (shown_w && shown_h) {
         const float aspect = GamePictureAspect();               // the picture's shape as shown (4:3, wider)
         for (const SymbolPlace& p : places) {
+            if (p.port) continue;                               // (the port's: PortPlace)
             const Icon* icon = IconFor(p.input);
             if (!icon) continue;
             // Its size in the picture's lines (448 a frame), the larger of its two sides, square on screen.
             const float h_lines = (p.y1 - p.y0) / float(shown_h), w_lines = (p.x1 - p.x0) / float(shown_w) * aspect;
-            const float scale = p.scale > 0 ? p.scale : table ? table->scale : 1.25f;
+            const float scale = p.scale > 0        ? p.scale
+                                : p.base_scale > 0 ? p.base_scale     // (SymbolBase::scale: the base sized it)
+                                : table            ? table->scale
+                                                   : 1.25f;
             const float side = std::max(h_lines, w_lines) * scale;             // (of the picture's height)
             const float cx = (p.x0 + p.x1) / 2 / float(shown_w), cy = (p.y0 + p.y1) / 2 / float(shown_h);
             GameText g;
@@ -545,6 +585,14 @@ void ShowSymbols() {
             g.image_h = icon->height;
             g.height = side;
             g.width = side / aspect;
+            // A colour symbol of a stretched colour (SymbolColour::stretch): the place's own shape.
+            bool stretch = false;
+            if (table && p.scale == 0 && !p.fit)
+                for (const SymbolColour& c : table->colours) stretch = stretch || (c.input == p.input && c.stretch);
+            if (stretch) {
+                g.height = (p.y1 - p.y0) / float(shown_h) * scale;
+                g.width = (p.x1 - p.x0) / float(shown_w) * scale;
+            }
             if (p.fit) {
                 // Its drawn part (the alpha's bounds) fitted into the plate's box, its shape kept.
                 u32 bx0 = icon->width, by0 = icon->height, bx1 = 0, by1 = 0;
@@ -615,8 +663,11 @@ bool IconsUsed() {
 }
 
 void SetSymbolColours(const std::vector<SymbolColour>& colours, float scale, std::int32_t base_rgb) {
+    // (untextured symbols by their colour - God of War I and II: R33's way too, P2 2026-12-20)
+    if (!colours.empty()) conformance::Declare("prompt symbols", "by colour");
     auto table = std::make_shared<SymbolTable>();
     table->colours = colours;
+    for (const SymbolColour& c : colours) table->world = table->world || c.world;
     table->scale = scale;
     table->base = base_rgb;
     {
@@ -653,7 +704,9 @@ bool SymbolsWanted() {
            g_colour_tint_inputs.load(std::memory_order_relaxed) != 0;
 }
 
-int SymbolInputOf(u8 r, u8 g, u8 b) {
+int SymbolInputOf(u8 r, u8 g, u8 b, bool depth_tested, float* max_size, bool* on_cell_drop) {
+    if (max_size) *max_size = 0;
+    if (on_cell_drop) *on_cell_drop = false;
     const u32 wanted = g_symbol_inputs.load(std::memory_order_relaxed);
     if (!wanted) return -1;
     static thread_local std::shared_ptr<const SymbolTable> table;
@@ -663,22 +716,27 @@ int SymbolInputOf(u8 r, u8 g, u8 b) {
         table_seen = g_generation.load(std::memory_order_relaxed);
     }
     if (!table) return -1;
-    if (table->base >= 0) {                                     // (the base, first: it may be as dark as an edge)
+    if (depth_tested && !table->world) return -1;              // (no world colour: today's 2D only, asked no further)
+    if (table->base >= 0 && !depth_tested) {                    // (the base, first: it may be as dark as an edge)
         const int R = table->base >> 16 & 0xFF, G = table->base >> 8 & 0xFF, B = table->base & 0xFF;
         if (std::abs(r - R) <= 6 && std::abs(g - G) <= 6 && std::abs(b - B) <= 6) return -3;
     }
-    if (SymbolBaseOf(false, r, g, b)) return -3;
-    if (r <= 16 && g <= 16 && b <= 16) return -2;              // (a black edge: the bridge checks where)
+    if (!depth_tested && SymbolBaseOf(false, r, g, b, max_size)) return -3;
+    if (!depth_tested && r <= 16 && g <= 16 && b <= 16) return -2;     // (a black edge: the bridge checks where)
     const int sum = int(r) + g + b;
     for (const SymbolColour& s : table->colours) {
-        if (!(wanted >> s.input & 1)) continue;
+        if (!(wanted >> s.input & 1) || (depth_tested && !s.world)) continue;
         const int R = int(s.rgb >> 16 & 0xFF), G = int(s.rgb >> 8 & 0xFF), B = int(s.rgb & 0xFF);
         const int ref = R + G + B;
         if (!ref) continue;
         // The colour or a darker tint of it (a fade in: 9191F2, 8989E5 ... of 9999FF): the same shape scaled.
         const float k = float(sum) / float(ref);
         if (k < 0.4f || k > 1.08f) continue;
-        if (std::abs(r - k * R) <= 14 && std::abs(g - k * G) <= 14 && std::abs(b - k * B) <= 14) return s.input;
+        if (std::abs(r - k * R) <= 14 && std::abs(g - k * G) <= 14 && std::abs(b - k * B) <= 14) {
+            if (max_size) *max_size = s.max_size;
+            if (on_cell_drop) *on_cell_drop = s.on_cell_drop;
+            return s.input;
+        }
     }
     return -1;
 }
@@ -687,7 +745,12 @@ namespace {
 std::shared_ptr<const std::vector<SymbolBase>> g_symbol_bases;     // SetSymbolBases' (under g_symbol_lock)
 }  // namespace
 
+void SetShownHeight(std::uint32_t lines) {
+    g_shown_height = lines;
+}
+
 void SetSymbolBases(const std::vector<SymbolBase>& bases) {
+    if (!bases.empty()) conformance::Declare("prompt symbols", "by base");
     auto made = std::make_shared<const std::vector<SymbolBase>>(bases);
     {
         std::lock_guard<std::mutex> hold(g_symbol_lock);
@@ -696,7 +759,7 @@ void SetSymbolBases(const std::vector<SymbolBase>& bases) {
     g_generation.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool SymbolBaseOf(bool textured, u8 r, u8 g, u8 b) {
+bool SymbolBaseFind(bool textured, u8 r, u8 g, u8 b, SymbolBase* out) {
     if (!g_symbol_inputs.load(std::memory_order_relaxed)) return false;
     static thread_local std::shared_ptr<const std::vector<SymbolBase>> bases;
     static thread_local u64 seen = ~0ull;
@@ -707,10 +770,22 @@ bool SymbolBaseOf(bool textured, u8 r, u8 g, u8 b) {
     }
     if (!bases) return false;
     for (const SymbolBase& s : *bases)
-        if ((s.textured || !textured) && std::abs(int(r) - int(s.rgb >> 16 & 0xFF)) <= 6 &&
-            std::abs(int(g) - int(s.rgb >> 8 & 0xFF)) <= 6 && std::abs(int(b) - int(s.rgb & 0xFF)) <= 6)
+        if ((s.textured || !textured) && std::abs(int(r) - int(s.rgb >> 16 & 0xFF)) <= s.tolerance &&
+            std::abs(int(g) - int(s.rgb >> 8 & 0xFF)) <= s.tolerance &&
+            std::abs(int(b) - int(s.rgb & 0xFF)) <= s.tolerance) {
+            if (out) *out = s;
             return true;
+        }
     return false;
+}
+
+bool SymbolBaseOf(bool textured, u8 r, u8 g, u8 b, float* max_size, bool* keep, float* scale) {
+    SymbolBase s{};
+    const bool found = SymbolBaseFind(textured, r, g, b, &s);
+    if (max_size) *max_size = found ? s.max_size : 0;
+    if (keep) *keep = found && s.keep;
+    if (scale) *scale = found ? s.scale : 0;
+    return found;
 }
 
 namespace {
@@ -842,6 +917,41 @@ float PlateScale(int rule) {
     return rules && rule >= 0 && std::size_t(rule) < rules->size() ? (*rules)[std::size_t(rule)].scale : 1.0f;
 }
 
+namespace {
+std::atomic<long long> g_symbol_frame_ms{0};      // NoteSymbolFrame's: the steady clock's ms
+long long NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+}  // namespace
+
+float SymbolPlaceMax(int input) {
+    float most = 48.0f;
+    if (const auto table = Table())
+        for (const SymbolColour& c : table->colours)
+            if (c.input == input) most = std::max(most, c.max_size);
+    {
+        std::lock_guard<std::mutex> hold(g_symbol_lock);
+        if (g_symbol_bases)
+            for (const SymbolBase& base : *g_symbol_bases) most = std::max(most, base.max_size);
+    }
+    return most;
+}
+
+bool PortPlace(int input, float* x0, float* y0, float* x1, float* y1, std::uint8_t* alpha, std::uint64_t* frame) {
+    std::lock_guard<std::mutex> hold(g_port_lock);
+    if (frame) *frame = g_port_frame;
+    for (const PortBox& b : g_port_places)
+        if (b.input == input) {
+            *x0 = b.x0, *y0 = b.y0, *x1 = b.x1, *y1 = b.y1;
+            if (alpha) *alpha = b.alpha;
+            return true;
+        }
+    return false;
+}
+
+void NoteSymbolFrame() { g_symbol_frame_ms.store(NowMs(), std::memory_order_relaxed); }
+
 void PublishSymbols(std::vector<SymbolPlace> places) {
     std::lock_guard<std::mutex> hold(g_symbol_lock);
     if (places.empty() && g_symbol_places.empty()) return;
@@ -851,6 +961,8 @@ void PublishSymbols(std::vector<SymbolPlace> places) {
 
 void Update() {
     FollowControllers();
+    // No GS frame for 250 ms (a movie, a stall): the last picture's icons go (NoteSymbolFrame).
+    if (NowMs() - g_symbol_frame_ms.load(std::memory_order_relaxed) > 250) PublishSymbols({});
     g_template.store(int(Current()), std::memory_order_relaxed);
     {
         // The inputs whose symbols are replaced now: those of the port's table the template has an icon for.
@@ -900,7 +1012,8 @@ void Update() {
     for (const auto& [name, maps] : g_cells) {
         std::vector<texture_pack::Cell> cells;
         for (const CellMap& m : maps)
-            if (const Icon* icon = IconFor(m.input)) cells.push_back({m.x, m.y, m.w, m.h, Scaled(*icon, m.w, m.h), m.over});
+            if (const Icon* icon = IconFor(m.input))
+                cells.push_back({m.x, m.y, m.w, m.h, Scaled(*icon, m.w, m.h), m.over, std::max(1.0f, m.gain), m.upright});
         texture_pack::SetCells(name, std::move(cells));       // (none: the texture as the game has it)
     }
     for (const auto& [name, tint] : g_tints) {

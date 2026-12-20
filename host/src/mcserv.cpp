@@ -292,7 +292,14 @@ std::vector<u8> Server(u32 procedure, const std::vector<u8>& data) {
             for (u32 i = 0; i < size; ++i) bytes.push_back(char(m.Read(from + i, 1)));
             std::fstream out(f->second.path, std::ios::binary | std::ios::in | std::ios::out);
             out.seekp(f->second.position);
-            out.write(bytes.data(), std::streamsize(bytes.size()));
+            bool end = false;
+            const std::string name = f->second.path.filename().string();
+            const std::size_t writing = mc2::SaveCrashTest(name, bytes.size(), &end);
+            out.write(bytes.data(), std::streamsize(writing));
+            if (end) {
+                out.flush();
+                mc2::SaveCrashEnd(name, writing);
+            }
             f->second.position += u32(bytes.size());
             Note("mc write " + f->second.path.filename().string(),
                  "MC: wrote " + f->second.path.filename().u8string());

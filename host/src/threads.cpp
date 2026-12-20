@@ -47,6 +47,7 @@
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
 #include "ps2host/profile.h"
+#include "ps2host/scene_state.h"
 #include "ps2host/settings.h"
 #include "ps2platform/platform.h"
 
@@ -98,13 +99,13 @@ struct Thread {
     bool deleted = false;           // ExitDeleteThread: gone, freed once off its fiber
     u64 runs = 0;                  // times the scheduler switched to it, for the report
     lifted::Context context = NewContext();
-    std::vector<u32> calls;         // the guest call stack, for the report
-    Fiber* fiber = nullptr;         // the fiber it runs on now (a coroutine's, while one runs)
+    CallStack calls;                // the guest call stack, for the report
+    Fiber* fiber = nullptr;        // the fiber it runs on now (a coroutine's, while one runs)
     // Guest coroutines (run.h): the thread's own fiber while one of them runs,
     // which runs, and the thread's own call stack meanwhile.
     Fiber* home = nullptr;
     Coroutine* coroutine = nullptr;
-    std::vector<u32> home_calls;
+    CallStack home_calls;
 };
 
 }  // namespace
@@ -112,7 +113,7 @@ struct Thread {
 struct Coroutine {
     Fiber* fiber = nullptr;
     std::function<void()> body;
-    std::vector<u32> calls;         // its guest call stack, while it is not running
+    CallStack calls;                // its guest call stack, while it is not running
     bool finished = false;
 };
 
@@ -186,7 +187,7 @@ struct Scheduler {
     std::atomic<lifted::Context*> running{nullptr};     // the thread on the processor
     bool delivery_requested = false;        // the current thread's budget was zeroed
     s64 saved_budget = 0;                   // ...and this is what it was
-    std::vector<u32> interrupt_calls;
+    CallStack interrupt_calls;
     // SetAlarm: a callback after a number of horizontal blanks (15,734 a
     // second, NTSC), run in interrupt context when the host clock passes it.
     // The timer thread wakes for the next one, as for a timer interrupt.
@@ -210,6 +211,43 @@ Scheduler& SFirst() {
 inline Scheduler& S() {
     Scheduler* s = g_scheduler.load(std::memory_order_relaxed);
     return s ? *s : SFirst();
+}
+
+// The running guest call stack (lifted.h: the lifted code pushes and pops at lifted::call_top). Which one runs is
+// CurrentCalls' rule, as before: the interrupt handlers' inside a handler or between threads, else the running
+// thread's (its coroutine's while one runs - SwitchCoroutine swaps them in). Whenever what the rule picks changes
+// (the scheduler's current thread, in_interrupt), SyncCalls makes it the running one; the one it replaces keeps
+// its live depth. (P 2026-12-15: a Frame on the std::vector CurrentCalls returned, at every guest call, was ~1.5 %
+// of God of War II's EE thread in the fight; the push is now two stores the call site makes itself.)
+CallStack* g_active_calls = nullptr;
+
+void ActivateCalls(CallStack* next) {
+    if (g_active_calls) g_active_calls->depth = std::size_t(lifted::call_top - g_active_calls->storage.data());
+    g_active_calls = next;
+    if (!next) {
+        lifted::call_top = lifted::call_end = nullptr;      // (every call to Dispatch, which makes one running)
+        return;
+    }
+    lifted::call_top = next->storage.data() + next->depth;
+    lifted::call_end = next->storage.data() + next->storage.size();
+}
+
+CallStack& CallsByRule(Scheduler& s) {
+    if (s.in_interrupt || !s.current) return s.interrupt_calls;
+    return s.current->calls;
+}
+
+void SyncCalls() {
+    Scheduler& s = S();
+    CallStack* now = &CallsByRule(s);
+    if (now != g_active_calls) ActivateCalls(now);
+}
+
+// A stack's entries, innermost last: the running one's to the live top.
+std::vector<u32> Entries(const CallStack& stack) {
+    const std::size_t depth =
+        &stack == g_active_calls ? std::size_t(lifted::call_top - stack.storage.data()) : stack.depth;
+    return std::vector<u32>(stack.storage.begin(), stack.storage.begin() + std::ptrdiff_t(depth));
 }
 
 void MakeReady(Thread& t) {
@@ -308,8 +346,10 @@ bool RunHandlers(const HandlerList& handlers, u32 cause) {
         c.r[2] = 0;                             // a handler that sets no result lets the next run
         const bool nested = s.in_interrupt;
         s.in_interrupt = true;
+        SyncCalls();
         Dispatch(c, h.function);
         s.in_interrupt = nested;
+        SyncCalls();
         ran = true;
         if (s32(c.r[2]) < 0) break;
     }
@@ -347,9 +387,11 @@ bool DeliverAlarms() {
         c.budget = StopRequested() ? -1 : s.loop_budget;
         const bool nested = s.in_interrupt;
         s.in_interrupt = true;
+        SyncCalls();
         ++g_interrupts_delivered;
         Dispatch(c, alarm.callback);
         s.in_interrupt = nested;
+        SyncCalls();
         ran = true;
     }
     return ran;
@@ -406,6 +448,7 @@ bool DeliverFrame() {
         g_last_vblank_ns.store(u64(s.frames) * (blank_ns == 16683333u ? 16683334u : blank_ns),   // (NTSC's as ever)
                                std::memory_order_relaxed);
     }
+    WavMarkBlank(s.frames);                    // (PS2HOST_AUDIO_WAV_MARKS)
     g_intc_stat.fetch_or((1u << kVblankStart) | (1u << kVblankEnd), std::memory_order_relaxed);
     KernelVblank(s.frames);                    // SetVSyncFlag's words, with the blank's INTC bit
     if (s.virtual_time && g_real_time_from && s.frames >= g_real_time_from) StartRealTime();
@@ -656,6 +699,7 @@ bool DisplayBlankAfter(u64 prev_ns, u64* next_ns) {
     return true;
 }
 
+// hot-path: vertical blank timer
 void VblankTimer() {
     using clock = std::chrono::steady_clock;
     // NTSC's 59.94 Hz, or the port's guest rate (GuestHz: God of War II's 120 Hz), read again each blank.
@@ -667,7 +711,7 @@ void VblankTimer() {
     const auto margin = std::chrono::microseconds(700);    // the precise sleep's (SleepUntil), then a spin
     auto next = clock::now() + period;
     const bool display_source = FramePacingDisplaySource();
-    std::fprintf(stderr, "[pacing] frame pacing %s (%s source, %s pictures)\n", FramePacingSetting().c_str(),
+    std::fprintf(stderr, "[pacing] frame pacing %s (%s source, %s pictures)\n", FramePacingSetting().c_str(),  // hot-path-ok: once, before the loop
                  display_source ? "display" : "timer", FramePacingPaced() ? "paced" : "immediate");
     if (display_source && !DisplayThread().joinable()) {
         DisplayThread() = std::thread(WatchDisplayBlanks);      // (joined by StopTimer)
@@ -1084,17 +1128,39 @@ int ReadCalls(const u32* data, std::size_t size, u32* out, int max) {
 int GuestCallsNow(u32* out, int max) {
     // The EE's thread is suspended (the sampler's): its vector may be mid
     // change, so the read is a guarded one into the caller's array.
+    // The running stack to its live top (it may be mid switch or mid growth: a top outside it reads as empty).
     Scheduler& s = S();
-    Thread* current = s.current;
-    if (!current) return 0;
-    const std::vector<u32>& calls = s.in_interrupt ? s.interrupt_calls : current->calls;
-    return ReadCalls(calls.data(), calls.size(), out, max);
+    if (!s.current) return 0;
+    const CallStack* active = g_active_calls;
+    if (!active) return 0;
+    const u32* data = active->storage.data();
+    const u32* top = lifted::call_top;
+    if (!data || top < data || top > lifted::call_end) return 0;
+    return ReadCalls(data, std::size_t(top - data), out, max);
 }
 
-std::vector<u32>& CurrentCalls() {
-    Scheduler& s = S();
-    if (s.in_interrupt || !s.current) return s.interrupt_calls;
-    return s.current->calls;
+std::vector<u32> CurrentCalls() { return Entries(CallsByRule(S())); }
+
+CallStack& ActiveCalls() {
+    SyncCalls();
+    return *g_active_calls;
+}
+
+void GrowCalls() {
+    CallStack& stack = ActiveCalls();
+    if (lifted::call_top != lifted::call_end) return;
+    // Twice the room (a recursion deeper than any fixed array keeps its whole stack); the entries move with it.
+    const std::size_t depth = std::size_t(lifted::call_top - stack.storage.data());
+    stack.storage.resize(std::max<std::size_t>(256, 2 * stack.storage.size()));
+    lifted::call_top = stack.storage.data() + depth;
+    lifted::call_end = stack.storage.data() + stack.storage.size();
+}
+
+std::size_t CallDepth() { return std::size_t(lifted::call_top - ActiveCalls().storage.data()); }
+
+void RestoreCalls(CallStack* stack, std::size_t depth) {
+    if (stack == g_active_calls) lifted::call_top = stack->storage.data() + depth;
+    else stack->depth = depth;
 }
 
 namespace {
@@ -1129,8 +1195,11 @@ void SwitchCoroutine(Coroutine* to) {
     if (from == to) return;
     if (!from) t->home = t->fiber;
     // The call stack the report and the sampler show goes with the fiber.
-    (from ? from->calls : t->home_calls) = std::move(t->calls);
-    t->calls = std::move(to ? to->calls : t->home_calls);
+    // (t->calls is the running stack: its live depth kept first, the swapped-in one made running after.)
+    ActivateCalls(nullptr);
+    std::swap(from ? from->calls : t->home_calls, t->calls);
+    std::swap(t->calls, to ? to->calls : t->home_calls);
+    SyncCalls();
     t->coroutine = to;
     t->fiber = to ? to->fiber : t->home;
     SwitchFiber(t->fiber);
@@ -1152,7 +1221,7 @@ void DeleteCoroutine(Coroutine* co) {
 
 std::vector<u32> InterruptedCalls() {
     Scheduler& s = S();
-    return s.in_interrupt && s.current ? s.current->calls : std::vector<u32>();
+    return s.in_interrupt && s.current ? Entries(s.current->calls) : std::vector<u32>();
 }
 
 void ForEachContext(void (*visit)(lifted::Context&)) {
@@ -1298,6 +1367,7 @@ void RunThreads(const lifted::Context& initial, u32 entry, s64 loop_budget) {
         }
         idle = 0;
         s.current = next;
+        SyncCalls();
         ++next->runs;
         next->state = State::Running;
         next->suspended_running = false;
@@ -1305,6 +1375,7 @@ void RunThreads(const lifted::Context& initial, u32 entry, s64 loop_budget) {
         SwitchFiber(next->fiber);
         s.running = nullptr;
         s.current = nullptr;
+        SyncCalls();        // (before a deleted thread's stack is freed below)
         if (next->deleted) {                        // ExitDeleteThread: off its fiber now, freed
             if (next->home) next->fiber = next->home;
             if (next->fiber) DeleteFiber(next->fiber);
@@ -1328,10 +1399,11 @@ std::string ThreadReport() {
                       static_cast<unsigned long long>(t->runs));
         out += line;
         // Where it is: the innermost calls of its guest stack.
-        const std::size_t from = t->calls.size() > 10 ? t->calls.size() - 10 : 0;
-        for (std::size_t i = from; i < t->calls.size(); ++i) {
-            const char* name = FunctionName(t->calls[i]);
-            std::snprintf(line, sizeof line, "      0x%08X %s\n", t->calls[i], name ? name : "");
+        const std::vector<u32> calls = Entries(t->calls);
+        const std::size_t from = calls.size() > 10 ? calls.size() - 10 : 0;
+        for (std::size_t i = from; i < calls.size(); ++i) {
+            const char* name = FunctionName(calls[i]);
+            std::snprintf(line, sizeof line, "      0x%08X %s\n", calls[i], name ? name : "");
             out += line;
         }
     }
@@ -1400,7 +1472,7 @@ bool ThreadSyscall(lifted::Context& c, s32 number, u64& result) {
             t->context.r[28] = t->gp;
             t->context.r[29] = t->stack + t->stack_size - 0x2A0;
             t->context.budget = s.virtual_time ? kSliceIterations : s.loop_budget;
-            t->calls.clear();
+            RestoreCalls(&t->calls, 0);         // (a dormant thread's: never the running stack)
             if (t->home) t->fiber = t->home;    // a coroutine's fiber stays its owner's
             t->home = nullptr;
             t->coroutine = nullptr;
@@ -1762,11 +1834,9 @@ void SetGuestHz(double hz) {
     if (g_guest_blank_ns.exchange(ns) != ns) std::fprintf(stderr, "[pacing] the guest's blank now at %.3f Hz\n", hz);
 }
 
-namespace {
-std::atomic<u64> g_last_movie_ns{0};        // NoteMoviePicture's
-}  // namespace
-void NoteMoviePicture() { g_last_movie_ns.store(LastVblankNs(), std::memory_order_relaxed); }
-u64 LastMoviePictureNs() { return g_last_movie_ns.load(std::memory_order_relaxed); }
+// The scene registry keeps it (scene_state.h: scene::kMovie, MoviePlaying) - one place for every "seen within".
+void NoteMoviePicture() { scene::Note(scene::kMovie); }
+u64 LastMoviePictureNs() { return scene::LastNs(scene::kMovie); }
 
 void FastThread() {
     ps2platform::NoPowerThrottling();
