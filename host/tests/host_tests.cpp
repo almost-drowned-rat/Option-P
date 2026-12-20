@@ -1931,6 +1931,14 @@ void MenuDrawGivesBothPortsTheirPrimitives() {
     Check(b.mask_w == 4 && b.mask_h == 4 && b.mask.size() == 16 && b.mask[5] == 176 && b.x == 166.0f / 512.0f &&
               b.width == 180.0f / 512.0f && b.height == 116.0f / 448.0f,
           "menu draw: a box is ZOE's 4 x 4 mask of one coverage");
+    {
+        const float sel = TextWidth(zoe, "SELECT"), pre = TextWidth(zoe, "PREDEFINITO"), jp = TextWidth(zoe, "ZURÜCK");
+        // (Liberation Sans Bold: "SELECT" ~3.95 em; capitals 13 px ~ an em of 17.8 px, times the stretch 1.2: ~84.)
+        if (!(sel > 60.0f && sel < 110.0f && pre > sel && jp > 0.0f))
+            std::fprintf(stderr, "menu draw widths: SELECT %.1f PREDEFINITO %.1f ZURUECK %.1f\n", sel, pre, jp);
+        Check(sel > 60.0f && sel < 110.0f && pre > sel && jp > 0.0f,
+              "menu draw: a text's width in frame pixels, longer words wider");
+    }
     std::vector<ps2host::GameText> frame;
     Outline(frame, zoe, 64.0f, 54.0f, 384.0f, 288.0f, 1.0f, 0x2CC488u);
     Check(frame.size() == 4u && frame[1].y == 341.0f / 448.0f && frame[3].x == 447.0f / 512.0f,

@@ -31,6 +31,9 @@ struct Frame {
 
 /* A text in the engine's lettering at x, y (frame pixels; x its left edge, its right edge with `right`). */
 GameText Text(const Frame& f, const std::string& s, float x, float y, std::uint32_t colour, bool right = false);
+/* How wide Text draws `s` (frame pixels) - a port's legend laid out by its words' widths (ZOE's menus in the game's
+   language, 2026-12-20: "PREDEFINITO" is wider than "DEFAULT"). */
+float TextWidth(const Frame& f, const std::string& s);
 /* A filled box: `cover` 0..255 its opacity (a dark ground 176, a picked-row band 60, a line 255). */
 GameText Box(const Frame& f, float x, float y, float w, float h, std::uint32_t colour, std::uint8_t cover = 255);
 /* A box's outline, `thickness` pixels wide, inside x, y, w, h: four Boxes. */

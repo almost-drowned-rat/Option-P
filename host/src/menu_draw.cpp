@@ -6,6 +6,7 @@
 
 #include "ps2host/prompts.h"
 #include "ps2host/wide_picture.h"
+#include "game_text.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,6 +24,11 @@ GameText Text(const Frame& f, const std::string& s, float x, float y, std::uint3
     t.right = right;
     t.stretch = f.stretch;
     return t;
+}
+
+float TextWidth(const Frame& f, const std::string& s) {
+    if (f.width <= 0 || f.height <= 0) return 0;
+    return GameTextWidth(s, f.letters / f.height, std::uint32_t(f.width), std::uint32_t(f.height), f.stretch) * f.width;
 }
 
 GameText Box(const Frame& f, float x, float y, float w, float h, std::uint32_t colour, std::uint8_t cover) {
