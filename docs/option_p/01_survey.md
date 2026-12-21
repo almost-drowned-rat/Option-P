@@ -58,7 +58,7 @@ busy-spinning helper threads, raising vblank rate without scaling EE cycles, fra
 
 ## 4. Corrections to the brief's lists
 
-OpenTricky = Xbox (xboxrecomp, Option C only). PS2RC = GTA SA on **PSP**, custom licence. VCS PS2 = gothamor/gta-vcs-recomp.
+OpenTricky = Xbox (xboxrecomp), not a PS2 project. PS2RC = GTA SA on **PSP**, custom licence. VCS PS2 = gothamor/gta-vcs-recomp.
 ico-recomp (PS2) = nathanialf, superseded by ico-pc. RE Outbreak: RaccoonRecomp has no source; online port = Ninjacornix/reo.
 Ridge Racer V = danisandoval/fukami; AC5 = sal063 (Apache-2.0); AC04 derived from AC5. Road Trip = silentsudin/RoadTripAdventure-recomp.
 New generic toolkits: BozoEngine, ps2kit (MIT), ps-recomp (Odin, Vulkan 1.3), PS2Recomp-Fixer, fabegalo/ps2-native, luisbraganca/ps2n.

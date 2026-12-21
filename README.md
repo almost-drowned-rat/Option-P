@@ -18,8 +18,7 @@ time. The finding was the same everywhere - the PS2's vector units, its GS
 and the parts still interpreted at run time cost the most. Option P is the
 answer I chose: build on an engine that already checks its translation
 against the original code, and take the remaining interpreted and emulated
-parts out of the hot path one by one. The name follows my Xbox toolkit's
-[option-c](https://github.com/almost-drowned-rat/xboxrecomp-option-c).
+parts out of the hot path one by one.
 
 ## What it is for
 
