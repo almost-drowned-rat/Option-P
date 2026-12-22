@@ -1,6 +1,6 @@
 /*
  * system_check.h -- before the player's build: everything the machine lacks, named together (consolidation A.14,
- * rule R45; Option C's lesson: a start check names every missing feature, and a test-only path is never reachable
+ * rule R45; the lesson: a start check names every missing feature, and a test-only path is never reachable
  * from a player's failure). AVX2 (an x86-64 build's floor), the Vulkan floor (ps2gpu/vk_floor_rule.h - the game's
  * own rule), RAM for the build, free disk for the build and the game.
  */

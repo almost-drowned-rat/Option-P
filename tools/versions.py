@@ -5,7 +5,7 @@ the one disc they own; development may need several. Read only.
 Option P keeps one games/<folder> (one game.json, one exe) per version; the folders of one title are the versions
 (Zone of the Enders: zoe = PAL SLES-50111, zoe_us = US SLUS-20148). For each title with its versions this lists
 the disc each one is made for - its executable, region and video mode, the extracted executable's SHA-256 (the
-list option-c's porting guide asks for) - and checks:
+list the porting guide asks for) - and checks:
 
   V1  FAIL  two versions name the same executable (a disc can only be one of them)
   V2  FAIL  the disc image's SYSTEM.CNF boots another executable than game.json names (a .chd is not read here:
@@ -15,7 +15,7 @@ list option-c's porting guide asks for) - and checks:
 
     python engine/tools/versions.py [--games <folder with the games' folders>] [--title "Zone of the Enders"]
 
-Exit 1 on a FAIL. Option C's other half - several versions linked into ONE development exe - is not in Option P
+Exit 1 on a FAIL. Several versions linked into ONE development exe is not in Option P
 (each version its own build); --list says so once per title with several versions, for P's decision.
 """
 from __future__ import annotations
@@ -138,8 +138,8 @@ def main(argv=None) -> int:
             print("  %s  %s: %s" % (level, folder, text))
             fails += level == "FAIL"
         if len(versions) > 1:
-            print("  OPEN  several versions, each its own build: option-c links them into one development exe "
-                  "(R49) - not in Option P; P's decision")
+            print("  OPEN  several versions, each its own build; one development exe for all of them "
+                  "(R49) is not in Option P; P's decision")
     return 1 if fails else 0
 
 

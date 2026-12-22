@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # make_toolchain_bundle.sh - the compiler + Python a PS2 port's Linux release ships (the Linux twin of the Windows
 # release's slim llvm-mingw zip + embedded Python): the player's first start translates his disc with this Python
-# and compiles the port with this clang, nothing downloaded. Agent L, 2026-11-21, after the Xbox toolkit's script of
-# the same name (xboxrecomp option-c tools/linux/make_toolchain_bundle.sh, the same maintainer's project).
+# and compiles the port with this clang, nothing downloaded. Agent L, 2026-11-21.
 #
 #   bash engine/tools/linux/make_toolchain_bundle.sh \
 #       --llvm   <LLVM-23.1.x-Linux-X64.tar.zst (the official release)> \

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The effective CPU clock, sampled beside a timed run (consolidation C.16, Option C's practice).
+"""The effective CPU clock, sampled beside a timed run (consolidation C.16).
 
-Option C's lesson (lessons_learned.md, "A machine setting can move every timing"): a +70 s first start was the
+The lesson (lessons_learned.md, "A machine setting can move every timing"): a +70 s first start was the
 power plan (CPU boost off, a flat 3276 MHz the whole night), not the package. So every timing carries the clock the
 CPU really ran at, as every timing already carries the GPU's (gpu.csv).
 

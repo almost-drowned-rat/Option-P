@@ -103,8 +103,7 @@ using Register = void (*)(std::uint32_t address, void (*function)(lifted::Contex
 /* `reg`: ps2host::Override when null (the tests pass their own). */
 void BindHandlers(const std::uint32_t (&at)[kCommands], Register reg = nullptr);
 
-/* The storage test's kill mid-save (tools/storage_test.py; the Xbox kit's
-   RECOMP_SAVE_CRASH_TEST): PS2HOST_SAVE_CRASH_TEST=<a part of a file name>
+/* The storage test's kill mid-save (tools/storage_test.py): PS2HOST_SAVE_CRASH_TEST=<a part of a file name>
    makes the first write to a matching card file (libmc2's WriteFile and
    mcserv's write, both card paths) write only its first half and end the
    process at once (exit 86, no cleanup) - a save cut as a power loss would

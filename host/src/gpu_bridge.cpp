@@ -6761,11 +6761,20 @@ void GpuSetAlphaTestFast(bool fast) { ps2gpu::SetAlphaTestFast(fast); }
 void GpuSetFeedbackFast(bool fast) { ps2gpu::SetFeedbackFast(fast); }
 
 void ApplyShaderCompileSetting() {
+    // The player's choice: OFF or HYBRID only (the maintainer 2026-12-22: no draw ever left out) - an old ini's
+    // skip / wait is HYBRID. SKIP and WAIT stay for debugging (his word: "im toolkit lassen wir aber alles drin"):
+    // PS2HOST_SHADER_COMPILE=off|skip|wait|hybrid overrides the ini.
+    const char* env = std::getenv("PS2HOST_SHADER_COMPILE");
+    if (env && *env) {
+        const std::string e = env;
+        ps2gpu::SetShaderCompileMode(e == "off"    ? ps2gpu::kShaderOff
+                                     : e == "skip" ? ps2gpu::kShaderSkip
+                                     : e == "wait" ? ps2gpu::kShaderWait
+                                                   : ps2gpu::kShaderHybrid);
+        return;
+    }
     const std::string v = Setting("shader_compile", "hybrid");
-    ps2gpu::SetShaderCompileMode(v == "off"    ? ps2gpu::kShaderOff
-                                 : v == "skip" ? ps2gpu::kShaderSkip
-                                 : v == "wait" ? ps2gpu::kShaderWait
-                                               : ps2gpu::kShaderHybrid);
+    ps2gpu::SetShaderCompileMode(v == "off" ? ps2gpu::kShaderOff : ps2gpu::kShaderHybrid);
 }
 
 bool GpuBuildingShaders() { return ps2gpu::BuildingShaders(); }

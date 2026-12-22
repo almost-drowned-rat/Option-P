@@ -39,4 +39,4 @@ python engine/tools/runkit.py --game games/@GAME@ lift --jobs 10             # p
 Fill game.json's `runkit` block as the bring-up goes: `presses` (the way from boot into play, e.g.
 `"cross@1-600"`), `play_from` (the frame where play starts: the leg measures from there), `measure_guard` (the
 settings every measurement must run with, checked against what the game read). The first `leg` at first gameplay is
-the port's performance baseline (toolkit_rules.md rule 8).
+the port's performance baseline (toolkit_rules.md rule 6).

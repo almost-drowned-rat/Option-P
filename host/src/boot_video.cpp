@@ -1,5 +1,4 @@
-/* The optional, hidden boot animation (boot_video.h). After the Xbox toolkit's src/bootvideo/boot_video.c
-   (option-c); for the PS2 ports boot.mpg sits in the game's own folder and nothing in the menus switches it
+/* The optional, hidden boot animation (boot_video.h). For the PS2 ports boot.mpg sits in the game's own folder and nothing in the menus switches it
    (maintainer 2026-11-17). The pictures go to the port's window (Display::Present). */
 
 #include "ps2host/boot_video.h"

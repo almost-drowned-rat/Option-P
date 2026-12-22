@@ -6,7 +6,7 @@ llvm-mingw build of the port, so the player's compile is that build's.
         --out <folder> --mingw <slim llvm-mingw zip> --python <python-3.12-embed-amd64.zip>
         [--steps port/release/player_steps.json] [--script tools/m3/zoe_dat.py ...] [--game-exe ZOE.exe]
 
-The payload (a zip appended to the launcher, the Xbox launcher's trailer) holds no game code or data:
+The payload (a zip appended to the launcher, behind its trailer) holds no game code or data:
 * engine/  the toolkit's Python (ps2decomp, tools) - the translator;
 * game/    the game's metadata (player_package.py);
 * <script> the port's own scripts its steps run (tools/m3/zoe_dat.py, ...), at the same relative paths;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A port's bring-up compared with the earlier ports (toolkit rule 10, 2026-12-14).
+"""A port's bring-up compared with the earlier ports (toolkit rule 6, 2026-12-14).
 
     python tools/compare_ports.py --game games/<name> --hours 22.5 --lift-hours 9.4 --full-runs 3
     python tools/compare_ports.py --game games/<name> ... --complete      # menus/options written: port size counts
@@ -11,7 +11,7 @@ port/*.cpp|h|inc; the hours and lift runs are given (bringup_history.md keeps ho
 numbers only: no old game is re-tested, so this takes seconds.
 
 Each number is "best so far", "within range" or STEP BACK (worse than every earlier port). A step back goes into
-docs/option_p/lessons_learned.md with its cause, and the cause is fixed in the toolkit (rule 10). Port size is
+docs/option_p/lessons_learned.md with its cause, and the cause is fixed in the toolkit (rule 6). Port size is
 judged only between complete ports: a port in bring-up has no menus yet (God of War's 464 lines on 12-14). Exit 1
 when anything stepped back.
 """
@@ -128,7 +128,7 @@ def main(argv=None) -> int:
     back = [r for r in rows if r[3] == "STEP BACK"]
     if back:
         print("\n%d step(s) back: enter each in docs/option_p/lessons_learned.md with its cause and fix it in the "
-              "toolkit (rule 10)." % len(back))
+              "toolkit (rule 6)." % len(back))
 
     if args.record:
         kept = [p for p in table["ports"] if p["game"] != name]

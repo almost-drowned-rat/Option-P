@@ -4,7 +4,7 @@
     python engine/tools/inventory.py --game games/<name>                  # game.json's disc and executable
     python engine/tools/inventory.py --iso <disc image> [--elf <executable>] [--out docs/inventory.md]
 
-Read only; seconds. Consolidation A.22 (Option C's "questions before M0, a fixed inventory"; R41 movie skip). Every
+Read only; seconds. Consolidation A.22 ("questions before M0, a fixed inventory"; R41 movie skip). Every
 port so far found these by hand, some late: PAL video mode and language (the pre-check rules), the IOP modules to run
 (God of War 1, "IOP modules listed but never run"), the code the start-up copies into the kernel (both God of War
 games met it in their first boot), the archives that hold run-time code (ZOE's stage code in ZOE.DAT, found in

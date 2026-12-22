@@ -6,7 +6,7 @@
     python engine/tools/regress_all.py --only race             # just the runs named so
     python engine/tools/regress_all.py --game zoe_us ../gow2   # only the games being brought up to date
 
-Scope (toolkit rule 10, the maintainer 2026-12-14): recorded runs belong to the
+Scope (toolkit rule 3 and its check scope, the maintainer 2026-12-14): recorded runs belong to the
 games being brought up to date to the toolkit's state ("bring game X up to
 date" - his order), not to every game at every toolkit change. --game names
 them (a games/<name> folder; repeatable); without it every game runs, and the

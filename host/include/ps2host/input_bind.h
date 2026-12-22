@@ -1,6 +1,5 @@
 /*
- * Button bindings per input device (the ports' CONTROLS > BUTTON MAPPING rule, Orta's model:
- * xboxrecomp_option_c src/input/xinput_bind.h): what each DualShock 2 input of the game is driven by.
+ * Button bindings per input device (the ports' CONTROLS > BUTTON MAPPING rule): what each DualShock 2 input of the game is driven by.
  *
  * A device is the keyboard or a controller model (by its name: identical controllers share one binding). A
  * binding maps each control - the 16 DualShock 2 inputs in libpad's order (select l3 r3 start up right down left

@@ -288,13 +288,13 @@ struct ThreadHandle {
 
 #ifdef __ANDROID__
 /* Android: the runtime's busy threads that others wait on get a fast core of their own (the maintainer's rule
-   2026-11-24 for every Android port, from option-c's thread_name.h, agent L). At low load the phone schedulers
+   2026-11-24 for every Android port). At low load the phone schedulers
    (EAS / WALT) pack threads that work together onto one core; one waiting for the other then runs only after the
    time slice, up to ~25 ms (Orta Android: 33 ms frames). ZOE on the Odin 2 showed the pattern in light scenes (GS
    waited 4.5 s of 30 s, speed still 100 %), not in the boss fight (real load). The cores: those above the slowest
    cluster by cpuinfo_max_freq, without the single fastest one when five or more are left (EE, the game's own thread,
    likes it best); one each for GS, VIF1 worker, the vertical blank timer and present when four are there, else GS
-   and VIF1 worker on two, else nothing. PS2HOST_ANDROID_PIN=0 (or option-c's RECOMP_ANDROID_PIN=0) turns it off.
+   and VIF1 worker on two, else nothing. PS2HOST_ANDROID_PIN=0 (or RECOMP_ANDROID_PIN=0) turns it off.
    Desktop Linux spreads such threads over idle cores by itself: unchanged. */
 void PinBusyThread(const char* name) {
     static const char* const kRoles[] = {"GS", "VIF1 worker", "vertical blank timer", "present"};

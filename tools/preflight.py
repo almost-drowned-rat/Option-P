@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preflight: the analysis checked for known kinds of error before a lift (toolkit rule 2, 2026-12-14).
+"""Preflight: the analysis checked for known kinds of error before a lift (toolkit rule 4, 2026-12-14).
 
     python engine/tools/preflight.py --game games/<game> [--database other.json] [--show 10]
 

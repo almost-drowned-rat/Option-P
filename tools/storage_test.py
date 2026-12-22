@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The storage test: save, kill mid-save, start again and load, then load with the run's own files gone.
 
-From the Xbox kit's porting guide ("a storage test like THPS 2X tests/storage.ps1"; toolkit rule list OC8). Every
+Every
 part runs on a COPY of a card, never on a player's saves; four runs of the port's exe, each in its own folder
 (games/<g>/build/runs/storage_<part>/, as runkit's):
 
@@ -13,7 +13,7 @@ part runs on a COPY of a card, never on a player's saves; four runs of the port'
   reload  the CUT card, --load presses up to --load-frames: the game must start and get through its card check
           (a damaged save reported or skipped is the game's own answer, a stop in the port is not).
           PASS when the run reaches its last frame.
-  clean   the saved card in an otherwise empty folder (no pc_settings.ini, no GPU pipeline lists: the Xbox kit's
+  clean   the saved card in an otherwise empty folder (no pc_settings.ini, no GPU pipeline lists:
           "delete data\\ and load"), --load presses: PASS when the run reaches its last frame.
 
 The presses are the game's (a save and a load are menu ways only the port knows): files with one press a line, as

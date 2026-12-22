@@ -30,7 +30,7 @@
 #define LP 1024
 #define MAX_ARGS 256
 #define MAX_PROCS 72
-#define TRAILER_MAGIC "XRPAYLD1"            /* the Xbox launcher's trailer: one release script for both */
+#define TRAILER_MAGIC "XRPAYLD1"            /* the payload trailer's magic */
 #define TRAILER_SIZE 48                     /* magic (8), payload offset (8, LE), release (32, NUL padded) */
 #define WRONG_DISC 3                        /* player_build.py's exit code: not the game's disc */
 #define PACKAGE_INCOMPLETE "The package is incomplete - please download it again."
@@ -972,7 +972,7 @@ static int unpack_job(L *l, void *a)
     return write_text(marker, l->release) ? 0 : 1;
 }
 
-/* ── the compiler (toolchain.txt format 2, as the Xbox launcher's) ─────── */
+/* ── the compiler (toolchain.txt format 2) ─────── */
 /*
  *   format  2
  *   clang   llvm-mingw/bin/clang++.exe      the compiler driver
@@ -1841,7 +1841,7 @@ int ps_launcher_main(const PsLauncherConfig *cfg, int argc, char **argv)
          *     runs from the AppImage's read-only mount;
          *   the AppImage unpacked and its AppRun started without APPIMAGE (RecompLauncher does so: it unpacks the image
          *     into the game's folder, deletes the file, starts AppRun with APPDIR = that folder; SDK guide part 1,
-         *     "AppImages"): an absolute APPDIR with this exe under it - as option-c's host_paths.c (5dc66ac);
+         *     "AppImages"): an absolute APPDIR with this exe under it;
          *   the tar.gz's launcher started: its own folder (SDL_GetBasePath).
          * The payload is on this exe itself (usr/bin/<game>-launcher in the AppDir, the tar.gz's launcher), so it is
          * there in all three; an older AppImage carried it on the AppImage file instead (read_trailer tries both). */

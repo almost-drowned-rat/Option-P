@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Forced-failure switches: each fallback a port has, made to run on a machine where it never would by itself
-(consolidation C.16, option-c's lessons_learned "Prove a fallback by forcing the failure").
+(consolidation C.16, lessons_learned "Prove a fallback by forcing the failure").
 
 A fallback that never runs on the maintainer's machine is untested: a card with free VRAM never refuses an image,
 a machine with Vulkan never opens the GDI window. Every fallback gets an environment switch that forces its
 failure, and this tool drives each one once (tools/runkit.py boot, a short run) and checks the line the fallback
-writes - read the refusal line before the result (option-c: the first MSAA test did not trip at all).
+writes - read the refusal line before the result (a first MSAA test once did not trip at all).
 
     python engine/tools/forced_failures.py --game games/<g>               # every automatic switch
     python engine/tools/forced_failures.py --game games/<g> --only effect-images

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A game's GPU pipeline hints, generated from the lists its runs kept (rule 8.1).
+"""A game's GPU pipeline hints, generated from the lists its runs kept (toolkit rule 6).
 
     python engine/tools/pipeline_hints.py --game games/gow1            # write port/pipeline_hints.inc
     python engine/tools/pipeline_hints.py --game games/gow1 --check    # what a rewrite would add / drop

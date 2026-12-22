@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A port's release files from game.json's "release" block: port/release/linux.sh, recomplauncher.json, README.txt.
 
-Every port wrote these by hand (consolidation Z26, toolkit_rules.md rules 5 and 6): the Linux release's variables,
+Every port wrote these by hand (consolidation Z26, toolkit_rules.md rules 4 and 7): the Linux release's variables,
 RecompLauncher's manifest whose settings block repeats the toolkit's own settings word for word, and the README.
 Here the toolkit's settings come from ONE table (ENGINE_SETTINGS below) - a change there (a setting removed from the
 launcher, as GPU BLENDING 2026-12-08; a default, as V-Sync on) reaches every port at its next generation - and the

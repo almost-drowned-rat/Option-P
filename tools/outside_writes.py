@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Test: a port writes nothing outside its own folder during a short run (consolidation C.16, Option C's
-templates/game/tests/outside_writes.ps1).
+"""Test: a port writes nothing outside its own folder during a short run (consolidation C.16).
 
 The portable layout is a rule of every port: settings, saves, logs and caches beside the game - no AppData, no
 registry, no temp files left behind. This runs the port once (tools/runkit.py boot, its own run folder, the TEMP /

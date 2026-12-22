@@ -620,7 +620,7 @@ bool ScanCodeName(std::uint16_t scan_code, std::string* name) {
 bool SystemKeyDown(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
 
 // ---- The display's vertical blank (platform.h): D3DKMTWaitForVerticalBlankEvent on the primary display's VidPn
-// source, gdi32's kernel thunks loaded at run time (option-c's host_vblank.c the model; d3dkmthk.h is the WDK's,
+// source, gdi32's kernel thunks loaded at run time (d3dkmthk.h is the WDK's,
 // its structs here). The wait gives no time: the steady clock's when it returns.
 namespace {
 using KmtHandle = UINT;

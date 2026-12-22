@@ -109,7 +109,7 @@ std::vector<std::string> PlayArguments(const char* self) {
     ps2host::LoadSettings((here / "pc_settings.ini").string());     // where --memcard puts them
     std::string disc = ps2host::Setting("disc");
     // None chosen yet, or gone (moved): an image of the game's disc beside the executable or in its "game"
-    // folder (the launcher's, as option-c's) is taken without asking.
+    // folder (the launcher's) is taken without asking.
     // (The launcher's unpacked disc first: game\disc - the images are needed only to unpack it.)
     if (!IsGameDisc(disc) && IsGameDisc((here / "game" / "disc").string())) disc = (here / "game" / "disc").string();
     if (!IsGameDisc(disc)) {

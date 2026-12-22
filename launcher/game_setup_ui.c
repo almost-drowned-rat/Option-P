@@ -1,7 +1,6 @@
 /*
  * game_setup_ui.c - the launcher's SDL3 progress window. See game_setup_ui.h.
- * (From the Xbox toolkit's src/install/game_setup_ui.c - the same author's;
- * the icon is given by the launcher here, not by a kernel library.)
+ * (The icon is given by the launcher here, not by a kernel library.)
  */
 #include "game_setup_ui.h"
 

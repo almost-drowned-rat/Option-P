@@ -694,7 +694,7 @@ int DeviceScore(const VkPhysicalDeviceProperties& p) {
 }
 
 /* A post effect's image (FXAA / SMAA, bloom, FSR and the downsample): vkCreateImage - or, for a test,
-   RECOMP_VK_FAIL_ALLOC_MB=<n> (option-c's switch, consolidation C.16: prove a fallback by forcing the
+   RECOMP_VK_FAIL_ALLOC_MB=<n> (consolidation C.16: prove a fallback by forcing the
    failure): an image above n MB (width x height x layers x 4 bytes) refused as out of device memory, so the
    effect's way back - the picture shown without it, and its line in the log - runs on a card with room. */
 VkResult CreateEffectImage(VkDevice device, const VkImageCreateInfo& ici, VkImage* image) {
@@ -3643,7 +3643,7 @@ void VulkanDisplay::UpdateCursor() {
     }
     const int showing = want && cursor_ ? 1 : 0;
     // The system's pointer in a window: hidden once the mouse has rested RECOMP_CURSOR_IDLE_MS (default 2000; 0 =
-    // never), shown again as it moves, clicks or scrolls - option-c's way (THPS 2X, 2026-11-06), every port's now
+    // never), shown again as it moves, clicks or scrolls - every port's
     // (the maintainer 2026-12-06). The game's own pointer stays while the game wants it.
     static const std::uint64_t idle_ns = [] {
         const char* e = std::getenv("RECOMP_CURSOR_IDLE_MS");

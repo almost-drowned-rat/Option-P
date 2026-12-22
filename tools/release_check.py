@@ -26,7 +26,7 @@ read only. Every port's release recipe ran them by hand or not at all.
             it empty, the embedded Python's licence and the compiler bundle's own licence texts present (OC17).
             Components linked in without a text there (SDL3) are NOTEs: which ones must ship is the maintainer's.
   launcher  the launcher's sources: no external system tool started (curl, tar, powershell, cmd, certutil ...)
-            and no "is the network up" pre-check (OC18; option-c's v0.9.0 on Wine).
+            and no "is the network up" pre-check (OC18; such a check failed on Wine).
 
 The import tables of the shipped binaries (OC19) are tools/pe_imports.py's. Findings are FAIL (a rule broken) or
 NOTE (to look at); exit 1 on a FAIL.

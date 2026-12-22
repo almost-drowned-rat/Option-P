@@ -1,4 +1,4 @@
-# The settings every port's CMakeLists.txt wrote again word for word (consolidation Z25, toolkit_rules.md rule 6):
+# The settings every port's CMakeLists.txt wrote again word for word (consolidation Z25, toolkit_rules.md rule 7):
 # a port includes this file and calls ps2_port_defaults() BEFORE add_subdirectory(engine/host), so the toolkit's
 # libraries are built under the same settings as the port's own sources.
 #

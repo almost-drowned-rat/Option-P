@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Check a port against the "all ports" rules (toolkit_rules.md rule 5): what it declared and how it starts.
+"""Check a port against the "all ports" rules (toolkit_rules.md rule 4): what it declared and how it starts.
 
-Option C's method: drive the port once from a clean environment and read what it applied. A run from an empty
+The method: drive the port once from a clean environment and read what it applied. A run from an empty
 folder (tools/runkit.py boot --clean: NO pc_settings.ini; the environment PS2HOST_CONFORMANCE_DUMP=1) prints, as it ends, the port's declarations, every
 engine setting line with its value and value lists, and the RECOMP OPTIONS pages (host/src/conformance.cpp). The
 port's release files are read as they are (recomplauncher.json). Every rule gives one line:
@@ -332,8 +332,8 @@ RULES = [
     ("R8", "RENDER RESOLUTION at native says NATIVE", r8, True),
     ("R10", "GPU BLENDING in no menu and no launcher file", r10, True),
     ("R11", "FRAME PACING: no menu line, default auto", r11, True),
-    ("R12", "SHADER COMPILE off / skip / wait / hybrid, starts hybrid",
-     list_rule("Shader compile", ["off", "skip", "wait", "hybrid"], "hybrid"), True),
+    ("R12", "SHADER COMPILE off / hybrid, starts hybrid (skip / wait removed 2026-12-22)",
+     list_rule("Shader compile", ["off", "hybrid"], "hybrid"), True),
     ("R12N", "SHADER NOTICE default", lambda d, s, cfg: ("OPEN", "no decision; starts %s" %
                                                          d.choices.get("Shader notice", {}).get("now"))
      if not cfg.get("shader_notice") else

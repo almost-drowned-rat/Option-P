@@ -36,8 +36,7 @@ namespace ps2gpu {
 
 /* The internal resolution: an image's pixels to a GS pixel, each way, in
    1/1024ths (1024 = the PS2's own) - a quarter step's factor on the lines
-   (RENDER RESOLUTION's 1.00x-5.00x, as the Xbox ports' option-c toolkit
-   nv2a_vk_set_render_scale) and, for a picture shown wider than 4:3, the
+   (RENDER RESOLUTION's 1.00x-5.00x) and, for a picture shown wider than 4:3, the
    columns times the shape over 4:3 as well. The GS samples pixel x at x,
    the GPU at a pixel's centre (gs.vert moves positions half a GS pixel):
    image pixel i samples the GS at s(i) = (i + 0.5) / k - 0.5. GS pixel x
@@ -783,7 +782,7 @@ void SetPipelineCacheDir(const std::string& dir);
    are - a player's first run then makes none in the middle of a race. Keys
    of an older engine are only made in vain. Set before CreateGsRenderer. */
 void SetPipelineHints(const std::uint32_t* keys, std::size_t count);
-/* SHADER COMPILE (porting guide 4b, option-c's modes): a draw whose pipeline is not made yet, while playing -
+/* SHADER COMPILE (porting guide 4b): a draw whose pipeline is not made yet, while playing -
    kShaderOff made at once (the frame waits), kShaderSkip not drawn until a worker has made it, kShaderWait the
    frame waits up to 2.5 ms in all for the workers, then as skip, kShaderHybrid (the default) drawn with the whole
    shader meanwhile (the same pictures). Any thread; taken at the next picture shown. A scripted run (no

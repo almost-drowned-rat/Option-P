@@ -69,7 +69,7 @@ const std::vector<Choice>& Choices() {
     // game speed), textures,
     // language (no boot animation line for the PS2 ports: boot_video.h, hidden). Rows() puts the pages' rows in.
     static const std::vector<Choice> choices = {
-        // In the order WINDOWED, BORDERLESS, FULLSCREEN (the maintainer 2026-12-13, Option P and Option C alike).
+        // In the order WINDOWED, BORDERLESS, FULLSCREEN (the maintainer 2026-12-13).
         {"Display mode", {"windowed", "borderless", "fullscreen"}, {"Windowed", "Borderless", "Fullscreen"},
          [] { return WindowDisplayMode(); },
          [](const std::string& v) { SetWindowDisplayMode(v); },
@@ -229,17 +229,19 @@ const std::vector<Choice>& Choices() {
          "The busy threads each ask for a CPU core of their own, the strongest first. AUTO: on with cores of "
          "different strength (big.LITTLE, P / E cores) or fewer than 5. At the next start.",
          kRate},
-        // SHADER COMPILE (4b, option-c's four): while a kind of draw's pipeline is made - OFF the frame waits for
-        // it, SKIP the draw is left out, WAIT the frame waits up to 2.5 ms then leaves it out, HYBRID the whole
+        // SHADER COMPILE: while a kind of draw's pipeline is made - OFF the frame waits for it, HYBRID the whole
         // shader draws it meanwhile (the same picture). At once; SHADER NOTICE says so on the screen.
-        {"Shader compile", {"off", "skip", "wait", "hybrid"}, {"Off", "Skip", "Wait", "Hybrid"},
-         [] { return Setting("shader_compile", "hybrid"); },
+        // SKIP and WAIT are gone (the maintainer 2026-12-22, GoW II reports of transparent textures with SKIP:
+        // "transparente Texturen komplett vermeiden" - players did not understand that both leave draws out); an
+        // ini that still holds one reads as HYBRID (here and ApplyShaderCompileSetting).
+        {"Shader compile", {"off", "hybrid"}, {"Off", "Hybrid"},
+         [] { return Setting("shader_compile", "hybrid") == "off" ? std::string("off") : std::string("hybrid"); },
          [](const std::string& v) {
              SetSetting("shader_compile", v);
              ApplyShaderCompileSetting();
          },
-         "SHADER COMPILE", {"OFF", "SKIP", "WAIT", "HYBRID"},
-         "New shaders: OFF waits, SKIP leaves the draw out, WAIT a little then out, HYBRID draws it at once.", kRender},
+         "SHADER COMPILE", {"OFF", "HYBRID"},
+         "New shaders: OFF waits for them, HYBRID draws at once with a general shader meanwhile.", kRender},
         {"Shader notice", {"on", "off"}, {"On", "Off"},
          [] { return OnOff(SettingOn("shader_notice", true)); },
          [](const std::string& v) { SetSettingOn("shader_notice", v == "on"); },
@@ -253,7 +255,7 @@ const std::vector<Choice>& Choices() {
          [] { return TexturePack(); },
          [](const std::string& v) { SelectTexturePack(v); },
          "TEXTURES", {"OFF"}, "A texture pack from the textures folder, or the game's own textures."},
-        // BUTTON ICONS (the maintainer 2026-12-10, for Option P and Option C: "ob stock icons, xbox, steam, oder
+        // BUTTON ICONS (the maintainer 2026-12-10: "ob stock icons, xbox, steam, oder
         // nintendo icons gezeigt werden sollen ... im ui wechseln"): the controller's icon set in the game's
         // prompts - AUTO the controller's own family; keyboard and mouse, pressed last, show their keys either way
         // (prompts::Current). Shown only where the port replaces the game's symbols (prompts::IconsUsed). At once.

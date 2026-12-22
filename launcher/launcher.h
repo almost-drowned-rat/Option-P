@@ -15,8 +15,8 @@
  * (lift.txt, build.txt, toolchain.txt, written by the port's release script from its real build), so this file
  * is the same for every PS2 port; the port gives only its names (PsLauncherConfig).
  *
- * The model is the Xbox toolkit's launcher (xboxrecomp_option_c src/launcher, the same author's): its payload
- * trailer, toolchain.txt format 2 and step files, without its installer (a PS2 port plays from the image itself).
+ * Its parts: a payload trailer, toolchain.txt format 2 and step files; no installer (a PS2 port plays from the
+ * image itself).
  * SDL3 only (processes, dialogs, files).
  */
 #ifndef PS_LAUNCHER_H

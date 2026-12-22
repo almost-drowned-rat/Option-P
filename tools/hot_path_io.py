@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Lint: no blocking console or file I/O in the marked hot paths (consolidation C.16, Option C's tools/hot_path_io.py).
+"""Lint: no blocking console or file I/O in the marked hot paths (consolidation C.16).
 
 The standing rule (the maintainer 2026-10-27, "no blocking I/O in hot paths"): code on a thread that paces the game -
 the EE thread and a port's overrides on it, the GS thread, VIF1's worker, the audio mixer, the presenter - writes no
 line to stderr/stdout and opens no file itself; its lines go through ps2host::LogQueued (log_queue.h), whose writer
-thread does the I/O. Option C splits its code into hot libraries; Option P marks the hot code where it is:
+thread does the I/O. Option P marks the hot code where it is:
 
     // hot-path: <which thread>          on its own line right before a function head or a thread's lambda: the
                                          brace block that follows is hot (nested blocks included)
@@ -12,7 +12,7 @@ thread does the I/O. Option C splits its code into hot libraries; Option P marks
 
 In a hot block these are findings: fprintf/printf/vfprintf/puts/fputs/fputc/putc/putchar/fwrite/fflush (and their
 std:: forms), std::cout/cerr/clog, fopen/freopen/_wfopen/_fsopen/CreateFile/std::ofstream/std::ifstream/
-std::fstream, OutputDebugString, WriteConsole. Calls into other functions are not followed (as Option C's): mark the
+std::fstream, OutputDebugString, WriteConsole. Calls into other functions are not followed: mark the
 callee too if it runs only there.
 
     python engine/tools/hot_path_io.py                      # the toolkit's host/ gpu/ sources

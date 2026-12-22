@@ -14,10 +14,10 @@ set:
 
 Usage: python tools/perf_block.py <leg folder> [--from-frame N] [--label TEXT] [--guard TEXT] [--game DIR]
 
-The measure guard (toolkit_rules.md rule 6.2): a leg is REFUSED (exit 2, no block) when the [settings] line the
+The measure guard (toolkit_rules.md rule 7): a leg is REFUSED (exit 2, no block) when the [settings] line the
 game itself wrote breaks a measuring rule - texture_filtering=accurate always, plus the game's game.json
 "runkit": {"measure_guard": {...}} (the game found with --game, else the first game.json above the leg folder).
-So a leg run by hand, outside tools/runkit.py, is caught too. Also refused (C.16, Option C's practices): a measured
+So a leg run by hand, outside tools/runkit.py, is caught too. Also refused (C.16): a measured
 part that never reached its content (fewer game pictures or VIF1 transfers a second than game.json "runkit":
 {"content": ...}, default 10 and 1), and - where game.json names one in "runkit": {"cpu_clock": {"mhz": N}} - a CPU
 clock off it (cpu.csv, tools/cpu_clock.py; always reported in the block). --allow-guard-break prints the block anyway, marked
@@ -41,7 +41,7 @@ from pathlib import Path
 FRAMES = re.compile(r"^\[frames\] (\d+)-(\d+): ([\d.]+) s, game ([\d.]+) pictures a second")
 VIF1 = re.compile(r"([\d.]+) VIF1 transfers a second")
 
-# "The run reached its content" (C.16, Option C's G3 MinDraws, lessons_learned.md): a leg stuck in a menu, a black
+# "The run reached its content" (C.16, lessons_learned.md): a leg stuck in a menu, a black
 # screen or a load shows few or no new pictures and no geometry - its numbers measure nothing. game.json
 # "runkit": {"content": {"min_pictures": N, "min_vif1": N}} per second over the measured part.
 CONTENT_DEFAULT = {"min_pictures": 10.0, "min_vif1": 1.0}
@@ -182,7 +182,7 @@ def cpu_clock(leg: Path):
 
 def cpu_breaks(clock, want: dict | None) -> list:
     """game.json "runkit": {"cpu_clock": {"mhz": 3276, "tolerance_percent": 3}}: only runs at the same CPU clock
-    compare (Option C: boost off for a night moved every timing). Without it the clock is only reported."""
+    compare (boost off for a night once moved every timing). Without it the clock is only reported."""
     if not want or "mhz" not in want:
         return []
     if clock is None:

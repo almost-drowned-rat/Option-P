@@ -606,13 +606,13 @@ inline bool VulkanGpu::Submit(const char* why) {
     return ok;
 }
 
-/* The Vulkan floor (the maintainer 2026-12-13, as option-c's of 2026-12-03; L's map of what option-p takes from 1.3):
+/* The Vulkan floor (the maintainer 2026-12-13; L's map of what option-p takes from 1.3):
    a device on Vulkan 1.3 core, or on 1.1 / 1.2 with VK_KHR_dynamic_rendering (below 1.2 also what it builds on,
    VK_KHR_depth_stencil_resolve + VK_KHR_create_renderpass2) and VK_EXT_extended_dynamic_state (the depth and stencil
    test switches the renderer sets per draw), their features on. Older Android and Linux drivers have these without
    all of 1.3. On that path the shaders are the Vulkan 1.1 set (spirv_pair.cmake: a discard is OpKill, not 1.3's demote
    to a helper) and synchronization2 stays off (nothing uses it: the barriers are vkCmdPipelineBarrier's).
-   RECOMP_VK_API=1.1 | 1.2 (tests, option-c's switch) caps the instance, so a 1.3 GPU runs the extension path. */
+   RECOMP_VK_API=1.1 | 1.2 (tests) caps the instance, so a 1.3 GPU runs the extension path. */
 constexpr int kVk13 = 13;       // VkFloorPath: core 1.3
 constexpr int kVk11 = 11;       // ...1.1 / 1.2 with the extensions
 inline std::uint32_t VkMajorMinor(std::uint32_t v) {

@@ -1,10 +1,10 @@
 /*
- * The "all ports" rules' run-time side (toolkit_rules.md rule 5; tools/conformance.py checks them).
+ * The "all ports" rules' run-time side (toolkit_rules.md rule 4; tools/conformance.py checks them).
  *
  * Every port-facing setter that declares a capability or changes a default notes it here (Declare); a run with the
  * setting conformance_dump=1 prints, as it ends, one line per declaration, the RECOMP OPTIONS pages as the player
  * would see them (every line with its value - from a clean folder: its default - and its value list) and every
- * default a port changed. Option C's method: drive the port once from a clean environment, read what it applied.
+ * default a port changed. The method: drive the port once from a clean environment, read what it applied.
  *
  *   [conformance] declare <name> = <value>          (FIELD OF VIEW supported, card limits, widescreen, ...)
  *   [conformance] default <key> = <value>           (SetSettingDefault: a port's own default)

@@ -987,11 +987,11 @@ bool FramePacingDefault();
    PACED, evenly spaced (FrameDue), or IMMEDIATE, each as soon as it is done: timer+paced, timer+immediate,
    display+paced, display+immediate. Unset or "auto": the best the device has - TIMER for now (DISPLAY held pictures on the Odin 2,
    2026-11-22), paced as the port's default says (SetFramePacingDefault). The
-   old values: on = timer+paced, off = timer+immediate (option-p), timer / display = that source, paced (option-c). */
+   old values: on / timer = timer+paced, off = timer+immediate, display = display+paced, any other = auto. */
 std::string FramePacingSetting();           // one of the four, or "auto"
 bool FramePacingDisplaySource();            // DISPLAY wanted (auto: where it can be had)
 bool FramePacingPaced();
-/* SHADER COMPILE (the "shader_compile" setting: off / skip / wait / hybrid, hybrid unless chosen) handed to the
+/* SHADER COMPILE (the "shader_compile" setting: off / hybrid, hybrid unless off; an old skip / wait = hybrid) to the
    renderer (ps2gpu::SetShaderCompileMode), at the start and when RECOMP OPTIONS changes it. */
 void ApplyShaderCompileSetting();
 /* SHADER NOTICE: draws are waiting for, skipped for or standing in for pipelines being made (ps2gpu). */

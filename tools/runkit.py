@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A port's standard runs: boot, menu mapping, play session, perf leg, discovery rounds, lift - one tool for every game.
 
-Every Option P port wrote these again as its own scripts (GoW 1 redid GoW II's; toolkit_rules.md rule 6). Here
+Every Option P port wrote these again as its own scripts (GoW 1 redid GoW II's; toolkit_rules.md rule 7). Here
 they take the game's paths from game.json and the presses as arguments, and each run gets its own folder:
 
     games/<game>/build/runs/<name>/   the exe's copy, its own pc_settings.ini, memory card, cmd.txt, run.log
@@ -946,7 +946,7 @@ def record_merge(game, record: str) -> bool:
 
 def hints_note(game) -> None:
     """After a played run or a leg (they keep gpu_pipelines.txt): how far port/pipeline_hints.inc is behind the
-    runs' lists (tools/pipeline_hints.py --check, rule 8.1) - one line; it never changes the run's result. A
+    runs' lists (tools/pipeline_hints.py --check, toolkit rule 6) - one line; it never changes the run's result. A
     release regenerates the list: python engine/tools/pipeline_hints.py --game <g>."""
     cmd = [sys.executable, os.path.join(HERE, "pipeline_hints.py"), "--game", game.directory, "--check"]
     try:

@@ -9,8 +9,10 @@ http://creativecommons.org/publicdomain/zero/1.0/
 You can use this content for personal, educational, and commercial purposes.
 Support by crediting 'Kenney' or 'www.kenney.nl' (this is not a requirement).
 
-Used: "Keyboard & Mouse/Default", without the outline variants.
+Used: "Keyboard & Mouse/Default", the filled icons and their outline variants
+(*_outline.png); the loader composes the dark look from both.
 
-mouse_side_back.png and mouse_side_forward.png: side-button variants made for
-Option P from Kenney's mouse icon (the lower or the upper side button marked);
-released under the same terms, CC0.
+mouse_side_back.png and mouse_side_forward.png, with their outlines
+mouse_side_back_outline.png and mouse_side_forward_outline.png: side-button
+variants made for Option P from Kenney's mouse icon (the lower or the upper
+side button marked); released under the same terms, CC0.

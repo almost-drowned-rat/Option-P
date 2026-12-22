@@ -12,7 +12,7 @@ self-identifying diagnostic strings, the cross-game signature library) into the 
 adds the game's named functions to `engine/signatures/library.json`, so the next
 game is named from them. `compare` measures how much code the game shares with
 another executable, with no names involved. `port-from` finds a sibling game's addresses (its port's overrides, or a
-list) in this game: the function by signature, else a masked window - unique, ambiguous or not found (rule 1.1;
+list) in this game: the function by signature, else a masked window - unique, ambiguous or not found (toolkit rule 2;
 God of War from God of War II did this by hand, P2's sigmatch.py).
 """
 
@@ -175,7 +175,7 @@ def port_from(game, sibling_dir: str, addresses: list, window: int) -> int:
 
 
 def hot_paths(game) -> int:
-    """Which known hot paths (signatures/hot_paths.json) this game has, and where (rule 8.2)."""
+    """Which known hot paths (signatures/hot_paths.json) this game has, and where (toolkit rule 6)."""
     entries = signatures.load_hot_paths()
     if not entries:
         print("hot-paths: %s holds none yet" % signatures.HOT_PATHS_PATH)
